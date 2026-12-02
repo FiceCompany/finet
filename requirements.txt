@@ -1,0 +1,30 @@
+# ── Core (обязательно) ──────────────────────────────────────────────
+PyQt6>=6.6
+cryptography>=42
+aiosqlite>=0.20
+Pillow>=10
+numpy>=1.26
+aiofiles>=23
+aiohttp>=3.9
+# Networking (no libp2p — pure asyncio TCP + UDP discovery)
+websockets>=12.0
+
+# ── Voice / ГЧ и звонки t2t (WebRTC + звук) ─────────────────────────
+# Без этих пакетов голосовой чат и звонки НЕ работают: диалог ГЧ
+# открывается в ограниченном режиме, а медиа недоступно.
+# Установка:  python -m pip install -r requirements.txt
+#   или:      python -m pip install ".[voice]"
+sounddevice>=0.4.6      # захват/вывод микрофона (PortAudio) — VAD, mute, deafen
+aiortc>=1.9.0           # WebRTC (Opus/RTP) для звонков t2t и peer-mesh ГЧ
+av>=12.0.0              # PyAV: аудиокадры для aiortc
+webrtcvad>=2.0.10       # Voice Activity Detection — зелёный индикатор речи
+# Захват СИСТЕМНОГО звука (loopback WASAPI).  Именно soundcard, а не
+# sounddevice: PortAudio не умеет loopback на Windows.  Без него галочка
+# «системный звук» в демонстрации экрана недоступна.
+soundcard>=0.4.2
+# Захват КАМЕРЫ для демонстрации (Монитор/Камера).  Без него пункт
+# «Камера» в диалоге демонстрации недоступен.
+opencv-python>=4.8
+
+# ── LAN discovery (опционально, улучшает поиск в локальной сети) ────
+zeroconf>=0.131         # mDNS _finet._udp.local. (включается FINET_MDNS=1)

@@ -1,0 +1,2591 @@
+"""Fi.t2t UI — e-net and locals tabs."""
+from __future__ import annotations
+
+import asyncio
+import html
+import json
+import logging
+import time
+import uuid
+from pathlib import Path
+from urllib.parse import unquote
+
+from PyQt6.QtCore import Qt, QTimer, QUrl, pyqtSignal
+from PyQt6.QtGui import QDesktopServices, QIcon, QImage, QKeySequence, QTextCursor
+from PyQt6.QtWidgets import (
+    QApplication,
+    QDialog,
+    QFileDialog,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMenu,
+    QMessageBox,
+    QPushButton,
+    QSplitter,
+    QTabWidget,
+    QTextBrowser,
+    QVBoxLayout,
+    QWidget,
+)
+
+from finet.core.account import EMPTY_CLEARS_PROFILE_FIELDS, account_downloads_dir
+from finet.core.audio import DEFAULT_CALL_SOUND, DEFAULT_NOTIFY_SOUND
+from finet.core.config import DATA_DIR, SOUNDS_DIR, TEMP_DIR
+from finet.core.games import clean_games
+from finet.network.protocols import t2t as t2t_proto
+from finet.storage.db import account_storage_dir
+from finet.network.webrtc.session import VoiceSession, AIORTC_AVAILABLE, AUDIO_IO_AVAILABLE
+from finet.ui import dsstyle, motion
+from finet.ui.composer import Composer
+from finet.ui.i18n import T
+from finet.ui.widgets.audio import RingbackTone, play_audio_file, stop_all_audio, stop_channel
+from finet.ui.widgets import (
+    PROFILE_HREF_PREFIX,
+    ProfileDialog,
+    nick_html,
+    system_html,
+)
+from finet.ui.t2t.outbox import OutboxDialog
+
+logger = logging.getLogger("finet.ui.t2t")
+
+#: Suffixes treated as a picture: dropped on a chat or pasted from the
+#: clipboard, they go out the same way the «Фото» button sends them.
+PHOTO_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp"})
+
+#: Delivery mark drawn after one of our stored lines: (glyph, colour).
+STATUS_GLYPHS = {
+    "queued": ("\u23f3", "#ffab00"),
+    "sent": ("\u2713", "#9aa0a6"),
+    "delivered": ("\u2713\u2713", "#5fd38d"),
+    "read": ("\u2713\u2713", "#4aa8ff"),
+    "failed": ("\u26a0", "#d93025"),
+}
+
+
+def save_clipboard_image(mime) -> str:
+    """Write a pasted picture to the temp cache and return its path ("" if none).
+
+    The image is staged as a real file because the send path is the file path:
+    a picture taken from the clipboard is sent exactly like one picked from
+    disk, and the history can show it again after a restart.
+    """
+    if mime is None or not mime.hasImage():
+        return ""
+    data = mime.imageData()
+    if data is None or data.isNull():
+        return ""
+    image = QImage(data)
+    if image.isNull():
+        return ""
+    try:
+        TEMP_DIR.mkdir(parents=True, exist_ok=True)
+        out = TEMP_DIR / f"paste-{uuid.uuid4().hex[:12]}.png"
+        if not image.save(str(out)):
+            return ""
+    except OSError:
+        return ""
+    return str(out)
+
+
+def quote_html(reply: dict) -> str:
+    """The one line drawn above a message to show what it answers."""
+    if not isinstance(reply, dict) or not reply.get("id"):
+        return ""
+    return (
+        f'<span style="color:#8fa1b3">&#8618; {html.escape(str(reply.get("name") or T("member_unknown")))}: '
+        f'{html.escape(str(reply.get("text") or ""))}</span><br>'
+    )
+
+
+class ChatInput(QLineEdit):
+    """The message line.
+
+    A pasted picture is not text: it is something the user means to send, so it
+    is handed to the view as an attachment instead of vanishing into a line
+    edit that cannot show it.
+    """
+
+    image_pasted = pyqtSignal(str)
+
+    def paste_mime(self, mime) -> bool:
+        """Stage a clipboard picture and ask the view to send it; True if it did."""
+        if mime is None or not mime.hasImage() or mime.hasText():
+            return False
+        path = save_clipboard_image(mime)
+        if not path:
+            return False
+        self.image_pasted.emit(path)
+        return True
+
+    def keyPressEvent(self, event) -> None:
+        if event.matches(QKeySequence.StandardKey.Paste) and self.paste_mime(
+            QApplication.clipboard().mimeData()
+        ):
+            return
+        super().keyPressEvent(event)
+
+    def contextMenuEvent(self, event) -> None:  # noqa: N802 - Qt naming
+        # Qt's own Paste action types an image into a line that cannot show it,
+        # so the picture case gets its own entry point here.
+        mime = QApplication.clipboard().mimeData()
+        if mime is not None and mime.hasImage() and not mime.hasText():
+            menu = QMenu(self)
+            menu.addAction(T("t2t_paste_photo"), lambda: self.paste_mime(mime))
+            menu.exec(event.globalPos())
+            return
+        super().contextMenuEvent(event)
+
+
+class CallDialog(QDialog):
+    """Separate call window.
+
+    Incoming: "<Name> is calling" with Answer / Decline.
+    In-call: peer name, status + duration, Mute me / Mute sound and me too,
+    Hang up.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setModal(False)
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+        self.setMinimumWidth(340)
+        self.on_answer = None
+        self.on_reject = None
+        self.on_hangup = None
+        self.on_mute = None
+        self.on_deafen = None
+
+        self._state = "idle"
+        self._peer_name = ""
+        self._remote_flags = None
+        self._secs = 0
+        self._closing = False
+        self._timer = QTimer(self)
+        self._timer.setInterval(1000)
+        self._timer.timeout.connect(self._tick)
+
+        lay = QVBoxLayout(self)
+        self.avatar = QLabel("\U0001F4DE")
+        self.avatar.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.avatar.setStyleSheet("font-size:42px;")
+        self.name_label = QLabel(T("call_peer"))
+        self.name_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.name_label.setStyleSheet("font-size:20px; font-weight:600;")
+        self.status_label = QLabel("")
+        self.status_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.status_label.setStyleSheet("color:#9aa0a6;")
+
+        btns = QHBoxLayout()
+        self.btn_answer = QPushButton(T("call_answer"))
+        self.btn_answer.setStyleSheet("background:#1e8e3e; color:white; font-weight:600; padding:8px 16px;")
+        self.btn_reject = QPushButton(T("call_decline"))
+        self.btn_reject.setStyleSheet("background:#d93025; color:white; font-weight:600; padding:8px 16px;")
+        self.btn_mute = QPushButton(T("call_mute_me"))
+        self.btn_mute.setCheckable(True)
+        self.btn_mute.setToolTip(T("call_mute_me_hint"))
+        self.btn_deafen = QPushButton(T("call_mute_all"))
+        self.btn_deafen.setCheckable(True)
+        self.btn_deafen.setToolTip(T("call_mute_all_hint"))
+        self.btn_hangup = QPushButton(T("hangup"))
+        self.btn_hangup.setStyleSheet("background:#d93025; color:white; font-weight:600; padding:8px 16px;")
+        for b in (self.btn_answer, self.btn_reject, self.btn_mute, self.btn_deafen, self.btn_hangup):
+            b.setAutoDefault(False)
+            b.setDefault(False)
+            btns.addWidget(b)
+        self.btn_answer.clicked.connect(lambda: self.on_answer and self.on_answer())
+        self.btn_reject.clicked.connect(lambda: self.on_reject and self.on_reject())
+        self.btn_hangup.clicked.connect(lambda: self.on_hangup and self.on_hangup())
+        self.btn_mute.toggled.connect(self._on_mute_toggled)
+        self.btn_deafen.toggled.connect(self._on_deafen_toggled)
+
+        #: What the other side told us about their microphone/speakers.
+        self.remote_state_label = QLabel("")
+        self.remote_state_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.remote_state_label.setWordWrap(True)
+        self.remote_state_label.setStyleSheet("color:#f2a33c;")
+
+        lay.addWidget(self.avatar)
+        lay.addWidget(self.name_label)
+        lay.addWidget(self.status_label)
+        lay.addWidget(self.remote_state_label)
+        lay.addLayout(btns)
+        self.set_state("idle")
+
+    def _on_mute_toggled(self, checked: bool) -> None:
+        # Unmuting must also un-deafen: "sound and me" cannot stay half-on.
+        if not checked and self.btn_deafen.isChecked():
+            self.btn_deafen.blockSignals(True)
+            self.btn_deafen.setChecked(False)
+            self.btn_deafen.blockSignals(False)
+            self.btn_deafen.setText(T("call_mute_all"))
+            if self.on_deafen:
+                self.on_deafen(False)
+        self.btn_mute.setText(T("call_mute_me_on") if checked else T("call_mute_me"))
+        if self.on_mute:
+            self.on_mute(checked)
+
+    def _on_deafen_toggled(self, checked: bool) -> None:
+        # Deafening implies muting the microphone; mirror that on the button
+        # without emitting a second, contradictory toggle.
+        if checked != self.btn_mute.isChecked():
+            self.btn_mute.blockSignals(True)
+            self.btn_mute.setChecked(checked)
+            self.btn_mute.blockSignals(False)
+            self.btn_mute.setText(T("call_mute_me_on") if checked else T("call_mute_me"))
+            if self.on_mute:
+                self.on_mute(checked)
+        self.btn_deafen.setText(T("call_mute_all_on") if checked else T("call_mute_all"))
+        if self.on_deafen:
+            self.on_deafen(checked)
+
+    def set_local_flags(self, muted: bool, deafened: bool) -> None:
+        """Reflect the session's actual flags without re-emitting signals."""
+        for button, checked in ((self.btn_mute, muted), (self.btn_deafen, deafened)):
+            button.blockSignals(True)
+            button.setChecked(bool(checked))
+            button.blockSignals(False)
+        self.btn_mute.setText(T("call_mute_me_on") if muted else T("call_mute_me"))
+        self.btn_deafen.setText(T("call_mute_all_on") if deafened else T("call_mute_all"))
+
+    def set_remote_flags(self, muted: bool, deafened: bool) -> None:
+        self._remote_flags = (bool(muted), bool(deafened))
+        parts: list[str] = []
+        if deafened:
+            parts.append(T("call_remote_sound_off"))
+        if muted or deafened:
+            parts.append(T("call_remote_mic_off"))
+        self.remote_state_label.setText(" · ".join(parts))
+
+    def _peer_display(self) -> str:
+        return self._peer_name or T("call_peer")
+
+    def _render_captions(self) -> None:
+        """Draw the language-dependent lines for the state we are already in.
+
+        set_state() does more than this: it resets the local mute flags and
+        restarts the duration timer.  A language switch must touch captions
+        only, so it calls this half.
+        """
+        display = self._peer_display()
+        state = self._state
+        if state in ("incoming", "ringing"):
+            self.status_label.setText(T("call_incoming_from", name=display))
+        elif state == "outgoing":
+            self.status_label.setText(T("call_calling"))
+        elif state == "connecting":
+            self.status_label.setText(T("connecting"))
+        elif state == "active":
+            self._update_duration()
+        else:
+            self.status_label.setText("")
+        self.btn_hangup.setText(
+            T("cancel") if state in ("outgoing", "connecting") else T("hangup")
+        )
+        self.setWindowTitle(T("call_window_title", name=display))
+
+    def retranslate(self) -> None:
+        """Redraw the call window without disturbing the live session."""
+        if not self._peer_name:
+            self.name_label.setText(T("call_peer"))
+        self._render_captions()
+        if self._remote_flags is not None:
+            self.set_remote_flags(*self._remote_flags)
+        self.btn_answer.setText(T("call_answer"))
+        self.btn_reject.setText(T("call_decline"))
+        self.btn_mute.setToolTip(T("call_mute_me_hint"))
+        self.btn_deafen.setToolTip(T("call_mute_all_hint"))
+        self.btn_mute.setText(T("call_mute_me_on") if self.btn_mute.isChecked() else T("call_mute_me"))
+        self.btn_deafen.setText(T("call_mute_all_on") if self.btn_deafen.isChecked() else T("call_mute_all"))
+
+    def set_state(self, state: str, name: str | None = None) -> None:
+        if state != "idle":
+            self._closing = False
+        self._state = state
+        if name:
+            self._peer_name = name
+            self.name_label.setText(name)
+        incoming = state in ("incoming", "ringing")
+        dialing = state in ("outgoing", "connecting")
+        active = state == "active"
+        if not active:
+            self.remote_state_label.clear()
+            self._remote_flags = None
+        if state in ("idle", "incoming", "ringing", "outgoing"):
+            # A new call always starts with microphone and speakers on.
+            self.set_local_flags(False, False)
+        self.btn_answer.setVisible(incoming)
+        self.btn_reject.setVisible(incoming)
+        self.btn_mute.setVisible(active)
+        self.btn_deafen.setVisible(active)
+        self.btn_hangup.setVisible(active or dialing)
+        if incoming:
+            self._stop_timer()
+            self.avatar.setText("\U0001F4DE")
+        elif active:
+            self.avatar.setText("\U0001F50A")
+            self._start_timer()
+        else:
+            self._stop_timer()
+        self._render_captions()
+
+    def _start_timer(self) -> None:
+        if not self._timer.isActive():
+            self._secs = 0
+            self._update_duration()
+            self._timer.start()
+
+    def _stop_timer(self) -> None:
+        self._timer.stop()
+        self._secs = 0
+
+    def _tick(self) -> None:
+        self._secs += 1
+        self._update_duration()
+
+    def _update_duration(self) -> None:
+        m, s = divmod(self._secs, 60)
+        self.status_label.setText(T("call_in_call", time=f"{m:02d}:{s:02d}"))
+
+    def closeEvent(self, event) -> None:
+        self._stop_timer()
+        if not self._closing:
+            self._closing = True
+            state = self._state
+            self._state = "idle"
+            cb = None
+            if state in ("incoming", "ringing"):
+                cb = self.on_reject
+            elif state != "idle":
+                cb = self.on_hangup
+            if cb:
+                cb()
+        event.accept()
+
+
+class T2TView(QWidget):
+    _call_state_sig = pyqtSignal(str)
+    #: A message the user is not looking at ("from", "text"); the hub shows it
+    #: in the system tray.  Only private chats notify — BayEvery and rooms stay
+    #: silent by design.
+    message_notice = pyqtSignal(str, str)
+
+    #: How many drawn lines are kept so they can be copied or quoted; older
+    #: ones drop out of the registry, never off the screen.
+    MAX_QUOTED_LINES = 2000
+
+    def __init__(self, account, network, t2t_service, parent=None):
+        super().__init__(parent)
+        self.account = account
+        self.network = network
+        self.svc = t2t_service
+        self.current_mode = "enet"
+        self.current_target = ""  # nid or linklocal
+        self.current_contact_id = ""
+        self._call: VoiceSession | None = None
+        self._call_dialog: CallDialog | None = None
+        self._call_peer_display = ""
+        self._loop_ref = None
+        self._call_target_mode = ""
+        self._call_target_value = ""
+        self._pending_call_payload: dict | None = None
+        self._pending_call_ice: dict[str, list[object]] = {}
+        #: Recipe for a chat title that embeds a chrome label (an ad-hoc LAN chat).
+        self._title_recipe = None
+        #: Which caption the compact call indicator currently shows.
+        self._call_status_key = "call_idle"
+        # (mode, nid|linklocal) -> when we last answered their key-exchange
+        # hello.  Answers are marked as replies and never answered themselves,
+        # so this only stops a burst of hellos from becoming a burst of replies.
+        # (It used to be a set filled once per session, so a peer who restarted
+        # never got our key again and could not write to us.)
+        self._presence_echoed: dict[tuple[str, str], float] = {}
+        # Rendered conversation per contact, so switching back is instant and
+        # nothing is ever wiped just because the user looked at another chat.
+        self._chat_cache: dict[str, str] = {}
+        #: Message ids already rendered per contact.  Lets a background refresh
+        #: append only what is new instead of duplicating the whole thread.
+        self._rendered_ids: dict[str, set[str]] = {}
+        #: Incoming message ids already added to a thread.  A retry can hand us
+        #: the same message twice; the receipt is repeated but the line is not.
+        self._seen_incoming: dict[str, set[str]] = {}
+        #: cid -> {message id: (mode, target)}: messages delivered but not yet
+        #: marked read.  Opening the chat sends their read receipts.
+        self._pending_receipts: dict[str, dict[str, tuple[str, str]]] = {}
+        #: Latest outbox snapshot, shown in the queue window and counted on its
+        #: button.  None until the network thread has answered once.
+        self._outbox_rows: list[dict] | None = None
+        self._outbox_dialog: OutboxDialog | None = None
+        #: msg_id -> monotonic time of the last resend.  A burst of presence
+        #: updates must not hand the same queued row to the network twice.
+        self._recent_resends: dict[str, float] = {}
+        #: Contact ids the user pinned ("закреп").  Kept on disk so a restart
+        #: does not silently unpin everything.
+        self._pins: set[str] = set()
+        # Pins name conversations, so they belong to the account that made
+        # them: a global file carried one account's pinned ids into another's
+        # list (and could re-pin a chat that account had never opened).
+        self._pins_path = account_storage_dir(account) / "t2t_pins.json"
+        self._load_pins()
+        self._call_timeout = QTimer(self)
+        self._call_timeout.setSingleShot(True)
+        self._call_timeout.timeout.connect(self._call_timed_out)
+        #: Outgoing calls ring with the fixed cellular tone, not the chosen
+        #: ringtone: until somebody answers there is nothing to customise.
+        self._ringback = RingbackTone(self)
+        self._call_state_sig.connect(self._on_call_state)
+        # Messages written before the recipient's key arrived are re-requested
+        # on this cadence until the key comes (the person may simply be offline).
+        self._outbox_timer = QTimer(self)
+        self._outbox_timer.setInterval(15_000)
+        self._outbox_timer.timeout.connect(self._retry_outbox)
+        self._outbox_timer.start()
+
+        root = QHBoxLayout(self)
+        splitter = QSplitter()
+
+        left = QWidget()
+        left_l = QVBoxLayout(left)
+        self.mode_tabs = QTabWidget()
+        self.list_enet = QListWidget()
+        self.list_local = QListWidget()
+        # The conversation column reads like a Discord sidebar: charcoal rows,
+        # round avatars, a pill on the selected chat.
+        for lw in (self.list_enet, self.list_local):
+            dsstyle.apply_ds_list(lw)
+        dsstyle.style_list(self.mode_tabs)
+        self.mode_tabs.addTab(self.list_enet, T("enet"))
+        self.mode_tabs.addTab(self.list_local, T("locals"))
+        self.mode_tabs.currentChanged.connect(self._mode_changed)
+        self.list_enet.itemClicked.connect(lambda it: self._select_contact(it, "enet"))
+        self.list_local.itemClicked.connect(lambda it: self._select_contact(it, "locals"))
+        # A chat the user never asked for has to be removable by hand too.
+        for lw in (self.list_enet, self.list_local):
+            lw.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            lw.customContextMenuRequested.connect(
+                lambda pos, w=lw: self._contact_menu(w, pos)
+            )
+
+        search_row = QHBoxLayout()
+        self.search = QLineEdit()
+        self.search.setPlaceholderText(T("search_nid"))
+        self.btn_find = QPushButton("→")
+        self.btn_find.clicked.connect(self._find)
+        search_row.addWidget(self.search)
+        search_row.addWidget(self.btn_find)
+
+        left_l.addLayout(search_row)
+        left_l.addWidget(self.mode_tabs)
+
+        right = QWidget()
+        right_l = QVBoxLayout(right)
+        self.chat_title = QLabel(T("no_chat"))
+        self.chat_title.setTextFormat(Qt.TextFormat.RichText)
+        self.chat_title.linkActivated.connect(self._open_profile_link)
+        self.crypto_status = QLabel(T("e2ee_waiting"))
+        self.call_status = QLabel(T("call_idle"))
+        #: The newest delivery fact for this conversation («доставлено»,
+        #: «прочитано»), or how many messages are still waiting in the outbox.
+        self.delivery_status = QLabel("")
+        self.delivery_status.setStyleSheet("color:#8fa1b3;")
+        #: (translation key, kwargs) of the delivery line, so a language switch
+        #: redraws it without losing which fact it was showing.
+        self._delivery_recipe: tuple[str, dict] | None = None
+        self.chat = QTextBrowser()
+        self.chat.setOpenExternalLinks(False)
+        self.chat.setOpenLinks(False)
+        self.chat.anchorClicked.connect(self._handle_chat_link)
+        # Right-clicking a line copies it or quotes it: the pane is read-only,
+        # so Qt's own menu would only offer the selection.
+        self.chat.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.chat.customContextMenuRequested.connect(self._chat_context_menu)
+        self.chat.setToolTip(T("t2t_chat_hint"))
+        self.setAcceptDrops(True)
+        # Stored-history search.  The matches come from the encrypted database
+        # through the network thread, so this row only asks and then paints what
+        # it is handed back; the list appears only while it holds results.
+        hist_row_q = QHBoxLayout()
+        self.hist_query = QLineEdit()
+        self.hist_query.setPlaceholderText(T("t2t_history_search"))
+        self.hist_query.returnPressed.connect(self._search_history)
+        self.btn_hist_find = QPushButton(T("t2t_history_find"))
+        self.btn_hist_find.clicked.connect(self._search_history)
+        hist_row_q.addWidget(self.hist_query, 1)
+        hist_row_q.addWidget(self.btn_hist_find)
+        self.hist_results = QListWidget()
+        self.hist_results.setMaximumHeight(140)
+        self.hist_results.setToolTip(T("t2t_history_hint"))
+        self.hist_results.setVisible(False)
+        self.hist_results.itemDoubleClicked.connect(self._jump_to_result)
+        # The composer owns the look: one rounded field, round glyph actions
+        # inside it (attach, photo, call) and the send arrow at its right edge.
+        self.input = ChatInput()
+        self.input.setPlaceholderText(T("t2t_input_hint"))
+        self.input.returnPressed.connect(self._send)
+        self.input.image_pasted.connect(self._attach_path)
+        self.composer = Composer(self.input, actions=("attach", "photo", "call"))
+        self.btn_send = self.composer.btn_send
+        self.btn_send.clicked.connect(self._send)
+        self.btn_photo = self.composer.action("photo")
+        self.btn_photo.clicked.connect(lambda: self._send_file(True))
+        self.btn_file = self.composer.action("attach")
+        self.btn_file.clicked.connect(lambda: self._send_file(False))
+        self.btn_call = self.composer.action("call")
+        self.btn_call.clicked.connect(self._start_call)
+        for btn, key in ((self.btn_send, "send"), (self.btn_photo, "photo"),
+                         (self.btn_file, "attach"), (self.btn_call, "call")):
+            btn.setText(T(key))
+        # The line a reply answers is shown above the input, not inside it: the
+        # text being typed is the user's and must not be mixed with a quote.
+        self.reply_label = QLabel("")
+        self.reply_label.setTextFormat(Qt.TextFormat.RichText)
+        self.reply_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.btn_reply_clear = QPushButton("✕")
+        self.btn_reply_clear.setFixedWidth(28)
+        self.btn_reply_clear.setToolTip(T("t2t_reply_clear_hint"))
+        self.btn_reply_clear.clicked.connect(self._clear_reply)
+        reply_row = QHBoxLayout()
+        reply_row.addWidget(self.reply_label, 1)
+        reply_row.addWidget(self.btn_reply_clear)
+        self.reply_bar = QWidget()
+        self.reply_bar.setLayout(reply_row)
+        self.reply_bar.setVisible(False)
+        # History/pin controls.  The conversation is already persisted per
+        # message; these give the user a way to keep a chat at hand and to take
+        # a copy of it out of the app.
+        hist_row = QHBoxLayout()
+        self.btn_pin = QPushButton(T("t2t_pin"))
+        self.btn_pin.clicked.connect(self._toggle_pin)
+        self.btn_save_hist = QPushButton(T("t2t_save_history"))
+        self.btn_save_hist.clicked.connect(self._save_history)
+        #: Every message still on its way, with its live status.  Failures and
+        #: stuck retries are only visible here, so it has to be one click away.
+        self.btn_outbox = QPushButton(T("t2t_outbox"))
+        self.btn_outbox.clicked.connect(self.open_outbox)
+        for w in (self.btn_pin, self.btn_save_hist, self.btn_outbox):
+            hist_row.addWidget(w)
+        hist_row.addStretch(1)
+        right_l.addWidget(self.chat_title)
+        right_l.addWidget(self.crypto_status)
+        right_l.addWidget(self.call_status)
+        right_l.addWidget(self.delivery_status)
+        right_l.addLayout(hist_row_q)
+        right_l.addWidget(self.hist_results)
+        right_l.addWidget(self.chat, 1)
+        right_l.addWidget(self.reply_bar)
+        right_l.addWidget(self.composer)
+        right_l.addLayout(hist_row)
+
+        splitter.addWidget(left)
+        splitter.addWidget(right)
+        splitter.setStretchFactor(1, 3)
+        root.addWidget(splitter)
+
+        self._contacts = {"enet": {}, "locals": {}}
+        self._set_call_ui("idle")
+        self._load_contacts_tries = 0
+        #: Unread counts and unfinished lines per conversation.  Both live in
+        #: the encrypted database, so closing the app neither forgets what
+        #: arrived unread nor throws away a half-typed message.
+        self._unread: dict[str, int] = {}
+        self._drafts: dict[str, str] = {}
+        #: The line each message id is on screen as: who said it and what they
+        #: said.  Right-clicking the pane resolves a line to this, and a reply
+        #: quotes from it.  Bounded to the newest lines of the session.
+        self._lines: dict[str, dict] = {}
+        #: Quote waiting per conversation: a quote belongs to the chat it was
+        #: picked in and reappears when the user comes back to it.
+        self._replies: dict[str, dict] = {}
+        #: A restored or cleared draft is not the user typing; without this the
+        #: write-back would immediately re-save what we just set.
+        self._draft_loading = False
+        self._draft_timer = QTimer(self)
+        self._draft_timer.setSingleShot(True)
+        self._draft_timer.setInterval(400)
+        self._draft_timer.timeout.connect(self._save_draft)
+        self.input.textChanged.connect(lambda _t: self._draft_timer.start())
+        try:
+            self.network.chat_states_ready.connect(self.on_chat_states)
+            self.network.chat_unread_changed.connect(self.on_chat_unread)
+            self.network.history_searched.connect(self.on_history_results)
+            self.network.history_loaded.connect(self.on_history_loaded)
+            self.network.contacts_loaded.connect(self.on_contacts_loaded)
+            self.network.contact_history.connect(self.on_contact_history)
+            self.network.outbox_changed.connect(self.on_outbox_changed)
+            self.network.outbox_retry.connect(self.on_outbox_retry)
+        except Exception:
+            pass
+        #: A search hit the open page does not contain: (chat id, message id),
+        #: cleared once the pane has been scrolled to it.
+        self._jump_target: tuple[str, str] = ("", "")
+        #: Whether a whole-conversation read is already in flight for that jump.
+        self._loading_all = False
+        # Restore contacts saved in earlier sessions.  Without this the left
+        # panel started empty every launch and only repopulated as peers were
+        # seen live — saved contacts were effectively write-only.  The network
+        # thread starts after this constructor, so retry until its loop exists.
+        QTimer.singleShot(0, self.load_contacts)
+
+    def retranslate(self) -> None:
+        self.mode_tabs.setTabText(0, T("enet"))
+        self.mode_tabs.setTabText(1, T("locals"))
+        self.search.setPlaceholderText(T("search_nid") if self.current_mode == "enet" else T("search_linklocal"))
+        self.btn_send.setText(T("send"))
+        self.btn_photo.setText(T("photo"))
+        self.btn_file.setText(T("attach"))
+        self.btn_call.setText(T("call"))
+        self._refresh_pin_button()
+        self.btn_save_hist.setText(T("t2t_save_history"))
+        self._update_outbox_button()
+        self._refresh_delivery_status()
+        if self._outbox_dialog is not None:
+            self._outbox_dialog.retranslate()
+        self.hist_query.setPlaceholderText(T("t2t_history_search"))
+        self.btn_hist_find.setText(T("t2t_history_find"))
+        self.hist_results.setToolTip(T("t2t_history_hint"))
+        self.input.setPlaceholderText(T("t2t_input_hint"))
+        self.chat.setToolTip(T("t2t_chat_hint"))
+        self.btn_reply_clear.setToolTip(T("t2t_reply_clear_hint"))
+        self._show_reply_bar()
+        self._update_crypto_status()
+        # The call badge follows the call, not a fixed key.
+        self.call_status.setText(T(self._call_status_key))
+        if self._title_recipe is not None:
+            self.chat_title.setText(self._title_recipe())
+        elif not self.current_contact_id:
+            self.chat_title.setText(T("no_chat"))
+        if self._call_dialog is not None:
+            self._call_dialog.retranslate()
+
+    def _set_call_status(self, key: str) -> None:
+        """Show the compact call badge and remember its key for a retranslation."""
+        self._call_status_key = key
+        self.call_status.setText(T(key))
+
+    def _set_call_ui(self, state: str, name: str | None = None) -> None:
+        # Compact indicator in the main window; the real controls live in the
+        # separate CallDialog window.
+        self._set_call_status("call_idle" if state == "idle" else f"call_{state}")
+        self.btn_call.setEnabled(state == "idle")
+        if state == "idle":
+            self._call_peer_display = ""
+            self._close_call_dialog()
+            return
+        display = name or self._call_peer_display or self._display_name_for(
+            self._call_target_mode or self.current_mode,
+            self._call_target_value or self.current_target,
+        )
+        self._call_peer_display = display
+        dlg = self._ensure_call_dialog()
+        dlg.set_state(state, display)
+        if not dlg.isVisible():
+            dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+
+    def _ensure_call_dialog(self) -> "CallDialog":
+        if self._call_dialog is None:
+            dlg = CallDialog(self)
+            dlg.on_answer = self._accept_pending_call
+            dlg.on_reject = self._reject_pending_call
+            dlg.on_hangup = self._hangup
+            dlg.on_mute = self._on_call_mute
+            dlg.on_deafen = self._on_call_deafen
+            self._call_dialog = dlg
+        return self._call_dialog
+
+    def _close_call_dialog(self) -> None:
+        dlg = self._call_dialog
+        self._call_dialog = None
+        if dlg is not None:
+            dlg.set_state("idle")
+            dlg.close()
+            dlg.deleteLater()
+
+    def _display_name_for(self, mode: str, target: str) -> str:
+        if not target:
+            return T("member_unknown")
+        for prof in self._contacts.get(mode, {}).values():
+            key = prof.get("linklocal") if mode == "locals" else prof.get("nid")
+            if key == target and prof.get("name"):
+                return str(prof["name"])
+        try:
+            prof = self.svc._remote_profile(mode, target) or {}
+        except Exception:
+            prof = {}
+        if isinstance(prof, dict) and prof.get("name"):
+            return str(prof["name"])
+        return str(target)[:16]
+
+    def _on_call_mute(self, checked: bool) -> None:
+        if self._call:
+            self._call.set_muted(checked)
+
+    def _on_call_deafen(self, checked: bool) -> None:
+        # Checked now means "deafened" ("mute sound and me too"), not "speaker
+        # on".  The old inverted mapping is why the button looked dead.
+        if self._call:
+            self._call.set_deafened(checked)
+
+    def _on_call_flags(self, flags: dict) -> None:
+        """Session flags changed: mirror them locally and tell the peer."""
+        muted = bool((flags or {}).get("muted"))
+        deafened = bool((flags or {}).get("deafened"))
+        if self._call_dialog is not None:
+            self._call_dialog.set_local_flags(muted, deafened)
+        self._send_call_state(muted=muted, deafened=deafened)
+
+    def _submit_signal(self, pkt: dict, mode: str, target: str) -> None:
+        """Send call signalling, sealed end-to-end once the peer's key is known."""
+        if not target or self.network is None:
+            return
+        seal = getattr(self.svc, "seal_call_signal", None)
+        if seal is not None:
+            pkt = seal(pkt, mode, target)
+        if mode == "locals":
+            self.network.submit({"op": "send_linklocal", "linklocal": target, "packet": pkt})
+        else:
+            self.network.submit({"op": "send_nid", "nid": target, "packet": pkt})
+
+    def _send_call_state(self, muted: bool, deafened: bool) -> None:
+        if not self._call_target_value:
+            return
+        mode = self._call_target_mode or self.current_mode
+        pkt = t2t_proto.make_call_signal(
+            "call_state",
+            call_id=getattr(self._call, "call_id", ""),
+            sender_profile=self.account.public_profile(),
+            transport=mode,
+            muted=bool(muted),
+            deafened=bool(deafened),
+        )
+        self._submit_signal(pkt, mode, self._call_target_value)
+
+    def _on_call_state(self, state: str) -> None:
+        # Runs on the GUI thread (marshalled from aiortc's asyncio thread).
+        if state in ("connected", "receiving-audio"):
+            self._ringback.stop()
+            self._stop_ringtone()
+            if self._call is not None:
+                # Media is flowing: the 30 s "nobody answered" deadline no
+                # longer applies.  Leaving it armed hung up working calls as
+                # soon as the conversation got interesting.
+                self._call_timeout.stop()
+                self._set_call_ui("active")
+        elif state in ("failed", "closed"):
+            self._call_timeout.stop()
+            self._ringback.stop()
+            self._stop_ringtone()
+            if self._call is not None:
+                self.chat.append(f"<i>{T('call_ended_lost')}</i>")
+                self._hangup()
+        elif state == "disconnected":
+            if self._call is not None:
+                # ICE can recover; give it the same window as the initial
+                # connect instead of leaving a dead call on screen forever.
+                self._call_timeout.start(30_000)
+            self._set_call_status("call_reconnecting")
+        elif isinstance(state, str) and state.startswith("error:audio:"):
+            self._set_call_status("call_audio_error")
+
+    def _call_timed_out(self) -> None:
+        if self._call or self._pending_call_payload:
+            self.chat.append(f"<i>{T('call_timed_out')}</i>")
+            self._hangup()
+
+    def _update_crypto_status(self) -> None:
+        remote = self.svc._remote_profile(self.current_mode, self.current_target) if self.current_target else {}
+        if remote.get("ecdh_pub") and self.account.ecdh_pub:
+            self.crypto_status.setText(T("e2ee_encrypted"))
+            self.crypto_status.setStyleSheet("color:#00c853")
+        elif self.current_target:
+            self.crypto_status.setText(T("e2ee_waiting"))
+            self.crypto_status.setStyleSheet("color:#ffab00")
+        else:
+            self.crypto_status.setText(T("e2ee_select"))
+            self.crypto_status.setStyleSheet("")
+
+    @staticmethod
+    def _row_profile(row: dict) -> dict:
+        """A contact row's profile as a dict.
+
+        The column is stored as JSON text, so a row read straight from the
+        database carries a string while one built in memory carries a dict.
+        """
+        profile = (row or {}).get("profile_json")
+        if isinstance(profile, str):
+            import json
+            try:
+                profile = json.loads(profile)
+            except Exception:
+                profile = {}
+        return dict(profile) if isinstance(profile, dict) else {}
+
+    @staticmethod
+    def _is_discovery_leftover(row: dict, profile: dict) -> bool:
+        """A saved chat that only a handshake could have written.
+
+        Older builds turned every LAN announce and every mesh neighbour into a
+        contact, so the list filled up with machines nobody added.  Nothing was
+        ever written to one of those threads and no key was ever exchanged with
+        it, which is what makes them recognisable: a chat the user really opened
+        has either a message or the peer's key by the time the list is next read.
+        """
+        if float(row.get("last_message_ts") or 0) > 0:
+            return False
+        if float(row.get("created_ts") or 0) > 0:
+            # The user opened this chat themselves; a quiet thread is still theirs.
+            return False
+        profile = profile if isinstance(profile, dict) else {}
+        return not (profile.get("ecdh_pub")
+                    or T2TView._row_profile(row).get("ecdh_pub"))
+
+    def load_contacts(self) -> None:
+        if not self.network._loop:
+            # The network thread has not opened its loop yet; come back a
+            # little later instead of giving up (bounded so a dead network
+            # thread cannot spin this forever).
+            self._load_contacts_tries += 1
+            if self._load_contacts_tries <= 40:
+                QTimer.singleShot(500, self.load_contacts)
+            return
+        # Asked of the storage thread rather than awaited here: that thread runs
+        # asyncio with no Qt event loop, so a coroutine there cannot post work
+        # back to the GUI with a timer.  Its signal can.
+        self.network.submit({"op": "load_contacts"})
+
+    def on_contacts_loaded(self, rows: list) -> None:
+        """Fill the chat lists from the stored contacts.
+
+        Older builds saved every peer it met and restored all of them, so the
+        lists opened on machines nobody had talked to.  A row only earns its
+        place once it has a key or a message.
+        """
+        for row in rows or []:
+            profile = self._row_profile(row)
+            profile.setdefault("name", row.get("display_name") or row.get("id"))
+            profile.setdefault("nid", row.get("nid") or "")
+            profile.setdefault("linklocal", row.get("linklocal") or "")
+            profile.setdefault("color", row.get("color") or "#88aaff")
+            profile.setdefault("n_font", row.get("n_font") or "Verdana")
+            if self._is_own_profile(profile):
+                # A database written by an older build can still contain the
+                # account's own announcement even though new writes refuse it.
+                self.network.submit(
+                    {"op": "delete_contact", "contact_id": row.get("id") or ""}
+                )
+                continue
+            if self._is_discovery_leftover(row, profile):
+                self.network.submit(
+                    {"op": "delete_contact", "contact_id": row.get("id") or ""}
+                )
+                continue
+            self._add_contact_ui(
+                row.get("mode") or "enet",
+                profile,
+                row.get("peer_id") or "",
+                persist=False,
+            )
+
+    def _mode_changed(self, idx: int) -> None:
+        self.current_mode = "enet" if idx == 0 else "locals"
+        self.search.setPlaceholderText(
+            T("search_nid") if self.current_mode == "enet" else T("search_linklocal")
+        )
+        self._update_crypto_status()
+
+    def _select_contact(self, item: QListWidgetItem, mode: str) -> None:
+        data = item.data(Qt.ItemDataRole.UserRole) or {}
+        cid = data.get("id", "")
+        # A jump queued for a different conversation dies the moment the user
+        # clicks into another one, whether that click switches chats or re-clicks
+        # the chat already on screen.
+        if self._jump_target[0] and self._jump_target[0] != cid:
+            self._jump_target = ("", "")
+            self._loading_all = False
+        # Re-clicking the conversation already on screen must not wipe it.  This
+        # is the whole bug: every click used to clear the pane and then refill it
+        # asynchronously, so a second look at the same chat lost what was there.
+        if cid and cid == self.current_contact_id:
+            self._update_crypto_status()
+            self._show_reply_bar()
+            self.mark_current_read()
+            return
+        # Keep hold of the conversation we are leaving before switching away.
+        if self.current_contact_id:
+            self._chat_cache[self.current_contact_id] = self.chat.toHtml()
+            self._drafts[self.current_contact_id] = str(self.input.text() or "")
+        self.current_mode = mode
+        self.current_target = data.get("nid") if mode == "enet" else data.get("linklocal")
+        self.current_contact_id = cid
+        self.svc.remember_profile(data)
+        name = str(data.get("display_name") or data.get("name") or self.current_target or T("member_unknown"))
+        self._title_recipe = None
+        self.chat_title.setText(
+            nick_html(
+                name,
+                data.get("color", "#fff"),
+                data.get("n_font", "Verdana"),
+                (data.get("nid") or "")[:6],
+                nid=str(data.get("nid") or ""),
+            )
+        )
+        self._update_crypto_status()
+        self._refresh_pin_button()
+        self._show_reply_bar()
+        self._load_history()
+        self._restore_draft(cid)
+        self.mark_current_read()
+        self._request_key_if_missing(mode, self.current_target)
+
+    def _adopt_chat(self, mode: str, cid: str, target: str, profile: dict) -> None:
+        """Show a live message in a conversation nobody had open.
+
+        The header, pin state and reply bar have to follow the new target, or
+        the line appears under the previous chat's title.  Stored history is
+        deliberately not requested here: the live line is already on the pane,
+        and a page arriving later would append older messages below it.
+        """
+        self.current_mode = mode
+        self.current_target = target
+        self.current_contact_id = cid
+        self.svc.remember_profile(profile)
+        name = str(profile.get("name") or target or T("member_unknown"))
+        self._title_recipe = None
+        self.chat_title.setText(
+            nick_html(
+                name,
+                profile.get("color", "#fff"),
+                profile.get("n_font", "Verdana"),
+                str(profile.get("nid") or "")[:6],
+                nid=str(profile.get("nid") or ""),
+            )
+        )
+        self._update_crypto_status()
+        self._refresh_pin_button()
+        self._show_reply_bar()
+        self.mark_current_read()
+
+    def _request_key_if_missing(self, mode: str, target: str) -> None:
+        """Ask for the peer's key as soon as their chat is opened.
+
+        By the time the user has typed the first line the answer is usually
+        back, so the message goes out encrypted straight away.
+        """
+        if target and not self.svc.has_key(mode, target):
+            self.svc.request_key(mode, target)
+
+    def announce_profile(self) -> None:
+        """Send the edited profile to the conversation currently on screen.
+
+        The presence exchange is both a key exchange and a profile update; the
+        regular presence beats are not re-sent when a profile field changes, so
+        without this the other side kept the old status until it asked again.
+        """
+        if not self.current_target:
+            return
+        try:
+            self.svc.request_key(self.current_mode, self.current_target)
+        except Exception:
+            # The edit is already saved; a failed announce must not break it.
+            pass
+
+    def open_chat_with(self, nid: str) -> None:
+        """Open (or create) a private conversation with a Fi.nID.
+
+        Used by Fi.Connections: a member there is already a known person, so
+        the user should land in their chat instead of typing the nID again.
+        """
+        nid = (nid or "").strip()
+        if not nid or self._is_own_profile({"nid": nid}):
+            return
+        if self.mode_tabs.currentIndex() != 0:
+            self.mode_tabs.setCurrentIndex(0)
+        self.current_mode = "enet"
+        peer = None
+        if self.network.node:
+            peer = self.network.node.find_peer_by_nid(nid)
+        profile = dict((peer or {}).get("profile") or {})
+        profile.setdefault("name", nid[:8])
+        profile.setdefault("color", "#88aaff")
+        profile.setdefault("n_font", "Verdana")
+        profile.setdefault("m_font", "Consolas")
+        profile.setdefault("linklocal", "")
+        profile["nid"] = nid
+        self._add_contact_ui("enet", profile, (peer or {}).get("peer_id", ""))
+        self.current_target = nid
+        self.current_contact_id = self.svc.contact_id("enet", nid=nid)
+        name = str(profile.get("name") or nid[:8])
+        self._title_recipe = None
+        self.chat_title.setText(
+            nick_html(
+                name,
+                profile.get("color", "#fff"),
+                profile.get("n_font", "Verdana"),
+                nid[:6],
+                nid=nid,
+            )
+        )
+        self._update_crypto_status()
+        self._refresh_pin_button()
+        self._load_history()
+        self._request_key_if_missing("enet", nid)
+        self.input.setFocus()
+
+    def _find(self) -> None:
+        q = self.search.text().strip()
+        if not q or self._is_own_profile({"nid": q, "linklocal": q}):
+            return
+        mode = self.current_mode
+        if mode == "enet":
+            self.network.submit({"op": "lookup_nid", "nid": q})
+            self.open_chat_with(q)
+        else:
+            profile = {"name": q, "linklocal": q, "nid": "", "color": "#88ff88", "n_font": "Verdana", "m_font": "Consolas"}
+            # The address may have been announced (or messaged us) earlier; use
+            # the name we already know instead of showing the raw linklocal.
+            known = self.svc.known_profile("locals", q) or {}
+            if known.get("name"):
+                profile["name"] = known["name"]
+                profile["nid"] = known.get("nid") or ""
+            if self.network.node:
+                for p in self.network.node.list_lan_peers():
+                    if p.get("linklocal") == q:
+                        profile["name"] = p.get("name", profile["name"])
+                        profile["nid"] = p.get("nid", "")
+                        break
+            self._add_contact_ui("locals", profile, "")
+            # Selecting the row goes through the same path as a click, so the
+            # stored history, draft and read state come with the chat instead
+            # of a bare title over an empty pane.
+            self._open_chat_by_id(self.svc.contact_id("locals", linklocal=q))
+
+    def _is_own_profile(self, profile: dict) -> bool:
+        """Whether an announcement, message or search result is this account.
+
+        Every node sees its own LAN announcement, and older builds saved it as
+        a contact named after the account itself.  A chat with oneself is never
+        useful, so it is rejected before a row or a list item exists.
+        """
+        profile = profile or {}
+        nid = str(profile.get("nid") or "")
+        linklocal = str(profile.get("linklocal") or "")
+        own_nid = str(getattr(self.account, "nid", "") or "")
+        own_linklocal = str(getattr(self.account, "linklocal", "") or "")
+        return bool(
+            (own_nid and nid == own_nid)
+            or (own_linklocal and linklocal == own_linklocal)
+        )
+
+    def _add_contact_ui(self, mode: str, profile: dict, peer_id: str, persist: bool = True) -> None:
+        if self._is_own_profile(profile):
+            return
+        cid = self.svc.contact_id(mode, profile.get("nid", ""), profile.get("linklocal", ""))
+        # Merged into what is already known, and carrying the pinned key: a
+        # keyless description (a LAN announce, a typed-in contact) must neither
+        # erase the key in memory nor overwrite the saved contact without it.
+        self.svc.remember_profile(profile)
+        target = profile.get("linklocal", "") if mode == "locals" else profile.get("nid", "")
+        merged = dict(self._contacts[mode].get(cid) or {})
+        incoming = dict(profile)
+        # A rich presence names both media fields, so an empty one means the
+        # picture was removed — unlike a field the sender simply omitted.  The
+        # status, description and mood are always named by our profiles, so
+        # their empty value clears what we showed before.
+        for field in ("avatar", "banner", *EMPTY_CLEARS_PROFILE_FIELDS):
+            if field in incoming:
+                value = incoming[field]
+                if field == "favorite_games":
+                    merged[field] = clean_games(value)
+                else:
+                    merged[field] = value or ""
+        merged.update({
+            k: v for k, v in incoming.items()
+            if k not in ("avatar", "banner", *EMPTY_CLEARS_PROFILE_FIELDS)
+            and v not in (None, "")
+        })
+        known = self.svc.known_profile(mode, target) if target else {}
+        if known.get("ecdh_pub"):
+            merged["ecdh_pub"] = known["ecdh_pub"]
+        merged["id"] = cid
+        if peer_id:
+            merged["peer_id"] = peer_id
+        profile = merged
+        self._contacts[mode][cid] = profile
+        lw = self.list_enet if mode == "enet" else self.list_local
+        # update or add
+        existing_item = None
+        for i in range(lw.count()):
+            item = lw.item(i)
+            if item and (item.data(Qt.ItemDataRole.UserRole) or {}).get("id") == cid:
+                existing_item = item
+                break
+        if existing_item is not None:
+            existing_item.setData(Qt.ItemDataRole.UserRole, profile)
+            existing_item.setIcon(self._contact_icon(profile))
+            self._apply_pin_markers()
+        else:
+            item = QListWidgetItem(profile.get("name") or cid)
+            item.setData(Qt.ItemDataRole.UserRole, profile)
+            item.setIcon(self._contact_icon(profile))
+            lw.insertItem(0, item)
+            self._apply_pin_markers()
+        self._update_crypto_status()
+        if target:
+            self._flush_outbox(mode, target)
+        if not persist:
+            return
+        # persist async via network thread db
+        self.network.submit(
+            {
+                "op": "save_contact",
+                "contact": {
+                    "id": cid,
+                    "mode": mode,
+                    "display_name": profile.get("name") or cid,
+                    "color": profile.get("color", "#88aaff"),
+                    "n_font": profile.get("n_font", "Verdana"),
+                    "m_font": profile.get("m_font", "Consolas"),
+                    "nid": profile.get("nid", ""),
+                    "linklocal": profile.get("linklocal", ""),
+                    "peer_id": peer_id,
+                    "profile_json": profile,
+                },
+            }
+        )
+
+    def _persist_contact(self, cid: str) -> None:
+        """Make the chat on screen a saved one.
+
+        Fi.Locals lists machines seen on the network without writing them down,
+        so the first line typed into one of them has to create the contact: the
+        messages are stored under its id, and an id no list will ever show again
+        is a thread the user cannot open.
+        """
+        profile = dict(self._contacts.get(self.current_mode, {}).get(cid) or {})
+        if not profile:
+            return
+        self._add_contact_ui(
+            self.current_mode, profile, str(profile.get("peer_id") or ""), persist=True
+        )
+
+    def _load_history(self) -> None:
+        """Show a conversation without ever blanking one that is on screen.
+
+        A cached rendering is restored instantly; the database is then consulted
+        only for messages that have not been rendered yet, so switching back and
+        forth neither duplicates the thread nor flashes an empty pane.
+        """
+        cid = self.current_contact_id
+        cached = self._chat_cache.get(cid)
+        if cached is not None:
+            self.chat.setHtml(cached)
+        elif not self._rendered_ids.get(cid):
+            # Truly a first visit: nothing to preserve, so start empty.
+            self.chat.clear()
+        if not cid or not self.network._loop:
+            return
+        self.network.submit({"op": "load_history", "chat_id": cid})
+
+    def on_contact_history(self, cid: str, msgs: list) -> None:
+        """Draw the stored page of one conversation.
+
+        Everything about the pane is re-read here rather than captured at the
+        request: the user may have switched chats, and a live message may have
+        arrived while the query ran.
+        """
+        if not cid or cid != self.current_contact_id:
+            return
+        seen = self._rendered_ids.setdefault(cid, set())
+        fresh = [m for m in (msgs or []) if str(m.get("msg_id") or "") not in seen]
+        if not fresh:
+            return
+        if cid not in self._chat_cache and not seen:
+            # A first visit: the pane is meant to hold this page and nothing
+            # else, so drop whatever transient content is on it.
+            self.chat.clear()
+        for m in fresh:
+            self._append_msg(m)
+            mid = str(m.get("msg_id") or "")
+            if mid:
+                seen.add(mid)
+        self._chat_cache[cid] = self.chat.toHtml()
+
+    # -- pinned chats & history export ------------------------------------
+    def _load_pins(self) -> None:
+        try:
+            if self._pins_path.exists():
+                data = json.loads(self._pins_path.read_text(encoding="utf-8"))
+                self._pins = {str(x) for x in (data or [])}
+        except Exception as exc:  # noqa: BLE001 - pins are a convenience
+            logger.debug("could not read pinned chats: %s", exc)
+            self._pins = set()
+
+    def _save_pins(self) -> None:
+        try:
+            self._pins_path.parent.mkdir(parents=True, exist_ok=True)
+            self._pins_path.write_text(
+                json.dumps(sorted(self._pins), ensure_ascii=False), encoding="utf-8"
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("could not persist pinned chats: %s", exc)
+
+    def _refresh_pin_button(self) -> None:
+        pinned = bool(self.current_contact_id) and self.current_contact_id in self._pins
+        self.btn_pin.setText(T("t2t_pin_on") if pinned else T("t2t_pin"))
+
+    def _toggle_pin(self) -> None:
+        """Keep the current conversation flagged as pinned (закреп)."""
+        cid = self.current_contact_id
+        if not cid:
+            return
+        if cid in self._pins:
+            self._pins.discard(cid)
+        else:
+            self._pins.add(cid)
+        self._save_pins()
+        self._refresh_pin_button()
+        self._apply_pin_markers()
+
+    def _contact_icon(self, profile: dict) -> QIcon:
+        """The sidebar row's avatar — Modern-like only, picture first.
+
+        The classic themes show no tiles at all; the profile card behind a
+        click keeps its picture in every theme.
+        """
+        return dsstyle.member_icon(
+            profile.get("avatar", ""),
+            str(profile.get("name") or profile.get("id") or ""),
+            32,
+        )
+
+    def _apply_pin_markers(self) -> None:
+        """Show which contacts are pinned, without disturbing the selection."""
+        for lw in (self.list_enet, self.list_local):
+            for i in range(lw.count()):
+                item = lw.item(i)
+                if item is None:
+                    continue
+                data = item.data(Qt.ItemDataRole.UserRole) or {}
+                cid = str(data.get("id") or "")
+                base = str(data.get("name") or data.get("display_name") or cid)
+                pinned = cid in self._pins
+                unread = int(self._unread.get(cid) or 0)
+                item.setText(
+                    ("\U0001F4CC " if pinned else "")
+                    + base
+                    + (f"  \u25cf{unread}" if unread > 0 else "")
+                )
+                font = item.font()
+                font.setBold(pinned)
+                item.setFont(font)
+
+    # -- unread badges and drafts -------------------------------------------
+    def on_chat_states(self, rows: list) -> None:
+        """Apply the unread counts and drafts stored by earlier sessions."""
+        for row in rows or []:
+            cid = str((row or {}).get("chat_id") or "")
+            if not cid:
+                continue
+            self._unread[cid] = max(0, int((row or {}).get("unread") or 0))
+            self._drafts[cid] = str((row or {}).get("draft") or "")
+        self._apply_pin_markers()
+        if self.current_contact_id:
+            self._restore_draft(self.current_contact_id)
+
+    def on_chat_unread(self, cid: str, count: int) -> None:
+        cid = str(cid or "")
+        if not cid:
+            return
+        if int(count) > 0:
+            self._unread[cid] = int(count)
+        else:
+            self._unread.pop(cid, None)
+        self._apply_pin_markers()
+
+    def _reader_present(self, cid: str) -> bool:
+        """Whether this conversation is on screen in a window the user sees.
+
+        An open chat in a background or hidden window is still unread — the
+        point of the badge is the message nobody has looked at yet.
+        """
+        return bool(cid) and cid == self.current_contact_id and bool(self.isVisible()) and bool(
+            self.window().isActiveWindow()
+        )
+
+    def _mark_read(self, cid: str) -> None:
+        if cid and self.network._loop:
+            self.network.submit({"op": "mark_read", "chat_id": cid})
+
+    def mark_current_read(self) -> None:
+        """The user is looking at this chat: drop its badge and store the read."""
+        cid = self.current_contact_id
+        if not cid or not self.isVisible():
+            return
+        self._unread.pop(cid, None)
+        self._apply_pin_markers()
+        self._mark_read(cid)
+        # The badge is gone, so the sender may now be told the words were read.
+        self._flush_pending_receipts(cid)
+
+    def _save_draft(self) -> None:
+        cid = self.current_contact_id
+        if not cid or self._draft_loading or not self.network._loop:
+            return
+        text = str(self.input.text() or "")
+        self._drafts[cid] = text
+        self.network.submit({"op": "save_chat_state", "chat_id": cid, "draft": text})
+
+    def _restore_draft(self, cid: str) -> None:
+        self._draft_timer.stop()
+        self._draft_loading = True
+        try:
+            self.input.setText(self._drafts.get(cid, ""))
+        finally:
+            self._draft_loading = False
+
+    def _save_history(self) -> None:
+        """Write the current conversation out as HTML or plain text."""
+        cid = self.current_contact_id
+        if not cid:
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self, T("t2t_save_history"), f"t2t-{cid}.html", "HTML (*.html);;Text (*.txt)"
+        )
+        if not path:
+            return
+        try:
+            if path.lower().endswith(".txt"):
+                Path(path).write_text(self.chat.toPlainText(), encoding="utf-8")
+            else:
+                Path(path).write_text(self.chat.toHtml(), encoding="utf-8")
+        except Exception as exc:  # noqa: BLE001 - reported, not raised
+            QMessageBox.warning(self, T("msg_err"), str(exc))
+
+    # -- stored-history search ----------------------------------------------
+    def _search_history(self) -> None:
+        """Ask the storage thread for stored messages containing the query.
+
+        It cannot be answered here: the bodies are sealed in the database, and
+        decrypting a history is work for the storage thread, not the GUI.
+        """
+        q = str(self.hist_query.text() or "").strip()
+        if not q or not self.network._loop:
+            return
+        self.network.submit({"op": "search_history", "query": q})
+
+    def on_history_results(self, query: str, rows: list) -> None:
+        """Show the stored matches, newest first, across every conversation.
+
+        A reply to a query the user has since re-typed is dropped — the list
+        must show what the box currently asks for, not whichever decrypting
+        operation happened to finish last.
+        """
+        if str(query or "").strip() != str(self.hist_query.text() or "").strip():
+            return
+        self.hist_results.clear()
+        for row in rows or []:
+            row = row or {}
+            stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(float(row.get("ts") or 0)))
+            snippet = " ".join(str(row.get("body") or "").split())[:120]
+            item = QListWidgetItem(
+                f"{stamp} · {self._contact_name(str(row.get('contact_id') or ''))}: {snippet}"
+            )
+            item.setData(
+                Qt.ItemDataRole.UserRole,
+                {"chat_id": str(row.get("contact_id") or ""), "msg_id": str(row.get("msg_id") or "")},
+            )
+            self.hist_results.addItem(item)
+        if not self.hist_results.count():
+            self.hist_results.addItem(QListWidgetItem(T("t2t_history_empty")))
+        self.hist_results.setVisible(True)
+
+    def _contact_name(self, cid: str) -> str:
+        for mode in ("enet", "locals"):
+            name = str((self._contacts.get(mode, {}).get(cid) or {}).get("name") or "")
+            if name:
+                return name
+        return cid or "?"
+
+    def _jump_to_result(self, item) -> None:
+        data = item.data(Qt.ItemDataRole.UserRole) or {}
+        cid, mid = str(data.get("chat_id") or ""), str(data.get("msg_id") or "")
+        if not cid or not mid:
+            return
+        if cid != self.current_contact_id and not self._open_chat_by_id(cid):
+            return
+        self._jump_target = (cid, mid)
+        self._try_jump()
+
+    def _open_chat_by_id(self, cid: str) -> bool:
+        """Select a stored conversation from the list, if it is in it."""
+        for lw, mode in ((self.list_enet, "enet"), (self.list_local, "locals")):
+            for i in range(lw.count()):
+                it = lw.item(i)
+                if it and (it.data(Qt.ItemDataRole.UserRole) or {}).get("id") == cid:
+                    lw.setCurrentItem(it)
+                    self._select_contact(it, mode)
+                    return True
+        return False
+
+    def _try_jump(self) -> None:
+        """Scroll to the wanted message, or load the rest of the chat for it."""
+        cid, mid = self._jump_target
+        if not cid or not mid or cid != self.current_contact_id or not self.network._loop:
+            return
+        if mid in self._rendered_ids.get(cid, set()):
+            self._jump_target = ("", "")
+            bar = self.chat.verticalScrollBar()
+            before = bar.value()
+            self.chat.scrollToAnchor(mid)
+            motion.glide_scroll(bar, before, bar.value())
+            return
+        # The stored page shows the newest messages; an older hit needs the
+        # whole conversation before there is anything to scroll to.  Ask once,
+        # otherwise every repaint of the pane would re-submit the same read.
+        if not self._loading_all:
+            self._loading_all = True
+            self.network.submit({"op": "load_all_history", "chat_id": cid})
+
+    def on_history_loaded(self, cid: str, rows: list) -> None:
+        """Rebuild the pane from every stored message and retry the jump."""
+        if cid != self.current_contact_id:
+            return
+        self._loading_all = False
+        self._rendered_ids[cid] = set()
+        self.chat.clear()
+        for row in rows or []:
+            self._append_msg(row or {})
+        self._chat_cache[cid] = self.chat.toHtml()
+        self._try_jump()
+
+    def _append_msg(self, m: dict) -> None:
+        # Remember what is on screen so a later history refresh appends only
+        # what is new instead of repeating the thread.
+        mid = str(m.get("msg_id") or "")
+        if mid and self.current_contact_id:
+            self._rendered_ids.setdefault(self.current_contact_id, set()).add(mid)
+        # A named anchor per message: a history-search result is a stored row,
+        # and this is how clicking it lands on the right line of the pane.
+        anchor = f'<a name="{html.escape(mid, quote=True)}"></a>' if mid else ""
+        direction = m.get("direction", "in")
+        kind = str(m.get("kind") or "text")
+        # Only system notices are translation keys; a user's message that happens
+        # to read like one must be shown exactly as it was written.
+        raw_body = str(m.get("body") or "")
+        body = T(raw_body) if kind == "system" else raw_body
+        meta = m.get("meta") if isinstance(m.get("meta"), dict) else {}
+        # A stored quote goes through the same check as a live one: history is
+        # replayed into the pane, so it must not be able to smuggle markup in.
+        quote = quote_html(self.svc.clean_reply(meta.get("reply_to")))
+        if mid and kind != "system":
+            self._note_line(
+                mid,
+                T("label_you") if direction == "out" else self._contact_name(self.current_contact_id),
+                body or str(meta.get("name") or ""),
+            )
+        if kind == "system":
+            # ``body`` is relayed from the wire and replayed from history, so it
+            # must never be injected into the document as markup.
+            self.chat.append(
+                anchor
+                + f'<div style="background:rgba(128,128,128,0.25);color:#999;padding:4px;">'
+                f"{html.escape(body)}</div>"
+            )
+            return
+        who = T("label_you") if direction == "out" else T("label_peer")
+        if kind == "text":
+            status_mark = ""
+            if direction == "out":
+                glyph, color = STATUS_GLYPHS.get(str(meta.get("status") or ""), ("", ""))
+                if glyph:
+                    status_mark = f" <span style='color:{color};'>{glyph}</span>"
+            self.chat.append(f"{anchor}{quote}<b>{who}:</b> {html.escape(body)}{status_mark}")
+        elif kind in ("photo", "file"):
+            own = direction == "out"
+            label = T(f'{"your" if own else "peer"}_{kind}')
+            name = html.escape(str(meta.get("name") or T("attach_kind_file")))
+            local = str(meta.get("local_path") or "")
+            url = QUrl.fromLocalFile(local).toString() if local else ""
+            if kind == "photo" and url:
+                self.chat.append(f"{anchor}{quote}<b>{label}</b><br><img src='{url}' width='400'>")
+            elif url:
+                self.chat.append(f"{anchor}{quote}<b>{label}</b> <a href='{url}'>{name}</a>")
+            else:
+                self.chat.append(f"{anchor}{quote}<b>{label}</b> {name}")
+        else:
+            self.chat.append(f"{anchor}{quote}<b>{who}:</b> [{html.escape(kind)}] {html.escape(body)}")
+
+    # -- convenient input: quoting, dropping, pasting ----------------------
+    def _note_line(self, mid: str, name: str, text: str) -> None:
+        """Remember a drawn line so right-clicking it can copy or quote it."""
+        self._lines[str(mid)] = {"name": str(name or T("member_unknown")), "text": str(text or "")}
+        # A long session must not grow this without limit; the oldest lines are
+        # the ones nobody is answering any more.
+        while len(self._lines) > self.MAX_QUOTED_LINES:
+            self._lines.pop(next(iter(self._lines)))
+
+    def _message_at(self, pos) -> str:
+        """The message id drawn at a point of the pane, or "" for none.
+
+        Every message line begins with a named anchor of its own id, and Qt
+        keeps that anchor as a character format of the block, so the line under
+        the cursor gives up its id without a second copy of the transcript.
+        """
+        block = self.chat.cursorForPosition(pos).block()
+        scan = QTextCursor(block)
+        guard = 0
+        while not scan.atBlockEnd() and guard < 400:
+            guard += 1
+            fmt = scan.charFormat()
+            if fmt.isAnchor():
+                for name in fmt.anchorNames():
+                    if str(name) in self._lines:
+                        return str(name)
+            if not scan.movePosition(QTextCursor.MoveOperation.NextCharacter):
+                break
+        return ""
+
+    def _chat_context_menu(self, pos) -> None:
+        mid = self._message_at(pos)
+        line = self._lines.get(mid) or {}
+        selected = self.chat.textCursor().selectedText().replace("\u2029", "\n").strip()
+        text = selected or str(line.get("text") or "")
+        menu = QMenu(self.chat)
+        if text:
+            menu.addAction(T("t2t_copy"), lambda: QApplication.clipboard().setText(text))
+        if line and self.current_contact_id:
+            menu.addAction(T("t2t_reply"), lambda: self._start_reply(mid))
+        if menu.actions():
+            menu.exec(self.chat.mapToGlobal(pos))
+
+    def _contact_menu(self, lw, pos) -> None:
+        item = lw.itemAt(pos)
+        if item is None:
+            return
+        cid = str((item.data(Qt.ItemDataRole.UserRole) or {}).get("id") or "")
+        if not cid:
+            return
+        menu = QMenu(self)
+        menu.addAction(T("t2t_delete_contact"), lambda: self._delete_contact(lw, item, cid))
+        menu.exec(lw.mapToGlobal(pos))
+
+    def _delete_contact(self, lw, item, cid: str) -> None:
+        """Forget a conversation: the row, its thread and its saved contact.
+
+        This is the way back out of a chat the user never opened, and out of one
+        they really want gone.  The history is deleted with it, so the answer is
+        asked for rather than assumed.
+        """
+        mode = "enet" if lw is self.list_enet else "locals"
+        name = str((self._contacts[mode].get(cid) or {}).get("name") or cid)
+        answer = QMessageBox.question(
+            self,
+            T("t2t_delete_contact"),
+            T("t2t_delete_confirm", name=name),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self._contacts[mode].pop(cid, None)
+        for table in (self._chat_cache, self._rendered_ids, self._drafts,
+                      self._replies, self._unread):
+            table.pop(cid, None)
+        self._pins.discard(cid)
+        row = lw.row(item)
+        if row >= 0:
+            lw.takeItem(row)
+        if cid == self.current_contact_id:
+            self.current_contact_id = ""
+            self.current_target = ""
+            self.chat.clear()
+            self._title_recipe = None
+            self.chat_title.setText(T("no_chat"))
+            self._show_reply_bar()
+        self._update_crypto_status()
+        self._apply_pin_markers()
+        self.network.submit({"op": "delete_contact", "contact_id": cid})
+
+    def _start_reply(self, mid: str) -> None:
+        line = self._lines.get(str(mid))
+        cid = self.current_contact_id
+        if not line or not cid:
+            return
+        self._replies[cid] = self.svc.reply_ref(mid, line.get("name", ""), line.get("text", ""))
+        self._show_reply_bar()
+        self.input.setFocus()
+
+    def _clear_reply(self) -> None:
+        self._replies.pop(self.current_contact_id, "")
+        self._show_reply_bar()
+
+    def _active_reply(self):
+        """The quote waiting for the open conversation, if there is one."""
+        return self._replies.get(self.current_contact_id)
+
+    def _show_reply_bar(self) -> None:
+        reply = self._active_reply()
+        if not reply:
+            self.reply_bar.setVisible(False)
+            self.reply_label.setText("")
+            return
+        self.reply_label.setText(
+            f"<b>{html.escape(T('t2t_replying_to'))}</b> "
+            f"<span style='color:#8fa1b3'>{html.escape(str(reply.get('name') or ''))}: "
+            f"{html.escape(str(reply.get('text') or ''))}</span>"
+        )
+        self.reply_bar.setVisible(True)
+
+    def _attach_path(self, path: str, is_photo: bool | None = None) -> None:
+        """Send a file that is already on disk: picked, dropped, or pasted."""
+        if not self.current_target:
+            return
+        src = Path(str(path))
+        if not src.is_file():
+            QMessageBox.warning(self, T("msg_err"), T("t2t_not_a_file"))
+            return
+        if is_photo is None:
+            is_photo = src.suffix.lower() in PHOTO_SUFFIXES
+        try:
+            size = src.stat().st_size
+        except OSError:
+            return
+        mode, target = self.current_mode, self.current_target
+        if not self.svc.has_key(mode, target):
+            self.svc.request_key(mode, target)
+            QMessageBox.information(self, T("msg_err"), T("t2t_file_waiting_key"))
+            return
+        try:
+            file_id = self.svc.send_file(mode, target, src, is_photo)
+        except Exception as e:
+            QMessageBox.warning(self, T("msg_err"), T(str(e)))
+            return
+        url = QUrl.fromLocalFile(str(src)).toString()
+        name = html.escape(src.name)
+        if is_photo:
+            self.chat.append(
+                f"<b>{T('your_photo')}</b><br><img src='{url}' width='400'><br><i>{name}</i>"
+            )
+        else:
+            self.chat.append(f"<b>{T('your_file')}</b> <a href='{url}'>{name}</a>")
+        cid = self.current_contact_id
+        self._persist_contact(cid)
+        if file_id:
+            self._mark_rendered(cid, file_id)
+            self._note_line(file_id, "You", src.name)
+        if self.network._loop and cid and file_id:
+            # The transferred file is kept in place, so the history entry
+            # can show it again after a restart.
+            self.network.submit(
+                {
+                    "op": "save_t2t_msg",
+                    "msg_id": file_id,
+                    "contact_id": cid,
+                    "direction": "out",
+                    "body": "",
+                    "kind": "photo" if is_photo else "file",
+                    "meta": {
+                        "name": src.name,
+                        "size": size,
+                        "local_path": str(src),
+                        "is_photo": bool(is_photo),
+                    },
+                    "ts": time.time(),
+                }
+            )
+
+    def dragEnterEvent(self, event) -> None:
+        data = event.mimeData()
+        if data.hasUrls() or data.hasText():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event) -> None:
+        """A dropped file is sent; dropped text lands in the input line.
+
+        Dropping is an action, not an accident, so a folder is answered with the
+        same complaint the file picker would make rather than being ignored.
+        """
+        data = event.mimeData()
+        files = [u.toLocalFile() for u in data.urls() if u.isLocalFile()] if data.hasUrls() else []
+        if files:
+            event.acceptProposedAction()
+            for path in files:
+                self._attach_path(path)
+            return
+        if data.hasText():
+            event.acceptProposedAction()
+            # Inserted at the cursor rather than written over the line: a draft
+            # restored from the database is the user's and a drop must not erase it.
+            self.input.insert(data.text())
+            self.input.setFocus()
+
+    def _send(self) -> None:
+        text = str(self.input.text() or "").strip()
+        if not text or not self.current_target:
+            return
+        mode, target, cid = self.current_mode, self.current_target, self.current_contact_id
+        if not self.svc.can_encrypt():
+            QMessageBox.warning(self, T("msg_err"), T("t2t_no_own_key"))
+            return
+        # A quote is answered once: taking it here means the next line is an
+        # ordinary message even if the bar was left up.
+        reply = self._active_reply()
+        if not self.svc.has_key(mode, target):
+            # Not an error: the key is on its way (or the person is offline).
+            # The message waits and is sent, encrypted, the moment it arrives.
+            first = self.svc.pending_count(mode, target) == 0
+            msg_id = self.svc.queue_text(mode, target, text, reply_to=reply)
+            # The same line is also written to the persistent queue and to the
+            # history, so a restart does not throw away what was typed to an
+            # offline person; the retry loop picks it up on the next launch.
+            if self.network._loop and cid:
+                meta = {"reply_to": reply} if reply else {}
+                self.network.submit(
+                    {
+                        "op": "outbox_enqueue",
+                        "msg_id": msg_id,
+                        "contact_id": cid,
+                        "mode": mode,
+                        "target": target,
+                        "body": text,
+                        "kind": "text",
+                        "meta": meta,
+                        "ts": time.time(),
+                    }
+                )
+                self.network.submit(
+                    {
+                        "op": "save_t2t_msg",
+                        "msg_id": msg_id,
+                        "contact_id": cid,
+                        "direction": "out",
+                        "body": text,
+                        "kind": "text",
+                        "meta": meta,
+                        "ts": time.time(),
+                    }
+                )
+            self.input.clear()
+            self._mark_rendered(cid, msg_id)
+            self._note_line(msg_id, "You", text)
+            self.chat.append(
+                f'<a name="{html.escape(str(msg_id), quote=True)}"></a>'
+                + quote_html(reply)
+                + f"<b>You:</b> {html.escape(text)} "
+                f"<span style='color:#ffab00' title='{html.escape(T('t2t_queued'))}'>⏳</span>"
+            )
+            if first:
+                self.chat.append(system_html(T("t2t_waiting_key")))
+            self.svc.request_key(mode, target)
+            self._persist_contact(cid)
+            self._replies.pop(cid, None)
+            self._show_reply_bar()
+            return
+        try:
+            pkt = self.svc.send_text(mode, target, text, reply_to=reply)
+        except Exception as e:
+            QMessageBox.warning(self, T("msg_err"), T("send_failed", error=str(e)))
+            return
+        self.input.clear()
+        payload = pkt["payload"]
+        self._persist_contact(cid)
+        self._mark_rendered(cid, payload.get("id"))
+        self._note_line(str(payload.get("id") or ""), "You", text)
+        self.chat.append(
+            f'<a name="{html.escape(str(payload.get("id") or ""), quote=True)}"></a>'
+            + quote_html(reply)
+            + f"<b>You:</b> {html.escape(text)}"
+        )
+        if self.network._loop and cid:
+            self.network.submit(
+                {
+                    "op": "save_t2t_msg",
+                    "msg_id": payload["id"],
+                    "contact_id": cid,
+                    "direction": "out",
+                    "body": text,
+                    "kind": "text",
+                    "meta": {"reply_to": reply} if reply else {},
+                    "ts": payload.get("ts"),
+                }
+            )
+        self._replies.pop(cid, None)
+        self._show_reply_bar()
+
+    def _mark_rendered(self, cid: str, msg_id) -> None:
+        """Record a message drawn live, so a history reload does not repeat it."""
+        if cid and msg_id:
+            self._rendered_ids.setdefault(cid, set()).add(str(msg_id))
+
+    def _flush_outbox(self, mode: str, target: str) -> None:
+        """Send what was waiting for this person, now that their key is known."""
+        sent = self.svc.flush(mode, target)
+        nid = target if mode != "locals" else ""
+        linklocal = target if mode == "locals" else ""
+        cid = self.svc.contact_id(mode, nid, linklocal)
+        sent_ids = {str(entry.get("id") or "") for entry, _pkt in sent}
+        for entry, _pkt in sent:
+            if self.network._loop and cid:
+                reply = entry.get("reply_to")
+                self.network.submit(
+                    {
+                        "op": "save_t2t_msg",
+                        "msg_id": entry["id"],
+                        "contact_id": cid,
+                        "direction": "out",
+                        "body": entry["text"],
+                        "kind": "text",
+                        # The queued line quoted someone too; without this the
+                        # quote vanished the moment the key arrived.
+                        "meta": {"reply_to": reply} if reply else {},
+                        "ts": time.time(),
+                    }
+                )
+        # Messages queued before a restart live only in the persistent queue;
+        # now that the key exists they can finally go out, oldest first.
+        for row in self._outbox_rows or []:
+            if str(row.get("status") or "") != "queued":
+                continue
+            if str(row.get("contact_id") or "") != cid:
+                continue
+            if str(row.get("id") or "") in sent_ids:
+                continue
+            self._resend_outbox_row(row)
+        if sent and cid == self.current_contact_id:
+            self.chat.append(system_html(T("t2t_queued_sent", count=len(sent))))
+            self._update_crypto_status()
+        # The key that just arrived also unblocks the receipts we owe them.
+        self._flush_pending_receipts(cid)
+
+    def _retry_outbox(self) -> None:
+        """Keep asking for the keys that queued messages are waiting on."""
+        for mode, target in self.svc.pending_targets():
+            self.svc.request_key(mode, target)
+
+    # -- delivery queue ------------------------------------------------------
+    def _set_delivery(self, key: str, **kw) -> None:
+        self._delivery_recipe = (key, dict(kw)) if key else None
+        self.delivery_status.setText(T(key, **kw) if key else "")
+
+    def _refresh_delivery_status(self) -> None:
+        if self._delivery_recipe is not None:
+            key, kw = self._delivery_recipe
+            self.delivery_status.setText(T(key, **kw))
+
+    @staticmethod
+    def _outbox_pending_rows(rows: list) -> list:
+        return [r for r in (rows or []) if str(r.get("status") or "") in ("queued", "sent")]
+
+    def _update_outbox_button(self) -> None:
+        pending = len(self._outbox_pending_rows(self._outbox_rows or []))
+        self.btn_outbox.setText(
+            T("t2t_outbox_count", count=pending) if pending else T("t2t_outbox")
+        )
+
+    def open_outbox(self) -> None:
+        """Show every message still on its way, with its live status."""
+        if self._outbox_dialog is None:
+            self._outbox_dialog = OutboxDialog(self, self.window())
+            self._outbox_dialog.retry_requested.connect(self._resend_outbox_row)
+            self._outbox_dialog.drop_requested.connect(
+                lambda mid: self.network.submit({"op": "outbox_drop", "msg_id": mid})
+                if self.network._loop
+                else None
+            )
+        self._outbox_dialog.set_rows(self._outbox_rows or [])
+        self._outbox_dialog.show()
+        self._outbox_dialog.raise_()
+        self._outbox_dialog.activateWindow()
+        if self.network._loop:
+            self.network.submit({"op": "outbox_list"})
+
+    def on_outbox_changed(self, rows: list) -> None:
+        """The storage thread reported the queue: repaint what depends on it."""
+        self._outbox_rows = list(rows or [])
+        self._update_outbox_button()
+        pending = len(self._outbox_pending_rows(self._outbox_rows))
+        failed = sum(1 for r in self._outbox_rows if str(r.get("status") or "") == "failed")
+        if pending:
+            self._set_delivery("t2t_queue_pending", count=pending)
+        elif failed:
+            self._set_delivery("t2t_queue_failed", count=failed)
+        if self._outbox_dialog is not None:
+            self._outbox_dialog.set_rows(self._outbox_rows)
+
+    def on_outbox_retry(self, rows: list) -> None:
+        """Due rows are handed back here because sealing lives in the service."""
+        for row in rows or []:
+            self._resend_outbox_row(row)
+
+    def _resend_outbox_row(self, row: dict) -> None:
+        """Send one queued message again, keeping its id and its quote."""
+        row = row or {}
+        msg_id = str(row.get("id") or "")
+        mode = str(row.get("mode") or "enet")
+        target = str(row.get("target") or "")
+        if not msg_id or not target:
+            return
+        now = time.monotonic()
+        if now - self._recent_resends.get(msg_id, 0.0) < 15.0:
+            return
+        self._recent_resends[msg_id] = now
+        if len(self._recent_resends) > 500:
+            for stale, _stamp in sorted(self._recent_resends.items(), key=lambda kv: kv[1])[:200]:
+                self._recent_resends.pop(stale, None)
+        if not self.svc.has_key(mode, target):
+            # The recipient's key is still missing; the retry loop will ask
+            # again, and the row stays queued rather than failing silently.
+            self.svc.request_key(mode, target)
+            return
+        meta = row.get("meta") if isinstance(row.get("meta"), dict) else {}
+        try:
+            self.svc.send_text(
+                mode,
+                target,
+                str(row.get("body") or ""),
+                msg_id=msg_id,
+                reply_to=self.svc.clean_reply(meta.get("reply_to")),
+            )
+        except Exception as exc:  # noqa: BLE001 - one row must not stop the rest
+            logger.warning("Outbox resend failed for %s: %s", msg_id[:8], exc)
+
+    def _flush_pending_receipts(self, cid: str) -> None:
+        """Send the read receipts for messages already delivered to this chat."""
+        pending = self._pending_receipts.get(cid)
+        if not pending:
+            return
+        reading = self._reader_present(cid)
+        for msg_id, (mode, target) in list(pending.items()):
+            state = "read" if reading else "delivered"
+            if self.svc.send_receipt(mode, target, msg_id, state) is not None and reading:
+                pending.pop(msg_id, None)
+        if not pending and cid in self._pending_receipts:
+            self._pending_receipts.pop(cid, None)
+
+    def _queue_receipt(self, cid: str, msg_id: str, mode: str, target: str) -> None:
+        """Acknowledge an incoming message now and remember it until read."""
+        if not cid or not msg_id:
+            return
+        if self._reader_present(cid):
+            self.svc.send_receipt(mode, target, msg_id, "read")
+            return
+        self.svc.send_receipt(mode, target, msg_id, "delivered")
+        pending = self._pending_receipts.setdefault(cid, {})
+        # A long offline thread must not grow this without limit; the oldest
+        # receipts are the ones a fresh page of history no longer shows.
+        if len(pending) > 2000 and msg_id not in pending:
+            pending.pop(next(iter(pending)))
+        pending[msg_id] = (mode, target)
+
+    def _send_file(self, is_photo: bool) -> None:
+        if not self.current_target:
+            return
+        path, _ = QFileDialog.getOpenFileName(self, T("attach"))
+        if not path:
+            return
+        self._attach_path(path, is_photo=is_photo)
+
+    def _resolve_mode_and_target(self, sender: dict, transport: str = "") -> tuple[str, str]:
+        sender_nid = sender.get("nid", "")
+        sender_linklocal = sender.get("linklocal", "")
+        if transport == "locals" and sender_linklocal:
+            return "locals", sender_linklocal
+        if transport == "enet" and sender_nid:
+            return "enet", sender_nid
+        if self.current_mode == "locals" and self.current_target and self.current_target == sender_linklocal:
+            return "locals", sender_linklocal
+        if self.current_mode == "enet" and self.current_target and self.current_target == sender_nid:
+            return "enet", sender_nid
+        if sender_linklocal and not sender_nid:
+            return "locals", sender_linklocal
+        if sender_nid:
+            return "enet", sender_nid
+        return "locals", sender_linklocal
+
+    def _maybe_send_presence(self, mode: str, sender: dict, payload: dict | None = None) -> None:
+        """Answer a key-exchange hello with our own profile (including our key).
+
+        Without this the initiator of a chat never learns our key.  An answer
+        is marked as a reply and replies are never answered, which is what
+        rules out a ping-pong; the short cooldown only absorbs a burst.
+        """
+        if (payload or {}).get("reply"):
+            return
+        nid = sender.get("nid", "") or ""
+        linklocal = sender.get("linklocal", "") or ""
+        ident = nid if mode != "locals" else (linklocal or nid)
+        if not ident:
+            return
+        key = (mode, ident)
+        now = time.monotonic()
+        if now - self._presence_echoed.get(key, 0.0) < 5.0:
+            return
+        self._presence_echoed[key] = now
+        self.svc.answer_presence(mode, sender)
+
+    def on_peer(self, peer: dict) -> None:
+        """A node the transport has just met is not a conversation.
+
+        This fires for every handshake and every LAN announce: a machine on the
+        same network, a mesh peer dialled through the DHT, a bootstrap node, a
+        relay neighbour.  Turning those into chats buried the people the user
+        actually added under routing noise — and made every Fi.Net instance on
+        the LAN, including somebody else's test run, look like an account the
+        user had met.
+
+        So an announce may only *enrich* a chat that already exists (the user
+        searched this linklocal, or the person wrote to us); it never creates a
+        row.  Fi.Connections shows who is nearby; a private chat is started by
+        the user or by a message.
+        """
+        if peer.get("mode") != "locals" and not peer.get("linklocal"):
+            return
+        profile = peer.get("profile") or {
+            "name": peer.get("name"),
+            "nid": peer.get("nid"),
+            "linklocal": peer.get("linklocal"),
+            "color": "#88aaff",
+            "n_font": "Verdana",
+            "m_font": "Consolas",
+        }
+        cid = self.svc.contact_id(
+            "locals", profile.get("nid", ""), profile.get("linklocal", "")
+        )
+        if cid not in self._contacts.get("locals", {}):
+            # Keeping the description means a user who later searches this
+            # address sees the announced name rather than the raw linklocal.
+            self.svc.remember_profile(profile)
+            return
+        self._add_contact_ui("locals", profile, peer.get("peer_id", ""), persist=False)
+
+    def on_packet(self, peer_id: str, packet: dict) -> None:
+        handled = self.svc.handle_packet(peer_id, packet)
+        if not handled:
+            return
+        kind = handled["kind"]
+        sender = handled.get("sender") or {}
+        if sender and self._is_own_profile(sender):
+            # Our own packet looped back (a relay, a LAN echo): it is not an
+            # incoming message and must not create a chat with ourselves.
+            return
+        if kind == "msg":
+            payload = handled["payload"]
+            sender = handled.get("sender") or {}
+            # The body is the sender's text, never a translation key; only the
+            # notice lines this client writes itself go through ``T``.
+            text = str(payload.get("text") or "")
+            # route to contact
+            mode, target = self._resolve_mode_and_target(sender, handled.get("transport", payload.get("transport", "")))
+            self._add_contact_ui(mode, sender, peer_id)
+            cid = self.svc.contact_id(mode, sender.get("nid", ""), sender.get("linklocal", ""))
+            msg_id = str(payload.get("id") or uuid.uuid4())
+            seen = self._seen_incoming.setdefault(cid, set()) if cid else set()
+            # A redelivery of a message already in the thread is acknowledged
+            # again (our receipt may be what was lost) but never shown twice,
+            # counted twice or rung twice.
+            duplicate = msg_id in seen
+            if not duplicate:
+                if cid:
+                    seen.add(msg_id)
+                self._play_notify()
+                reply = self.svc.clean_reply(payload.get("reply_to"))
+                line = (
+                    f'<a name="{html.escape(msg_id, quote=True)}"></a>'
+                    + quote_html(reply)
+                    + nick_html(
+                        sender.get("name") or T("member_unknown"),
+                        sender.get("color", "#fff"),
+                        sender.get("n_font", "Verdana"),
+                        nid=str(sender.get("nid") or ""),
+                    )
+                    + f": {html.escape(text)}"
+                )
+                live = cid == self.current_contact_id
+                auto_open = not self.current_contact_id
+                if live:
+                    self._mark_rendered(cid, msg_id)
+                    self._note_line(msg_id, str(sender.get("name") or T("member_unknown")), text)
+                    self.chat.append(line)
+                elif auto_open:
+                    self._note_line(msg_id, str(sender.get("name") or T("member_unknown")), text)
+                if self.network._loop:
+                    self.network.submit(
+                        {
+                            "op": "save_t2t_msg",
+                            "msg_id": msg_id,
+                            "contact_id": cid,
+                            "direction": "in",
+                            "body": text,
+                            "kind": "text",
+                            "meta": {"reply_to": reply} if reply else {},
+                            "ts": payload.get("ts"),
+                        }
+                    )
+                if auto_open:
+                    # The header, pin and reply bar follow the new target, and the
+                    # line is drawn immediately instead of waiting on a history
+                    # query that may be slow or unavailable.
+                    self._adopt_chat(mode, cid, target, sender)
+                    self._mark_rendered(cid, msg_id)
+                    self.chat.append(line)
+                # Nobody was looking: the badge counts it and the tray says so.  A
+                # chat that is on screen in a focused window is being read, so it
+                # never gains a badge — the sound above is its notification.
+                if not self._reader_present(cid):
+                    if self.network._loop:
+                        self.network.submit({"op": "bump_unread", "chat_id": cid})
+                    self.message_notice.emit(str(sender.get("name") or T("member_unknown")), text)
+            # Stored → "delivered"; on screen → "read" as well.  A duplicate is
+            # acknowledged the same way because our first receipt may be gone.
+            self._queue_receipt(cid, msg_id, mode, target)
+        elif kind == "file_done":
+            sender = handled.get("sender") or {}
+            mode, target = self._resolve_mode_and_target(sender, handled.get("transport", ""))
+            cid = ""
+            if sender:
+                self._add_contact_ui(mode, sender, peer_id)
+                cid = self.svc.contact_id(mode, sender.get("nid", ""), sender.get("linklocal", ""))
+            path = handled.get("path", "")
+            url = QUrl.fromLocalFile(path).toString() if path else ""
+            name = html.escape(handled.get("name") or Path(path).name or T("attach_kind_file"))
+            is_photo = bool(handled.get("is_photo"))
+            if is_photo and url:
+                line = f"<b>{T('peer_photo')}</b><br><img src='{url}' width='400'><br><i>{name}</i>"
+            elif url:
+                line = f"<b>{T('peer_file')}</b> <a href='{url}'>{name}</a>"
+            else:
+                line = ""
+            live = bool(cid) and cid == self.current_contact_id
+            auto_open = bool(cid) and not self.current_contact_id
+            if (live or auto_open) and line:
+                self._note_line(str(handled.get("file_id") or ""), str(sender.get("name") or T("member_unknown")), str(handled.get("name") or Path(path).name or ""))
+            if live and line:
+                self.chat.append(line)
+            fid = str(handled.get("file_id") or "")
+            if fid:
+                self._mark_rendered(cid, fid)
+            if self.network._loop and cid and fid:
+                self.network.submit(
+                    {
+                        "op": "save_t2t_msg",
+                        "msg_id": fid,
+                        "contact_id": cid,
+                        "direction": "in",
+                        "body": "",
+                        "kind": "photo" if handled.get("is_photo") else "file",
+                        "meta": {
+                            "name": handled.get("name") or Path(path).name or T("attach_kind_file"),
+                            "size": int(handled.get("size") or 0),
+                            "local_path": path,
+                            "is_photo": bool(handled.get("is_photo")),
+                        },
+                        "ts": time.time(),
+                    }
+                )
+            if auto_open:
+                # Same as an incoming message: adopt the chat and draw the
+                # file now rather than wait on a history query.
+                self._adopt_chat(mode, cid, target, sender)
+                if line:
+                    self.chat.append(line)
+            if cid and not self._reader_present(cid):
+                if self.network._loop:
+                    self.network.submit({"op": "bump_unread", "chat_id": cid})
+                self.message_notice.emit(
+                    str(sender.get("name") or T("member_unknown")),
+                    str(handled.get("name") or Path(path).name or T("attach_kind_file")),
+                )
+            self._play_notify()
+        elif kind == "file_error":
+            # A broken transfer used to disappear without a word, so the user
+            # waited for a file that could never arrive.
+            sender = handled.get("sender") or {}
+            if not sender:
+                return
+            mode, _target = self._resolve_mode_and_target(sender, handled.get("transport", ""))
+            cid = self.svc.contact_id(mode, sender.get("nid", ""), sender.get("linklocal", ""))
+            notice = T("t2t_file_failed", reason=str(handled.get("reason") or ""))
+            if cid and cid == self.current_contact_id:
+                self.chat.append(system_html(notice))
+            elif cid:
+                self.message_notice.emit(str(sender.get("name") or T("member_unknown")), notice)
+        elif kind == "receipt":
+            payload = handled.get("payload") or {}
+            msg_id = str(payload.get("id") or "")
+            if not msg_id:
+                return
+            state = "read" if payload.get("state") == "read" else "delivered"
+            if self.network._loop:
+                self.network.submit(
+                    {"op": "outbox_status", "msg_id": msg_id, "status": state}
+                )
+            sender = handled.get("sender") or {}
+            mode, _target = self._resolve_mode_and_target(sender, handled.get("transport", ""))
+            cid = self.svc.contact_id(
+                mode, sender.get("nid", ""), sender.get("linklocal", "")
+            )
+            if cid and cid == self.current_contact_id:
+                self._set_delivery(
+                    "t2t_receipt_read" if state == "read" else "t2t_receipt_delivered"
+                )
+        elif kind == "presence":
+            sender = handled.get("sender") or {}
+            if not sender:
+                return
+            transport = handled["payload"].get("transport", "")
+            mode, _target = self._resolve_mode_and_target(sender, transport)
+            # The key is worth keeping even for a stranger: it is what lets
+            # their first message be read.  It is not a reason to list them.
+            self.svc.remember_profile(sender)
+            cid = self.svc.contact_id(mode, sender.get("nid", ""), sender.get("linklocal", ""))
+            if cid in self._contacts[mode]:
+                # Updating the contact stores their key — and sends whatever
+                # was waiting for it.
+                self._add_contact_ui(mode, sender, peer_id)
+            # Answer with our own profile so the initiator gets our key too.
+            self._maybe_send_presence(mode, sender, handled["payload"])
+            self._update_crypto_status()
+        elif kind == "call_offer":
+            if not AIORTC_AVAILABLE:
+                self.chat.append("<i>Incoming call (aiortc not available - voice disabled)</i>")
+                # Send hangup
+                payload = handled["payload"]
+                sender = handled.get("sender") or payload.get("sender") or {}
+                transport = payload.get("transport", "enet")
+                target = sender.get("linklocal") if transport == "locals" else sender.get("nid", "")
+                pkt = t2t_proto.make_call_signal(
+                    "call_hangup",
+                    sdp="",
+                    call_id=payload.get("call_id", ""),
+                    sender_profile=self.account.public_profile(),
+                    transport=transport,
+                )
+                self._submit_signal(pkt, transport, target)
+                return
+            sender = handled.get("sender") or handled["payload"].get("sender") or {}
+            self._call_target_mode = handled["payload"].get("transport", "enet")
+            self._call_target_value = sender.get("linklocal") if self._call_target_mode == "locals" else sender.get("nid", "")
+            self._pending_call_payload = handled["payload"]
+            self._call_peer_display = str(
+                sender.get("name")
+                or self._display_name_for(self._call_target_mode, self._call_target_value)
+            )
+            self._play_ringtone()
+            self.chat.append("<i>Incoming call…</i>")
+            self._set_call_ui("ringing", self._call_peer_display)
+            self._call_timeout.start(30_000)
+        elif kind == "call_answer":
+            if self._call and handled["payload"].get("call_id") == self._call.call_id:
+                # Somebody picked up: the ringback has done its job.
+                self._ringback.stop()
+                self._post_coroutine(
+                    self._call.handle_answer(handled["payload"].get("sdp", ""))
+                )
+                self._set_call_ui("connecting")
+        elif kind == "call_ice":
+            call_id = handled["payload"].get("call_id", "")
+            if self._call and call_id == self._call.call_id:
+                self._post_coroutine(
+                    self._call.add_ice(handled["payload"].get("candidate"))
+                )
+            elif call_id:
+                candidates = self._pending_call_ice.setdefault(call_id, [])
+                if len(candidates) < 128:
+                    candidates.append(handled["payload"].get("candidate"))
+        elif kind == "call_state":
+            call_id = handled["payload"].get("call_id", "")
+            if self._call is None or (call_id and call_id != self._call.call_id):
+                return
+            if self._call_dialog is not None:
+                self._call_dialog.set_remote_flags(
+                    bool(handled["payload"].get("muted")),
+                    bool(handled["payload"].get("deafened")),
+                )
+        elif kind == "call_hangup":
+            if self._call and handled["payload"].get("call_id") not in ("", self._call.call_id):
+                return
+            self._ringback.stop()
+            self._stop_ringtone()
+            self.chat.append("<i>Call ended</i>")
+            if self._call:
+                self._post_coroutine(self._call.close(send_signal=False))
+            self._call = None
+            self._call_target_mode = ""
+            self._call_target_value = ""
+            self._pending_call_payload = None
+            self._pending_call_ice.pop(handled["payload"].get("call_id", ""), None)
+            self._call_timeout.stop()
+            self._set_call_ui("idle")
+
+    def _post_coroutine(self, coro):
+        """Run a coroutine on the network loop, tolerating a finished loop.
+
+        A signalling packet or a closing call can be handled in the window
+        between the network thread dropping its loop and Qt destroying this
+        window; ``run_coroutine_threadsafe`` then raises *on the GUI thread*
+        inside a Qt slot, and PyQt turns that into a process abort with no
+        traceback.  Same guard as the room window uses.
+        """
+        loop = getattr(self.network, "_loop", None)
+        if loop is None or loop.is_closed():
+            try:
+                coro.close()
+            except Exception:
+                pass
+            return None
+        try:
+            return asyncio.run_coroutine_threadsafe(coro, loop)
+        except RuntimeError:
+            try:
+                coro.close()
+            except Exception:
+                pass
+            return None
+
+    def _profile_for(self, nid: str) -> dict:
+        nid = (nid or "").strip()
+        if not nid:
+            return {}
+        if nid == str(self.account.nid):
+            return self.account.public_profile(include_media=True)
+        for contacts in self._contacts.values():
+            for profile in contacts.values():
+                if str(profile.get("nid") or "") == nid:
+                    return dict(profile)
+        known = self.svc.known_profile("enet", nid) or {}
+        if known:
+            return dict(known)
+        if self.network.node:
+            peer = self.network.node.find_peer_by_nid(nid)
+            profile = dict((peer or {}).get("profile") or {})
+            if profile:
+                return profile
+        return {"nid": nid, "name": nid[:8]}
+
+    def _open_profile_link(self, link: str) -> None:
+        link = str(link or "")
+        if not link.startswith(PROFILE_HREF_PREFIX):
+            return
+        nid = unquote(link[len(PROFILE_HREF_PREFIX):])
+        ProfileDialog(self._profile_for(nid), self).exec()
+
+    def _handle_chat_link(self, url: QUrl) -> None:
+        """Open a chat link, restricted to safe schemes and known folders.
+
+        A ``file:`` anchor is only honoured inside the temp cache and the
+        downloads folder: anything else could be used to make the user launch
+        an arbitrary executable.
+        """
+        if url.toString().startswith(PROFILE_HREF_PREFIX):
+            self._open_profile_link(url.toString())
+            return
+        if url.isLocalFile():
+            try:
+                target = Path(url.toLocalFile()).resolve()
+            except (OSError, ValueError):
+                return
+            roots = [TEMP_DIR.resolve(), account_downloads_dir(self.account).resolve()]
+            if any(target.is_relative_to(root) for root in roots):
+                QDesktopServices.openUrl(url)
+            return
+        if url.scheme() in ("http", "https"):
+            QDesktopServices.openUrl(url)
+
+    def _sound_path(self, name: str, default: str):
+        path = SOUNDS_DIR / (name or default)
+        return path if path.is_file() else SOUNDS_DIR / default
+
+    def _play_notify(self) -> None:
+        path = self._sound_path(getattr(self.account, "notify_sound", ""), DEFAULT_NOTIFY_SOUND)
+        play_audio_file(path, volume=0.5, parent=self, channel="notify")
+
+    def _play_ringtone(self) -> None:
+        path = self._sound_path(getattr(self.account, "call_sound", ""), DEFAULT_CALL_SOUND)
+        play_audio_file(path, volume=0.7, parent=self, channel="ringtone")
+
+    def _stop_ringtone(self) -> None:
+        stop_channel("ringtone")
+
+    def _start_call(self) -> None:
+        if not self.current_target or not self.network._loop:
+            return
+        
+        if not AIORTC_AVAILABLE:
+            QMessageBox.warning(self, T("call_error"), T("call_need_aiortc"))
+            return
+        if not AUDIO_IO_AVAILABLE:
+            QMessageBox.warning(self, T("call_error"), T("call_need_sounddevice"))
+            return
+            
+        call_id = str(uuid.uuid4())
+        # Capture the target now: ICE candidates are emitted asynchronously for
+        # seconds after the offer, and self.current_target may change if the user
+        # clicks another contact. Routing must stay pinned to the call peer.
+        call_mode = self.current_mode
+        call_target = self.current_target
+
+        def on_signal(sig: dict):
+            action = sig.get("kind", "call_offer")
+            pkt = t2t_proto.make_call_signal(
+                action,
+                sdp=sig.get("sdp", ""),
+                candidate=sig.get("candidate", ""),
+                call_id=sig.get("call_id", call_id),
+                sender_profile=self.account.public_profile(),
+                transport=call_mode,
+            )
+            self._submit_signal(pkt, call_mode, call_target)
+
+        try:
+            self._call_target_mode = call_mode
+            self._call_target_value = call_target
+            self._call_peer_display = self._display_name_for(call_mode, call_target)
+            self._call = VoiceSession(
+                call_id,
+                on_signal,
+                is_initiator=True,
+                on_state=self._call_state_sig.emit,
+                on_flags=self._on_call_flags,
+                # The devices this account picked in Settings or in a voice room.
+                input_device=getattr(self.account, "input_device", None),
+                output_device=getattr(self.account, "output_device", None),
+            )
+            self._send_call_state(False, False)
+            self._post_coroutine(self._call.create_offer())
+            self.chat.append("<i>Calling…</i>")
+            self._ringback.start()
+            self._set_call_ui("outgoing", self._call_peer_display)
+            self._call_timeout.start(30_000)
+        except Exception as e:
+            self._ringback.stop()
+            QMessageBox.warning(self, T("call_error"), T("call_start_failed", error=str(e)))
+            self._call = None
+
+    def _accept_call(self, payload: dict) -> None:
+        if not self.network._loop:
+            return
+        self._stop_ringtone()
+        
+        if not AIORTC_AVAILABLE:
+            QMessageBox.warning(self, T("call_error"), T("call_need_aiortc"))
+            return
+        if not AUDIO_IO_AVAILABLE:
+            QMessageBox.warning(self, T("call_error"), T("call_need_sounddevice"))
+            return
+            
+        call_id = payload.get("call_id", str(uuid.uuid4()))
+
+        def on_signal(sig: dict):
+            action = sig.get("kind", "call_answer")
+            mode = payload.get("transport", "enet")
+            pkt = t2t_proto.make_call_signal(
+                action,
+                sdp=sig.get("sdp", ""),
+                candidate=sig.get("candidate", ""),
+                call_id=sig.get("call_id", call_id),
+                sender_profile=self.account.public_profile(),
+                transport=mode,
+            )
+            sender = payload.get("sender") or {}
+            target = sender.get("linklocal") if mode == "locals" else sender.get("nid", "")
+            self._submit_signal(pkt, mode, target)
+
+        try:
+            self._call_target_mode = payload.get("transport", "enet")
+            sender = payload.get("sender") or {}
+            self._call_target_value = sender.get("linklocal") if self._call_target_mode == "locals" else sender.get("nid", "")
+            self._call_peer_display = str(
+                sender.get("name")
+                or self._display_name_for(self._call_target_mode, self._call_target_value)
+            )
+            self._call = VoiceSession(
+                call_id,
+                on_signal,
+                is_initiator=False,
+                on_state=self._call_state_sig.emit,
+                on_flags=self._on_call_flags,
+                input_device=getattr(self.account, "input_device", None),
+                output_device=getattr(self.account, "output_device", None),
+            )
+            self._send_call_state(False, False)
+            call = self._call
+
+            async def set_offer_and_ice() -> None:
+                await call.handle_offer(payload.get("sdp", ""))
+                for candidate in self._pending_call_ice.pop(call_id, []):
+                    await call.add_ice(candidate)
+
+            self._post_coroutine(set_offer_and_ice())
+            self._set_call_ui("connecting", self._call_peer_display)
+            self._call_timeout.start(30_000)
+        except Exception as e:
+            QMessageBox.warning(self, T("call_error"), T("call_accept_failed", error=str(e)))
+            self._call = None
+
+    def _accept_pending_call(self) -> None:
+        self._stop_ringtone()
+        if self._pending_call_payload:
+            self._accept_call(self._pending_call_payload)
+            self._pending_call_payload = None
+            self._call_timeout.stop()
+
+    def _reject_pending_call(self) -> None:
+        self._stop_ringtone()
+        if self._pending_call_payload and self.network._loop:
+            payload = self._pending_call_payload
+            sender = payload.get("sender") or {}
+            transport = payload.get("transport", "enet")
+            target = sender.get("linklocal") if transport == "locals" else sender.get("nid", "")
+            pkt = t2t_proto.make_call_signal(
+                "call_hangup",
+                sdp="",
+                call_id=payload.get("call_id", ""),
+                sender_profile=self.account.public_profile(),
+                transport=transport,
+            )
+            self._submit_signal(pkt, transport, target)
+            self._pending_call_payload = None
+            self._set_call_ui("idle")
+            self.chat.append("<i>Call rejected</i>")
+
+    def _hangup(self) -> None:
+        self._call_timeout.stop()
+        self._ringback.stop()
+        self._stop_ringtone()
+        if self._call:
+            self._pending_call_ice.pop(self._call.call_id, None)
+        if self._call:
+            self._post_coroutine(self._call.close(send_signal=False))
+        if self._call_target_value:
+            mode = self._call_target_mode or self.current_mode
+            pkt = t2t_proto.make_call_signal(
+                "call_hangup",
+                call_id=getattr(self._call, "call_id", ""),
+                sender_profile=self.account.public_profile(),
+                transport=mode,
+            )
+            self._submit_signal(pkt, mode, self._call_target_value)
+        self._call = None
+        self._call_target_mode = ""
+        self._call_target_value = ""
+        self._set_call_ui("idle")
+        self.chat.append("<i>Hung up</i>")
+
+    def closeEvent(self, event) -> None:
+        self.flush_draft()
+        self._hangup()
+        self._ringback.stop()
+        stop_all_audio()
+        event.accept()
+
+    def flush_draft(self) -> None:
+        """Save the line being typed right now, without waiting for the pause.
+
+        Called before the network thread stops: a queued command cannot survive
+        the shutdown, and a half-typed message must not disappear.
+        """
+        self._draft_timer.stop()
+        self._save_draft()

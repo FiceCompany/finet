@@ -1,0 +1,47 @@
+# Byte-compiled / cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Build output
+build/
+dist/
+*.build/
+*.dist/
+*.onefile-build/
+*.egg-info/
+
+# Runtime data (accounts, history, downloads, logs)
+# Anchored to the repository root on purpose: an unanchored "icons/" also
+# matches resources/icons, which is a build input, so a clean clone built
+# without icons, sounds and banword lists and then failed its own smoke test.
+/users/
+/data/
+/files/
+/profiles/
+/temp/
+/sounds/
+/icons/
+/banwords/
+finet.log
+finet-crash.log
+finet-integrity.log
+window_state.json
+
+# Local secrets and signing material
+keys/manifest_signing.key
+*.pem
+*.key
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/
+*.swp

@@ -1,0 +1,288 @@
+"""Regression tests for call mute/deafen state and live-roster updates.
+
+Covers the bugs fixed in this round:
+  * the Mute button did nothing because a microphone opened *after* the user
+    muted started unmuted,
+  * "deafen" was inverted and did not mute the microphone,
+  * the peer never learned about a mute/deafen change,
+  * the Fi.Connections roster only refreshed after a command, not when a
+    member came online,
+  * the new UI strings must exist in both language tables.
+"""
+from __future__ import annotations
+
+import asyncio
+import os
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+import _isolate  # noqa: E402,F401 - throwaway data dir and LAN port
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+os.environ.setdefault("QT_QPA_FONTDIR", "C:/Windows/Fonts")
+
+from finet.network.protocols import t2t as t2t_proto  # noqa: E402
+from finet.network.thread import NetworkThread  # noqa: E402
+from finet.services.t2t_service import T2TService  # noqa: E402
+from finet.ui.i18n import LANG_DICT, T  # noqa: E402
+
+
+def check(label: str, passed: bool, detail: str = "") -> None:
+    suffix = f"  ({detail})" if detail else ""
+    print(("PASS" if passed else "FAIL"), "-", label + suffix)
+    if not passed:
+        check.failed += 1
+
+
+check.failed = 0  # type: ignore[attr-defined]
+
+_APP = None
+
+
+def app():
+    global _APP
+    from PyQt6.QtWidgets import QApplication
+
+    if _APP is None:
+        _APP = QApplication.instance() or QApplication(sys.argv)
+    return _APP
+
+
+def test_call_state_on_the_wire() -> None:
+    print("\n-- call flags: protocol --")
+    packet = t2t_proto.make_call_signal(
+        "call_state", call_id="call-1", muted=True, deafened=False
+    )
+    payload = packet["payload"]
+    check("call_state carries the microphone flag", payload.get("muted") is True)
+    check("call_state carries the speaker flag", payload.get("deafened") is False)
+
+    offer = t2t_proto.make_call_signal("call_offer", call_id="call-1", sdp="v=0")
+    check(
+        "offer/answer packets stay free of flag fields",
+        "muted" not in offer["payload"] and "deafened" not in offer["payload"],
+    )
+
+    svc = T2TService(
+        SimpleNamespace(ecdh_pub="", nid="", linklocal="", downloads_dir=""),
+        lambda _event: None,
+        None,
+    )
+    handled = svc.handle_packet("peer", packet)
+    check(
+        "the service routes call_state instead of dropping it",
+        bool(handled)
+        and handled.get("kind") == "call_state"
+        and handled["payload"].get("deafened") is False,
+    )
+
+
+def test_voice_session_flags() -> None:
+    print("\n-- call flags: VoiceSession --")
+    from finet.network.webrtc.session import VoiceSession
+
+    flags: list[dict] = []
+
+    async def run() -> None:
+        session = VoiceSession("call-flags", lambda _sig: None, on_flags=flags.append)
+        real_pc = session.pc
+        if real_pc is not None:
+            await real_pc.close()
+
+        class Track:
+            muted = False
+
+            def stop(self) -> None:
+                pass
+
+        class StubPC:
+            def __init__(self) -> None:
+                self.track = None
+
+            def addTrack(self, track) -> None:
+                self.track = track
+
+            async def close(self) -> None:
+                pass
+
+        session.pc = StubPC()
+        session._local_track_factory = lambda: Track()
+        session._owns_local_track = False
+
+        # The user mutes before the microphone finishes opening.
+        session.set_muted(True)
+        opened = session._ensure_local_audio()
+        check(
+            "a microphone opened while muted starts muted",
+            opened and session.local_audio_track.muted is True,
+        )
+
+        session.set_muted(False)
+        check(
+            "unmuting reaches both the session and the live track",
+            session.muted is False and session.local_audio_track.muted is False,
+        )
+
+        session.set_deafened(True)
+        check(
+            "deafening also mutes the microphone",
+            session.deafened and session.muted and session.local_audio_track.muted,
+        )
+
+        session.set_deafened(False)
+        check(
+            "un-deafening restores both the speakers and the microphone",
+            not session.deafened
+            and not session.muted
+            and not session.local_audio_track.muted,
+        )
+
+        check(
+            "every change reaches the signalling callback",
+            flags
+            == [
+                {"muted": True, "deafened": False},
+                {"muted": False, "deafened": False},
+                {"muted": True, "deafened": True},
+                {"muted": False, "deafened": False},
+            ],
+            str(flags),
+        )
+        await session.close(send_signal=False)
+
+    asyncio.run(run())
+
+
+def test_call_dialog_controls() -> None:
+    print("\n-- call flags: dialog --")
+    app()
+    from finet.ui.t2t import CallDialog
+
+    dialog = CallDialog()
+    calls: list[tuple[str, bool]] = []
+    dialog.on_mute = lambda value: calls.append(("mute", bool(value)))
+    dialog.on_deafen = lambda value: calls.append(("deafen", bool(value)))
+    dialog.set_state("active", "Bob")
+
+    dialog.btn_mute.setChecked(True)
+    check(
+        "Mute me mutes without touching the speakers",
+        dialog.btn_mute.isChecked()
+        and not dialog.btn_deafen.isChecked()
+        and calls[-1] == ("mute", True),
+    )
+
+    dialog.btn_deafen.setChecked(True)
+    check(
+        "Mute sound and me too keeps the microphone off",
+        dialog.btn_mute.isChecked() and calls[-1] == ("deafen", True),
+    )
+
+    dialog.btn_deafen.setChecked(False)
+    check(
+        "un-deafening turns the microphone back on",
+        not dialog.btn_mute.isChecked()
+        and calls[-2:] == [("mute", False), ("deafen", False)],
+        str(calls[-2:]),
+    )
+
+    dialog.btn_mute.setChecked(True)
+    dialog.btn_deafen.setChecked(True)
+    dialog.btn_mute.setChecked(False)
+    check(
+        "unmuting while deafened also un-deafens",
+        not dialog.btn_deafen.isChecked()
+        and calls[-2:] == [("deafen", False), ("mute", False)],
+        str(calls[-2:]),
+    )
+
+    dialog.set_remote_flags(True, False)
+    check(
+        "the peer's microphone state is shown",
+        dialog.remote_state_label.text() == T("call_remote_mic_off"),
+        dialog.remote_state_label.text(),
+    )
+    dialog.set_remote_flags(True, True)
+    shown = dialog.remote_state_label.text()
+    check(
+        "the peer's deafen state is shown alongside it",
+        T("call_remote_sound_off") in shown and T("call_remote_mic_off") in shown,
+        shown,
+    )
+    dialog.set_state("idle")
+    check(
+        "ending the call clears the peer state",
+        dialog.remote_state_label.text() == "",
+        dialog.remote_state_label.text(),
+    )
+    dialog.close()
+
+
+def test_roster_signature() -> None:
+    print("\n-- call flags: live roster --")
+
+    def snapshot(online: bool, name: str = "Bob") -> dict:
+        return {
+            "active": "FNC-1",
+            "networks": [
+                {
+                    "id": "FNC-1",
+                    "name": "Home",
+                    "owner_nid": "A",
+                    "members": [
+                        {"nid": "A", "name": "Alice", "online": True},
+                        {"nid": "B", "name": name, "online": online},
+                    ],
+                }
+            ],
+        }
+
+    offline = NetworkThread._connections_signature(snapshot(False))
+    check(
+        "the roster signature notices a member coming online",
+        offline != NetworkThread._connections_signature(snapshot(True)),
+    )
+    check(
+        "the roster signature notices a renamed member",
+        offline != NetworkThread._connections_signature(snapshot(False, "Robert")),
+    )
+    check(
+        "an unchanged roster produces the same signature",
+        offline == NetworkThread._connections_signature(snapshot(False)),
+    )
+
+
+def test_new_strings_exist() -> None:
+    print("\n-- call flags: strings --")
+    keys = [
+        "refresh_hint", "refreshing", "member_self", "member_message",
+        "member_select_hint", "member_online", "member_offline",
+        "member_encrypted", "copy_nid", "call_mute_me", "call_mute_me_on",
+        "call_mute_me_hint", "call_mute_all", "call_mute_all_on",
+        "call_mute_all_hint", "call_remote_mic_off", "call_remote_sound_off",
+    ]
+    for lang in ("RU", "EN"):
+        missing = [key for key in keys if not LANG_DICT[lang].get(key)]
+        check(f"[{lang}] every new label is translated", not missing, str(missing))
+
+
+def main() -> int:
+    test_call_state_on_the_wire()
+    test_voice_session_flags()
+    test_call_dialog_controls()
+    test_roster_signature()
+    test_new_strings_exist()
+    print()
+    print(
+        "Call flag checks complete:",
+        "ALL PASS" if check.failed == 0 else f"{check.failed} FAILED",
+    )
+    return 1 if check.failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

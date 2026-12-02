@@ -1,0 +1,1572 @@
+"""Main hub after authentication."""
+from __future__ import annotations
+
+import logging
+import time
+from pathlib import Path
+
+from typing import List
+
+from PyQt6.QtCore import QSize, Qt, QEvent, QTimer, pyqtSignal
+from PyQt6.QtGui import QColor, QIcon
+from PyQt6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QColorDialog,
+    QComboBox,
+    QFileDialog,
+    QFontComboBox,
+    QFormLayout,
+    QFrame,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMenu,
+    QMessageBox,
+    QPushButton,
+    QScrollArea,
+    QSystemTrayIcon,
+    QTabWidget,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
+
+from finet.core.account import (
+    DESCRIPTION_MAX_CHARS,
+    MOOD_MAX_CHARS,
+    STATUS_MAX_CHARS,
+    clean_description,
+    clean_gender,
+    clean_mood_color,
+    clean_mood_label,
+    clean_status,
+    unlock_peer_private,
+    update_mutable_profile,
+)
+from finet.core.audio import (
+    CALL_LIMIT_SECONDS,
+    DEFAULT_CALL_SOUND,
+    DEFAULT_NOTIFY_SOUND,
+    NOTIFY_LIMIT_SECONDS,
+    import_custom_sound,
+    sounds_in,
+    validate_sound,
+)
+from finet.core.config import (
+    DOWNLOADS_DIR,
+    ICONS_DIR,
+    SOUNDS_DIR,
+    TRANSPORT_AUTO,
+    TRANSPORT_BOOTSTRAP,
+    TRANSPORT_CONNECTIONS,
+    TRANSPORT_DHT,
+    TRANSPORT_SERVER,
+)
+from finet.network.thread import NetworkThread
+from finet.services.bayevery_service import BayEveryService
+from finet.services.board_service import BoardService
+from finet.services.field_service import FieldService
+from finet.services.server_service import ServerService
+from finet.services.t2t_service import T2TService
+from finet.ui.app_icon import (
+    DEFAULT_ICON_TOKEN,
+    apply_app_icon,
+    icon_catalogue,
+    import_custom_icon,
+    load_icon,
+)
+from finet.ui.bayevery import BayEveryView
+from finet.ui.connections import ConnectionsView
+from finet.ui.account_devices import AccountDevicesBox
+from finet.ui.devices import (
+    DeviceProbe,
+    camera_probing_combo,
+    fill_audio_combo,
+    fill_camera_combo,
+    selected_device,
+)
+from finet.ui.i18n import T, gender_text, set_lang
+from finet.ui.drop import DropView
+from finet.ui.fields import FieldsView
+from finet.ui.info import AboutDialog, ImportantInfoDialog
+from finet.ui.motion import PulseDot
+from finet.ui.network_settings import NetworkSettingsTab
+from finet.ui.profile_media import (
+    BANNER_HEIGHT,
+    BANNER_WIDTH,
+    IMAGE_FILTER,
+    avatar_from_file,
+    banner_from_file,
+)
+from finet.ui.servers import ServersView
+from finet.ui.t2t import T2TView
+from finet.ui.themes import THEME_NAMES, apply_interface_font, apply_theme, normalize_theme
+from finet.ui import icons as finet_icons
+from finet.ui.games import FavoriteGamesEditor
+from finet.ui.unsaved import UnsavedBar, confirm_unsaved
+from finet.ui.widgets import AvatarWidget, BannerWidget, ProfileHeader, display_color
+
+logger = logging.getLogger("finet.ui.hub")
+
+
+class SettingsTab(QWidget):
+    #: Emitted after Save applies a new application icon, so the tray can follow.
+    icon_changed = pyqtSignal()
+    #: Emitted after a saved theme/font restyle, so the hub can refresh the
+    #: theme-dependent tab icons without repolishing widgets inside the slot.
+    look_changed = pyqtSignal()
+
+    def __init__(
+        self,
+        account,
+        password: str,
+        parent=None,
+        on_language_changed=None,
+        on_connections_tab_changed=None,
+    ):
+        super().__init__(parent)
+        self.account = account
+        self.password = password
+        self.on_language_changed = on_language_changed
+        self.on_connections_tab_changed = on_connections_tab_changed
+        # The form is long — identity, profile, GIFs.  Laid out directly on the
+        # widget it used to grow past the bottom of the monitor with no way to
+        # reach the lower half, so the content now lives in a scroll area:
+        # every setting stays reachable on any screen size.
+        self._scroll = QScrollArea(self)
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._content = QWidget()
+        self._layout = QFormLayout(self._content)
+        self._scroll.setWidget(self._content)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(self._scroll)
+        self._label_keys = []
+
+        self.theme = QComboBox()
+        self.theme.addItems(list(THEME_NAMES))
+        self.theme.setCurrentText(normalize_theme(account.theme))
+        self.lang = QComboBox()
+        self.lang.addItems(["RU", "EN"])
+        self.lang.setCurrentText(account.lang)
+        # Every installed family, with a live preview.  Kept separate from the
+        # nickname font: the nickname font is part of the locked identity,
+        # while this only changes how the application itself is drawn.
+        self.interface_font = QFontComboBox()
+        self._saved_interface_font = str(getattr(account, "interface_font", "") or "")
+        if self._saved_interface_font:
+            from PyQt6.QtGui import QFont
+
+            self.interface_font.setCurrentFont(QFont(self._saved_interface_font))
+        # Saving unrelated settings must not silently pin the default family:
+        # only a family the user actually picked is written to the account.
+        self._initial_interface_font = self.interface_font.currentFont().family()
+        # Fi.Connections is an advanced overlay, not something a new user should
+        # have to scroll past; it appears in the tab bar only when asked for.
+        self.connections_tab = QCheckBox(T("connections_tab_toggle"))
+        self.connections_tab.setChecked(bool(getattr(account, "connections_tab", False)))
+        self.connections_tab.setToolTip(T("connections_tab_hint"))
+        self.connections_tab.toggled.connect(self._on_connections_tab_toggled)
+        self.app_icon = QComboBox()
+        self.app_icon.setIconSize(QSize(20, 20))
+        self.btn_icon = QPushButton(T("app_icon_add"))
+        self.btn_icon.clicked.connect(self._add_icon)
+        self._reload_icons()
+        icon_row = self._row_with_button(self.app_icon, self.btn_icon)
+        self.notify = QComboBox()
+        self.call_sound = QComboBox()
+        self.btn_notify_add = QPushButton(T("sound_add"))
+        self.btn_notify_add.clicked.connect(lambda: self._add_sound("notify"))
+        self.btn_call_add = QPushButton(T("sound_add"))
+        self.btn_call_add.clicked.connect(lambda: self._add_sound("call"))
+        self._reload_sounds()
+        notify_row = self._row_with_button(self.notify, self.btn_notify_add)
+        call_row = self._row_with_button(self.call_sound, self.btn_call_add)
+        # Downloads folder.  Empty means the default `files` folder next to the
+        # executable; the placeholder shows that so the field can stay blank.
+        self.downloads_dir = QLineEdit(getattr(account, "downloads_dir", "") or "")
+        self.downloads_dir.setPlaceholderText(DOWNLOADS_DIR.name)
+        self.btn_downloads = QPushButton(T("browse"))
+        self.btn_downloads.clicked.connect(self._choose_downloads_dir)
+        downloads_row = QWidget()
+        downloads_layout = QHBoxLayout(downloads_row)
+        downloads_layout.setContentsMargins(0, 0, 0, 0)
+        downloads_layout.addWidget(self.downloads_dir, 1)
+        downloads_layout.addWidget(self.btn_downloads)
+        self.nid = QLabel(account.nid)
+        self.nid.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.linklocal = QLabel(account.linklocal)
+        self.linklocal.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+
+        self.btn_important = QPushButton(T("important_info"))
+        self.btn_important.clicked.connect(lambda: ImportantInfoDialog(self).exec())
+        self.btn_about = QPushButton(T("about_us"))
+        self.btn_about.clicked.connect(lambda: AboutDialog(self).exec())
+        info_row = QWidget()
+        info_layout = QHBoxLayout(info_row)
+        info_layout.setContentsMargins(0, 0, 0, 0)
+        info_layout.addWidget(self.btn_about)
+        info_layout.addWidget(self.btn_important)
+        info_layout.addStretch(1)
+
+        self.btn_save = QPushButton(T("save"))
+        self.btn_save.clicked.connect(self._save)
+
+        self._build_gif_group(account)
+        self._build_devices_group(account)
+        self.account_devices = AccountDevicesBox(account, password)
+        # Fields that write through the moment they are touched (the GIF key,
+        # the Fi.Connections checkbox, the whole network tab) are deliberately
+        # not watched here — reminding about a change that already applied is
+        # noise.  These are the ones that only take effect on Save.
+        self.unsaved = UnsavedBar(self._save)
+
+        self._add_row("nid_label", self.nid)
+        self._add_row("linklocal_label", self.linklocal)
+        self._add_row("theme", self.theme)
+        self._add_row("lang", self.lang)
+        self._add_row("interface_font", self.interface_font)
+        self._add_row("app_icon", icon_row)
+        self._layout.addRow(self.connections_tab)
+        self._add_row("notify_sound", notify_row)
+        self._add_row("call_sound", call_row)
+        self._add_row("downloads_dir", downloads_row)
+        self._layout.addRow(self.gif_box)
+        self._layout.addRow(self.devices_box)
+        self._layout.addRow(self.account_devices)
+        self._layout.addRow(info_row)
+        self._layout.addRow(self.unsaved)
+        self._layout.addRow(self.btn_save)
+
+        self.unsaved.watch(
+            self.theme, self.lang, self.interface_font, self.app_icon,
+            self.notify, self.call_sound,
+            self.downloads_dir, self.device_input, self.device_output,
+            self.device_camera,
+        )
+        # What is on screen right now; _save compares against these so an
+        # ordinary save no longer reapplies the whole application stylesheet.
+        self._applied_theme = normalize_theme(account.theme)
+        self._applied_font = str(getattr(account, "interface_font", "") or "")
+        # An empty setting means "the shipped logo", which is what the picker
+        # shows as selected — compare effective tokens, not the raw field.
+        self._applied_icon = (
+            str(getattr(account, "app_icon", "") or "") or DEFAULT_ICON_TOKEN
+        )
+        # The probe is deliberately not started here: it opens every camera,
+        # and doing that on each sign-in was both needless work and a native
+        # crash surface in drivers that dislike a cold open.  It starts when
+        # this tab is actually shown — see ``showEvent``.
+        self._devices_probe_started = False
+
+    def showEvent(self, event) -> None:  # noqa: N802 - Qt override
+        super().showEvent(event)
+        self.start_devices_probe()
+
+    def start_devices_probe(self) -> None:
+        """Run the camera/audio probe once, when the settings page is opened.
+
+        The camera list cannot be read synchronously (a driver may block for
+        seconds), and the answer only matters while this page is visible.
+        """
+        if self._devices_probe_started:
+            return
+        self._devices_probe_started = True
+        self._devices_probe.start()
+
+    # ── devices ──────────────────────────────────────────────────────────────
+    def _build_devices_group(self, account) -> None:
+        """The three devices this account uses, in one place.
+
+        They used to be pickable only inside the voice window, so the screen
+        share and a call silently kept using the system default.  Cameras are
+        listed by a background probe (``DeviceProbe``): opening one on the GUI
+        thread is what made the share dialog hang.
+        """
+        box = QGroupBox(T("devices_group"))
+        form = QFormLayout(box)
+
+        self.device_input = QComboBox()
+        fill_audio_combo(
+            self.device_input, "input", getattr(account, "input_device", None)
+        )
+        self.device_output = QComboBox()
+        fill_audio_combo(
+            self.device_output, "output", getattr(account, "output_device", None)
+        )
+        self.device_camera = QComboBox()
+        camera_probing_combo(self.device_camera)
+        self._cameras: List[int] = []
+        #: Whether the probe has answered.  Until then the camera picker holds a
+        #: placeholder, and saving that would erase a pin instead of keeping it.
+        self._cameras_ready = False
+
+        self._box_row(form, "device_microphone", self.device_input)
+        self._box_row(form, "device_output", self.device_output)
+        self._box_row(form, "device_camera", self.device_camera)
+
+        hint = QLabel(T("devices_group_hint"))
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: palette(mid);")
+        self._label_keys.append(("devices_group_hint", hint, ""))
+        form.addRow("", hint)
+
+        self.devices_box = box
+        self._devices_probe = DeviceProbe(box)
+        self._devices_probe.cameras_ready.connect(self._on_cameras_ready)
+
+    def _box_row(self, form: QFormLayout, key: str, field) -> None:
+        """A labelled row inside a group box, retranslated like every other one."""
+        label = QLabel(T(key))
+        self._label_keys.append((key, label, ""))
+        form.addRow(label, field)
+
+    def _on_cameras_ready(self, cameras: list) -> None:
+        """The background camera probe answered; fill the picker without dirtying it."""
+        self._cameras = [int(index) for index in (cameras or [])]
+        self._cameras_ready = True
+        try:
+            self.unsaved.fill(
+                self.device_camera,
+                lambda: fill_camera_combo(
+                    self.device_camera, self._cameras,
+                    getattr(self.account, "camera_device", None),
+                ),
+            )
+        except RuntimeError:
+            pass  # the settings tab was destroyed while the probe was running
+
+    # ── GIF catalogue ────────────────────────────────────────────────────────
+    def _build_gif_group(self, account) -> None:
+        """The GIF catalogue key, the provider it belongs to, and what it buys.
+
+        The keyless catalogues are *archives* — excellent for engravings,
+        diagrams and historical film, hopeless for reaction GIFs — so the picker
+        looks broken to anybody who has used Discord.  A free key from Giphy
+        (what Discord itself uses) or Klipy is what changes that, and it is a
+        per-user credential, which is why it lives here rather than in some
+        server's admin panel.
+        """
+        from finet.services import gif_service
+
+        box = QGroupBox(T("gif_group"))
+        form = QFormLayout(box)
+
+        # Which keyed catalogue the key unlocks.
+        self.gif_provider_combo = QComboBox()
+        for name in gif_service.GIF_KEYED_PROVIDERS:
+            self.gif_provider_combo.addItem(name.upper(), name)
+        # Show the catalogue that actually owns the saved key.  An unset field
+        # is not "Giphy": a key saved before this selector existed belongs to
+        # KLIPY, and claiming Giphy here would misdescribe a key that the user
+        # then cannot understand being rejected.
+        current_provider = str(getattr(account, "gif_provider", "") or "").strip().lower()
+        if current_provider not in gif_service.GIF_KEYED_PROVIDERS:
+            if str(getattr(account, "gif_api_key", "") or "").strip():
+                current_provider = gif_service.LEGACY_KEYED_PROVIDER
+            else:
+                current_provider = gif_service.RECOMMENDED_KEYED_PROVIDER
+        self.gif_provider_combo.setCurrentIndex(gif_service.GIF_KEYED_PROVIDERS.index(current_provider))
+        self.gif_provider_combo.currentIndexChanged.connect(self._on_gif_provider_changed)
+        self._box_row(form, "gif_provider_pick", self.gif_provider_combo)
+
+        self.gif_key = QLineEdit(str(getattr(account, "gif_api_key", "") or ""))
+        self.gif_key.setPlaceholderText(T("gif_key_placeholder"))
+        self.gif_key.setEchoMode(QLineEdit.EchoMode.Password)
+        # Applied on focus-out, so the key can be tried without hunting for Save.
+        self.gif_key.focusOutEvent = self._wrap_focus_out(
+            self.gif_key.focusOutEvent, self._on_gif_key_changed
+        )
+        self.gif_key_caption = QLabel(T("gif_key_label"))
+        form.addRow(self.gif_key_caption, self.gif_key)
+
+        self.gif_provider_label = QLabel("—")
+        self.gif_provider_label.setWordWrap(True)
+        self.gif_provider_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        self.gif_provider_caption = QLabel(T("gif_provider"))
+        form.addRow(self.gif_provider_caption, self.gif_provider_label)
+
+        hint = QLabel(T("gif_key_hint"))
+        hint.setWordWrap(True)
+        hint.setOpenExternalLinks(True)
+        hint.setStyleSheet("color: palette(mid);")
+        self._label_keys.append(("gif_key_hint", hint, ""))
+        form.addRow("", hint)
+
+        self.gif_box = box
+        self._refresh_gif_provider()
+
+    def _refresh_gif_provider(self) -> None:
+        """Say which catalogue is actually answering, in the user's language."""
+        from finet.services import gif_service
+
+        name = gif_service.active_provider()
+        if gif_service.provider_needs_key(name):
+            text = T("gif_provider_keyed", provider=name.upper())
+        else:
+            text = T("gif_provider_keyless", provider=name)
+        self.gif_provider_label.setText(text)
+
+    def _on_gif_provider_changed(self) -> None:
+        """Switch the keyed catalogue the account's GIF key unlocks.
+
+        The key field is generic, so moving it to another provider re-maps it
+        live and drops the old provider's key — otherwise the picker would keep
+        answering from the catalogue the user just switched away from.
+        """
+        from finet.services import gif_service
+
+        name = self.gif_provider_combo.currentData() or "giphy"
+        if name == str(getattr(self.account, "gif_provider", "") or ""):
+            return
+        self.account.gif_provider = name
+        gif_service.apply_account_key(self.account)
+        self._refresh_gif_provider()
+        try:
+            update_mutable_profile(self.account, self.password, gif_provider=name)
+        except Exception as exc:  # noqa: BLE001 - the choice still applies live
+            logger.warning("could not persist the GIF provider: %s", exc)
+
+    def _on_gif_key_changed(self) -> None:
+        """Apply a new key live, then persist it.
+
+        Live first: the key decides which catalogue answers and what the picker's
+        search box is labelled, so waiting for Save would leave the user looking
+        at a picker that still says the old thing.
+        """
+        from finet.services import gif_service
+
+        key = self.gif_key.text().strip()
+        if key == str(getattr(self.account, "gif_api_key", "") or ""):
+            return
+        provider = str(self.gif_provider_combo.currentData() or "")
+        # The key belongs to the catalogue shown in the combo.  Storing only
+        # the key left gif_provider empty, and an unlabelled key is read as the
+        # legacy Klipy one — a Giphy key would then be sent to Klipy and
+        # rejected with an opaque error.
+        self.account.gif_provider = provider
+        self.account.gif_api_key = key
+        gif_service.apply_account_key(self.account)
+        self._refresh_gif_provider()
+        try:
+            update_mutable_profile(
+                self.account, self.password, gif_api_key=key, gif_provider=provider
+            )
+        except Exception as exc:  # noqa: BLE001 - the field still applies live
+            # Logged rather than shown: this is reachable from a focus-out, and
+            # a modal dialog on a headless run blocks forever.
+            logger.warning("could not persist the GIF key: %s", exc)
+
+    @staticmethod
+    def _wrap_focus_out(original, callback):
+        """Call ``callback`` when a widget loses focus, keeping the original."""
+        def handler(event):
+            try:
+                callback()
+            finally:
+                original(event)
+        return handler
+
+    def _add_row(self, key: str, field, fallback: str = "") -> None:
+        label = QLabel(T(key))
+        if label.text() == key and fallback:
+            label.setText(fallback)
+        self._label_keys.append((key, label, fallback))
+        self._layout.addRow(label, field)
+
+    @staticmethod
+    def _row_with_button(field, button) -> QWidget:
+        """A picker and an "add your own" button sharing one form row."""
+        row = QWidget()
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(field, 1)
+        layout.addWidget(button)
+        return row
+
+    def retranslate(self) -> None:
+        for key, label, fallback in self._label_keys:
+            value = T(key)
+            label.setText(fallback if value == key and fallback else value)
+        self.btn_save.setText(T("save"))
+        self.btn_downloads.setText(T("browse"))
+        self.btn_icon.setText(T("app_icon_add"))
+        self.btn_notify_add.setText(T("sound_add"))
+        self.btn_call_add.setText(T("sound_add"))
+        self.btn_important.setText(T("important_info"))
+        self.btn_about.setText(T("about_us"))
+        self.connections_tab.setText(T("connections_tab_toggle"))
+        self.connections_tab.setToolTip(T("connections_tab_hint"))
+        self.devices_box.setTitle(T("devices_group"))
+        self.account_devices.retranslate()
+        self.gif_box.setTitle(T("gif_group"))
+        self.gif_key_caption.setText(T("gif_key_label"))
+        self.gif_provider_caption.setText(T("gif_provider"))
+        self.gif_key.setPlaceholderText(T("gif_key_placeholder"))
+        self._refresh_gif_provider()
+        self._refill_device_pickers()
+        self.unsaved.retranslate()
+
+    def _refill_device_pickers(self) -> None:
+        """Rebuild the device pickers so their captions follow the new language.
+
+        Only the "system default" row is translatable — the numbered rows carry
+        the driver's own device names — and a language switch must not register
+        as a device change, so every refill goes through ``unsaved.fill``.
+        """
+        self.unsaved.fill(
+            self.device_input,
+            lambda: fill_audio_combo(
+                self.device_input, "input", getattr(self.account, "input_device", None)
+            ),
+        )
+        self.unsaved.fill(
+            self.device_output,
+            lambda: fill_audio_combo(
+                self.device_output, "output", getattr(self.account, "output_device", None)
+            ),
+        )
+        if not self._cameras_ready:
+            # The picker still holds the "still probing" row; only its text changes.
+            self.unsaved.fill(self.device_camera, lambda: camera_probing_combo(self.device_camera))
+            return
+        self.unsaved.fill(
+            self.device_camera,
+            lambda: fill_camera_combo(
+                self.device_camera, self._cameras,
+                getattr(self.account, "camera_device", None),
+            ),
+        )
+
+    def _reload_sounds(self) -> None:
+        try:
+            SOUNDS_DIR.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        all_names = sounds_in(SOUNDS_DIR)
+        for combo, current, default, limit in (
+            (
+                self.notify, getattr(self.account, "notify_sound", ""),
+                DEFAULT_NOTIFY_SOUND, NOTIFY_LIMIT_SECONDS,
+            ),
+            (
+                self.call_sound, getattr(self.account, "call_sound", ""),
+                DEFAULT_CALL_SOUND, CALL_LIMIT_SECONDS,
+            ),
+        ):
+            # A picker only offers sounds that fit its slot: the call tone is
+            # nine seconds long and must not be selectable as a notification.
+            names = [
+                name for name in all_names
+                if name == default or validate_sound(SOUNDS_DIR / name, limit)[0]
+            ]
+            combo.clear()
+            combo.addItems(names)
+            wanted = current if current in names else default
+            index = combo.findText(wanted)
+            if index >= 0:
+                combo.setCurrentIndex(index)
+
+    def _reload_icons(self) -> None:
+        """Rebuild the icon picker, keeping the account's choice selected."""
+        self.app_icon.clear()
+        entries = icon_catalogue()
+        for token, label, _path in entries:
+            icon = load_icon(token)
+            self.app_icon.addItem(icon if not icon.isNull() else QIcon(), label, token)
+        saved = str(getattr(self.account, "app_icon", "") or "") or DEFAULT_ICON_TOKEN
+        index = self.app_icon.findData(saved)
+        if index >= 0:
+            self.app_icon.setCurrentIndex(index)
+
+    def _add_icon(self) -> None:
+        path, _filter = QFileDialog.getOpenFileName(
+            self,
+            T("app_icon_add"),
+            str(ICONS_DIR),
+            "Images (*.png *.ico *.jpg *.jpeg *.bmp)",
+        )
+        if not path:
+            return
+        try:
+            token = import_custom_icon(path)
+        except ValueError:
+            QMessageBox.warning(self, T("app_icon"), T("app_icon_bad"))
+            return
+        self._reload_icons()
+        index = self.app_icon.findData(token)
+        if index >= 0:
+            self.app_icon.setCurrentIndex(index)
+
+    def _add_sound(self, kind: str) -> None:
+        """Copy a user file into the sounds folder after checking its length."""
+        notify = kind == "notify"
+        limit = NOTIFY_LIMIT_SECONDS if notify else CALL_LIMIT_SECONDS
+        path, _filter = QFileDialog.getOpenFileName(
+            self,
+            T("sound_pick_title"),
+            str(SOUNDS_DIR),
+            "Audio (*.ogg *.wav *.mp3 *.flac *.m4a *.opus)",
+        )
+        if not path:
+            return
+        try:
+            if Path(path).stat().st_size > 20 * 1024 * 1024:
+                QMessageBox.warning(self, T("sound_add"), T("sound_bad"))
+                return
+        except OSError:
+            QMessageBox.warning(self, T("sound_add"), T("sound_bad"))
+            return
+        ok, reason = validate_sound(path, limit)
+        if not ok:
+            if reason == "too-long":
+                QMessageBox.warning(
+                    self, T("sound_add"), T("sound_too_long", seconds=f"{limit:g}")
+                )
+            else:
+                QMessageBox.warning(self, T("sound_add"), T("sound_bad"))
+            return
+        name = import_custom_sound(path, kind, SOUNDS_DIR)
+        self._reload_sounds()
+        combo = self.notify if notify else self.call_sound
+        index = combo.findText(name)
+        if index >= 0:
+            combo.setCurrentIndex(index)
+
+    def _choose_downloads_dir(self) -> None:
+        """Pick the folder received files are saved to."""
+        start = self.downloads_dir.text().strip() or str(DOWNLOADS_DIR)
+        chosen = QFileDialog.getExistingDirectory(self, T("downloads_dir"), start)
+        if chosen:
+            self.downloads_dir.setText(chosen)
+
+    def _on_connections_tab_toggled(self, checked: bool) -> None:
+        """Show or hide the Fi.Connections tab, and remember the choice."""
+        try:
+            update_mutable_profile(
+                self.account, self.password, connections_tab=bool(checked)
+            )
+        except Exception as exc:  # noqa: BLE001 - the tab still changes live
+            logger.warning("could not persist the Fi.Connections tab choice: %s", exc)
+        if self.on_connections_tab_changed:
+            self.on_connections_tab_changed(bool(checked))
+
+    def _chosen_interface_font(self) -> str:
+        chosen = self.interface_font.currentFont().family()
+        if chosen == self._initial_interface_font:
+            return self._saved_interface_font
+        return chosen
+
+    def _save(self) -> None:
+        theme = self.theme.currentText()
+        font = self._chosen_interface_font()
+        icon_token = str(self.app_icon.currentData() or "") or DEFAULT_ICON_TOKEN
+        previous_lang = str(getattr(self.account, "lang", "") or "")
+        # A plain save must not repolish the whole window: the stylesheet is
+        # only reapplied when the theme or the font really changed, which also
+        # keeps the common path away from Qt's style reapplication.
+        restyle = (
+            normalize_theme(theme) != self._applied_theme
+            or font != self._applied_font
+        )
+        icon_changed = icon_token != self._applied_icon
+        try:
+            update_mutable_profile(
+                self.account,
+                self.password,
+                theme=theme,
+                lang=self.lang.currentText(),
+                interface_font=font,
+                app_icon=icon_token,
+                notify_sound=self.notify.currentText(),
+                call_sound=self.call_sound.currentText(),
+                downloads_dir=self.downloads_dir.text().strip(),
+                connections_tab=self.connections_tab.isChecked(),
+                gif_api_key=self.gif_key.text().strip(),
+                gif_provider=str(self.gif_provider_combo.currentData() or ""),
+                input_device=selected_device(self.device_input),
+                output_device=selected_device(self.device_output),
+                **(
+                    {"camera_device": selected_device(self.device_camera)}
+                    if self._cameras_ready
+                    else {}
+                ),
+            )
+            self.unsaved.set_saved()
+            # The key may have been typed and never focused out of.
+            from finet.services import gif_service
+
+            gif_service.apply_account_key(self.account)
+            self._refresh_gif_provider()
+            set_lang(self.account.lang)
+            # Retranslating every tab rebuilds their widgets; doing that on a
+            # save that did not touch the language was both wasted work and the
+            # place the native crash showed up.
+            if self.on_language_changed and self.account.lang != previous_lang:
+                self.on_language_changed()
+            app = QApplication.instance()
+            if app is not None and icon_changed:
+                self._applied_icon = icon_token
+                if not apply_app_icon(app, self.account).isNull():
+                    self.icon_changed.emit()
+            self._applied_theme = normalize_theme(self.account.theme)
+            self._applied_font = str(getattr(self.account, "interface_font", "") or "")
+            QMessageBox.information(self, T("save"), T("ok"))
+            if restyle:
+                # Run after the dialog is gone: repolishing widgets from inside
+                # the button slot crashed natively on Windows.
+                QTimer.singleShot(0, self._apply_look)
+        except Exception as e:
+            QMessageBox.critical(self, T("msg_err"), str(e))
+
+    def _apply_look(self) -> None:
+        """Reapply the saved font and theme outside any click or modal loop."""
+        app = QApplication.instance()
+        if app is None:
+            return
+        try:
+            apply_interface_font(app, self.account.interface_font)
+            apply_theme(app, self.account.theme, self.account.interface_font)
+        except Exception:  # noqa: BLE001 - a failed restyle must not close the app
+            logger.exception("applying the interface look failed")
+        self.look_changed.emit()
+
+
+class ProfileSettingsTab(QWidget):
+    """Avatar, banner, mood and the two profile lines.
+
+    Kept apart from the general settings: these fields are shown to other
+    people, so changing one has to be announced immediately, while a theme or a
+    downloads folder only concerns this machine.  The nickname colour and font
+    are part of the Fi.nID seed and stay read-only here, like the gender chosen
+    at registration.
+    """
+
+    def __init__(self, account, password: str, parent=None, on_profile_saved=None):
+        super().__init__(parent)
+        self.account = account
+        self.password = password
+        self.on_profile_saved = on_profile_saved
+        self._avatar = str(getattr(account, "avatar", "") or "")
+        self._banner = str(getattr(account, "banner", "") or "")
+        self._mood_color = clean_mood_color(getattr(account, "mood_color", ""))
+
+        self._scroll = QScrollArea(self)
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._content = QWidget()
+        self._layout = QFormLayout(self._content)
+        self._scroll.setWidget(self._content)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(self._scroll)
+        self._label_keys = []
+        self._hint_keys = []
+
+        self.banner_widget = BannerWidget(BANNER_HEIGHT)
+        self.banner_widget.setFixedWidth(BANNER_WIDTH)
+        self.banner_widget.set_banner(self._banner)
+        self.btn_banner_pick = QPushButton(T("banner_pick"))
+        self.btn_banner_pick.clicked.connect(self._pick_banner)
+        self.btn_banner_remove = QPushButton(T("banner_remove"))
+        self.btn_banner_remove.clicked.connect(self._remove_banner)
+        banner_row = QWidget()
+        banner_layout = QHBoxLayout(banner_row)
+        banner_layout.setContentsMargins(0, 0, 0, 0)
+        banner_layout.addWidget(self.btn_banner_pick)
+        banner_layout.addWidget(self.btn_banner_remove)
+        banner_layout.addStretch(1)
+
+        self.avatar_widget = AvatarWidget(128)
+        self.avatar_widget.set_avatar(self._avatar)
+        self.avatar_widget.set_mood(self._mood_color, getattr(account, "mood_label", ""))
+        self.btn_avatar_pick = QPushButton(T("avatar_pick"))
+        self.btn_avatar_pick.clicked.connect(self._pick_avatar)
+        self.btn_avatar_remove = QPushButton(T("avatar_remove"))
+        self.btn_avatar_remove.clicked.connect(self._remove_avatar)
+        avatar_side = QVBoxLayout()
+        avatar_side.setContentsMargins(0, 0, 0, 0)
+        avatar_side.addWidget(self.btn_avatar_pick)
+        avatar_side.addWidget(self.btn_avatar_remove)
+        avatar_side.addStretch(1)
+        avatar_row = QWidget()
+        avatar_layout = QHBoxLayout(avatar_row)
+        avatar_layout.setContentsMargins(0, 0, 0, 0)
+        avatar_layout.addWidget(self.avatar_widget, 0, Qt.AlignmentFlag.AlignTop)
+        avatar_layout.addLayout(avatar_side, 1)
+
+        gender = clean_gender(getattr(account, "gender", "none"))
+        self.gender_label = QLabel(gender_text(gender))
+        self.status = QLineEdit(clean_status(account.status))
+        self.status.setMaxLength(STATUS_MAX_CHARS)
+        self.desc = QTextEdit()
+        self.desc.setPlainText(clean_description(account.description))
+        self.desc.setFixedHeight(78)
+        self.desc.textChanged.connect(self._limit_description)
+
+        self._mood_swatch = QLabel()
+        self._mood_swatch.setFixedSize(20, 20)
+        self.btn_mood_pick = QPushButton(T("mood_pick"))
+        self.btn_mood_pick.clicked.connect(self._pick_mood_color)
+        self.btn_mood_clear = QPushButton(T("mood_clear"))
+        self.btn_mood_clear.clicked.connect(self._clear_mood)
+        self.mood_label = QLineEdit(clean_mood_label(getattr(account, "mood_label", "")))
+        self.mood_label.setMaxLength(MOOD_MAX_CHARS)
+        self.mood_label.textChanged.connect(self._refresh_mood_preview)
+        mood_color_row = QWidget()
+        mood_color_layout = QHBoxLayout(mood_color_row)
+        mood_color_layout.setContentsMargins(0, 0, 0, 0)
+        mood_color_layout.addWidget(self._mood_swatch)
+        mood_color_layout.addWidget(self.btn_mood_pick)
+        mood_color_layout.addWidget(self.btn_mood_clear)
+        mood_color_layout.addStretch(1)
+        self._refresh_mood_swatch()
+
+        self.nick_color = QLabel(display_color(account.color) or account.color)
+        self.nick_color.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.nick_font = QLabel(account.n_font)
+        self.games_editor = FavoriteGamesEditor(getattr(account, "favorite_games", []))
+
+        self.btn_save = QPushButton(T("save"))
+        self.btn_save.clicked.connect(self._save)
+        # Same reminder as the general settings: these fields only reach other
+        # people once Save is pressed, and the previews make it look as if they
+        # already had.
+        self.unsaved = UnsavedBar(self._save)
+
+        self._layout.addRow(self.banner_widget)
+        self._layout.addRow(banner_row)
+        self._add_hint("banner_hint")
+        self._layout.addRow(avatar_row)
+        self._add_hint("avatar_hint")
+        self._add_row("gender", self.gender_label)
+        self._add_hint("gender_hint")
+        self._add_row("profile_status", self.status)
+        self._add_row("profile_description", self.desc)
+        self._add_row("mood_color", mood_color_row)
+        self._add_row("mood_label", self.mood_label)
+        self._add_hint("mood_hint")
+        self._add_row("profile_color", self.nick_color)
+        self._add_row("n_font", self.nick_font)
+        self._layout.addRow(self.games_editor)
+        self._layout.addRow(self.unsaved)
+        self._layout.addRow(self.btn_save)
+
+        self.unsaved.watch(self.status, self.desc, self.mood_label)
+        self.unsaved.watch_value(
+            self._picture_state,
+            self.btn_avatar_pick.clicked,
+            self.btn_avatar_remove.clicked,
+            self.btn_banner_pick.clicked,
+            self.btn_banner_remove.clicked,
+            self.btn_mood_pick.clicked,
+            self.btn_mood_clear.clicked,
+            self.games_editor.changed,
+        )
+
+    def _picture_state(self) -> tuple:
+        """The preview-only half of the profile: the two images and the colour."""
+        return (self._avatar, self._banner, self._mood_color, self.games_editor.state())
+
+    def _add_row(self, key: str, field) -> None:
+        label = QLabel(T(key))
+        self._label_keys.append((key, label))
+        self._layout.addRow(label, field)
+
+    def _add_hint(self, key: str) -> None:
+        hint = QLabel(T(key))
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: palette(mid);")
+        self._hint_keys.append((key, hint))
+        self._layout.addRow("", hint)
+
+    def retranslate(self) -> None:
+        for key, label in self._label_keys:
+            label.setText(T(key))
+        for key, label in self._hint_keys:
+            label.setText(T(key))
+        self.btn_save.setText(T("save"))
+        self.unsaved.retranslate()
+        self.btn_avatar_pick.setText(T("avatar_pick"))
+        self.btn_avatar_remove.setText(T("avatar_remove"))
+        self.btn_banner_pick.setText(T("banner_pick"))
+        self.btn_banner_remove.setText(T("banner_remove"))
+        self.btn_mood_pick.setText(T("mood_pick"))
+        self.btn_mood_clear.setText(T("mood_clear"))
+        self.gender_label.setText(gender_text(clean_gender(self.account.gender)))
+        self.games_editor.retranslate()
+        self._refresh_mood_preview()
+
+    def _limit_description(self) -> None:
+        text = self.desc.toPlainText()
+        if len(text) <= DESCRIPTION_MAX_CHARS:
+            return
+        cursor = self.desc.textCursor()
+        position = min(cursor.position(), DESCRIPTION_MAX_CHARS)
+        self.desc.blockSignals(True)
+        self.desc.setPlainText(text[:DESCRIPTION_MAX_CHARS])
+        self.desc.blockSignals(False)
+        cursor = self.desc.textCursor()
+        cursor.setPosition(position)
+        self.desc.setTextCursor(cursor)
+
+    def _pick_avatar(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, T("avatar_pick"), "", IMAGE_FILTER)
+        if not path:
+            return
+        try:
+            self._avatar = avatar_from_file(path)
+        except Exception as exc:  # noqa: BLE001 - a bad file is a normal mistake
+            QMessageBox.warning(self, T("msg_err"), T("image_error", error=str(exc)))
+            return
+        self.avatar_widget.set_avatar(self._avatar)
+
+    def _remove_avatar(self) -> None:
+        self._avatar = ""
+        self.avatar_widget.set_avatar("")
+
+    def _pick_banner(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, T("banner_pick"), "", IMAGE_FILTER)
+        if not path:
+            return
+        try:
+            self._banner = banner_from_file(path)
+        except Exception as exc:  # noqa: BLE001 - a bad file is a normal mistake
+            QMessageBox.warning(self, T("msg_err"), T("image_error", error=str(exc)))
+            return
+        self.banner_widget.set_banner(self._banner)
+
+    def _remove_banner(self) -> None:
+        self._banner = ""
+        self.banner_widget.set_banner("")
+
+    def _refresh_mood_swatch(self) -> None:
+        if self._mood_color:
+            self._mood_swatch.setStyleSheet(
+                f"background-color:{self._mood_color}; border:1px solid #666;"
+            )
+        else:
+            self._mood_swatch.setStyleSheet("background:transparent; border:1px dashed #666;")
+
+    def _refresh_mood_preview(self) -> None:
+        self.avatar_widget.set_mood(self._mood_color, self.mood_label.text())
+
+    def _pick_mood_color(self) -> None:
+        color = QColorDialog.getColor(
+            QColor(self._mood_color or "#88aaff"), self, T("mood_color")
+        )
+        if not color.isValid():
+            return
+        self._mood_color = clean_mood_color(color.name())
+        self._refresh_mood_swatch()
+        self._refresh_mood_preview()
+
+    def _clear_mood(self) -> None:
+        self._mood_color = ""
+        self.mood_label.clear()
+        self._refresh_mood_swatch()
+        self._refresh_mood_preview()
+
+    def _save(self) -> None:
+        try:
+            update_mutable_profile(
+                self.account,
+                self.password,
+                status=self.status.text(),
+                description=self.desc.toPlainText(),
+                avatar=self._avatar,
+                banner=self._banner,
+                favorite_games=self.games_editor.games(),
+                mood_color=self._mood_color,
+                mood_label=self.mood_label.text(),
+            )
+        except Exception as exc:  # noqa: BLE001 - surface it, never swallow a save
+            QMessageBox.critical(self, T("msg_err"), str(exc))
+            return
+        self.unsaved.set_saved()
+        # Before the confirmation modal: the edit reaches other people while
+        # the user reads it, not after they dismiss the dialog.
+        if self.on_profile_saved:
+            self.on_profile_saved()
+        QMessageBox.information(self, T("save"), T("ok"))
+
+
+class MainHub(QWidget):
+    def __init__(self, account, password: str):
+        super().__init__()
+        self.setObjectName("FiShell")
+        self.account = account
+        self.password = password
+        self._last_net_error = ""
+        self._last_net_error_at = 0.0
+        self.setWindowTitle(f"Fi.Net — {account.name}")
+        self.resize(1100, 700)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 12, 14, 14)
+        layout.setSpacing(12)
+
+        # App bar: the profile on the left, the link state as a pill and the
+        # About action on the right.  The frame gives it its own surface and a
+        # hairline under it, the way the modern sheets draw a top bar.
+        self.app_bar = QFrame()
+        self.app_bar.setObjectName("HubAppBar")
+        head = QHBoxLayout(self.app_bar)
+        head.setContentsMargins(0, 0, 0, 10)
+        head.setSpacing(10)
+        self.profile = ProfileHeader(account)
+        self.net_status = QLabel(T("connecting"))
+        self.net_status.setObjectName("NetStatus")
+        self.net_status.setProperty("state", "pending")
+        self.net_pulse = PulseDot(self)
+        self.net_pulse.set_state("pending")
+        head.addWidget(self.profile, 1)
+        head.addWidget(self.net_pulse)
+        head.addWidget(self.net_status)
+        self.btn_about = QPushButton(T("about_us"))
+        self.btn_about.setObjectName("AppAbout")
+        self.btn_about.clicked.connect(lambda: AboutDialog(self).exec())
+        head.addWidget(self.btn_about)
+        layout.addWidget(self.app_bar)
+
+        self.tabs = QTabWidget()
+        self.tabs.currentChanged.connect(self._on_tab_changed)
+        layout.addWidget(self.tabs, 1)
+
+        # Network
+        try:
+            private_material = unlock_peer_private(account, password)
+        except Exception:
+            private_material = None
+        self.network = NetworkThread(account, identity_secret=private_material)
+        self.network.status_changed.connect(self._on_status)
+        self.network.peer_found.connect(self._on_peer)
+        self.network.packet_received.connect(self._on_packet)
+        self.network.bayevery_message.connect(self._on_bay)
+        self.network.error.connect(self._on_network_error)
+        self.network.ready.connect(self._on_ready)
+        self.network.nid_lookup.connect(self._on_nid_lookup)
+
+        # Services (submit bound after thread starts; use network.submit)
+        self.t2t_svc = T2TService(
+            account, self.network.submit, None,  # db set on ready
+            private_material=private_material,
+            sign_pin_lookup=self._transport_sign_pin,
+        )
+        self.bay_svc = BayEveryService(account, self.network.submit)
+        self.server_svc = ServerService(
+            account,
+            self.network.submit,
+            current_port=lambda: self.network.node.port if self.network.node else self.network.port,
+            current_public_ip=self._current_public_ip,
+        )
+        self.board_svc = BoardService(account, self.network.submit, self.server_svc)
+        # Fields reuse the room engine; the service only decides who holds the
+        # room right now (the elected caretaker) and keeps the record current.
+        self.field_svc = FieldService(
+            account,
+            self.network,
+            self.server_svc,
+            private_material=private_material,
+            password=self.password,
+        )
+
+        self.t2t_view = T2TView(account, self.network, self.t2t_svc)
+        self.bay_view = BayEveryView(account, self.bay_svc)
+        self.servers_view = ServersView(
+            account, self.network, self.server_svc, self.board_svc, password=self.password
+        )
+        self.fields_view = FieldsView(
+            account, self.network, self.field_svc, self.servers_view
+        )
+        # Fi.Drop needs no service object: the network thread owns the transfer
+        # engine and the view only speaks to it through the drop signals.
+        self.drop_view = DropView(account, self.network)
+        # Rooms saved by a previous run reappear with their transcripts; the
+        # view connects to that itself, so the hub does not route it.
+        self.connections_view = ConnectionsView(
+            account, password, self.network, on_open_chat=self._open_t2t_chat
+        )
+        self.connections_view.opt_out_requested.connect(self._leave_connections)
+        self.settings = SettingsTab(
+            account, password,
+            on_language_changed=self._refresh_language,
+            on_connections_tab_changed=self._set_connections_tab_visible,
+        )
+        self.profile_settings = ProfileSettingsTab(
+            account, password, on_profile_saved=self._on_profile_saved
+        )
+        self.network_tab = NetworkSettingsTab(
+            account, password,
+            on_transport_changed=self._update_transport_mode,
+            on_bootstrap_changed=self._update_bootstrap_peers,
+            on_dht_changed=self._update_dht_network,
+            on_relay_changed=self._update_relay_enabled,
+            on_open_connections=self._open_connections_tab,
+            on_refresh=self._refresh_network_info,
+            on_auto_detect=self._select_best_dht,
+            on_active_networks_changed=self._update_active_networks,
+            on_dht_servers_changed=self._update_dht_servers,
+            on_allow_inbound=lambda: self.network.submit({"op": "allow_inbound"}),
+        )
+        self.network.network_status.connect(self.network_tab.apply_status)
+        self.network.network_status.connect(self._on_network_status)
+        # A dropped peer link has to reach the rooms that peer hosted, or a
+        # member sits in a window that will never receive anything again.
+        self.network.peer_lost.connect(self._on_peer_lost)
+
+        self.tabs.addTab(self.t2t_view, T("tab_t2t"))
+        self.tabs.addTab(self.bay_view, T("tab_bay"))
+        self.tabs.addTab(self.servers_view, T("tab_servers"))
+        self.tabs.addTab(self.fields_view, T("tab_fields"))
+        self.tabs.addTab(self.drop_view, T("tab_drop"))
+        self.tabs.addTab(self.network_tab, T("tab_network"))
+        self.tabs.addTab(self.settings, T("tab_settings"))
+        self.tabs.addTab(self.profile_settings, T("tab_profile_settings"))
+        # Fi.Connections is opt-in: the tab exists in memory so its networks
+        # survive a hide/show cycle, but it only joins the tab bar when enabled.
+        self._sync_connections_tab()
+
+        self.network.start()
+        # A message the user is not looking at has to reach them anyway: the
+        # tray is the only surface that exists when the window is hidden and
+        # when a room has no window open at all.
+        self._tray = self._make_tray()
+        self.settings.icon_changed.connect(self._refresh_app_icon)
+        self.settings.look_changed.connect(self._apply_tab_icons)
+        self.t2t_view.message_notice.connect(self._notify_tray)
+        self.server_svc.notifier = self._notify_tray
+
+    def _on_tab_changed(self, index: int) -> None:
+        """Landing on the chat tab is looking at the conversation."""
+        self._apply_tab_icons()
+        view = getattr(self, "t2t_view", None)
+        if view is None or self.tabs.widget(index) is not view:
+            return
+        try:
+            view.mark_current_read()
+        except Exception:
+            logger.debug("marking the open chat read failed", exc_info=True)
+
+    # -- system tray ----------------------------------------------------------
+    def _make_tray(self):
+        """A tray icon and menu, when the platform offers one."""
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return None
+        icon = self.windowIcon()
+        if icon.isNull():
+            icon = QIcon.fromTheme("network-server", QIcon())
+        tray = QSystemTrayIcon(icon, self)
+        tray.setToolTip(f"Fi.Net — {self.account.name}")
+        # QMenu wants a QWidget parent and a QSystemTrayIcon is only a QObject.
+        menu = QMenu(self)
+        act_open = menu.addAction(T("tray_open"), self._show_from_tray)
+        menu.addSeparator()
+        act_quit = menu.addAction(T("tray_quit"), self.close)
+        # The menu is built once, at sign-in, so without this its entries keep
+        # whichever language was active then.
+        self._tray_menu = menu
+        self._tray_actions = ((act_open, "tray_open"), (act_quit, "tray_quit"))
+        tray.setContextMenu(menu)
+        tray.activated.connect(self._on_tray_activated)
+        tray.show()
+        return tray
+
+    def _refresh_app_icon(self) -> None:
+        """Follow a newly saved icon in the title bar and the tray."""
+        icon = load_icon(str(getattr(self.account, "app_icon", "") or ""))
+        if icon.isNull():
+            return
+        self.setWindowIcon(icon)
+        tray = getattr(self, "_tray", None)
+        if tray is not None:
+            tray.setIcon(icon)
+
+    def _on_tray_activated(self, reason) -> None:
+        if reason == QSystemTrayIcon.ActivationReason.Trigger:
+            self._show_from_tray()
+
+    def _show_from_tray(self) -> None:
+        window = self.window()
+        window.showNormal()
+        window.raise_()
+        window.activateWindow()
+
+    def _notify_tray(self, who: str, text: str) -> None:
+        """One balloon for a message nobody is looking at.
+
+        Deliberately does not raise the window: a balloon that steals focus
+        while the user is working is worse than no balloon.
+        """
+        if self._tray is None:
+            return
+        try:
+            self._tray.showMessage(
+                f"Fi.Net — {str(who or '')}"[:120],
+                str(text or "")[:200],
+                QSystemTrayIcon.MessageIcon.Information,
+                4000,
+            )
+        except Exception:
+            logger.debug("tray notification failed", exc_info=True)
+
+    def changeEvent(self, event) -> None:
+        """Coming back to the window is reading the chat that is on screen."""
+        if event.type() == QEvent.Type.ActivationChange and self.isActiveWindow():
+            try:
+                if self.tabs.currentWidget() is self.t2t_view:
+                    self.t2t_view.mark_current_read()
+            except Exception:
+                logger.debug("marking the open chat read failed", exc_info=True)
+        super().changeEvent(event)
+
+    def _set_connections_tab_visible(self, visible: bool) -> None:
+        self.account.connections_tab = bool(visible)
+        self._sync_connections_tab()
+
+    def _leave_connections(self) -> None:
+        """The user opted out of Fi.Connections from its own tab.
+
+        The view already submitted a leave for every network; here the choice
+        is made durable, the tab disappears and, if overlays were the active
+        transport, discovery goes back to Mainline DHT.
+        """
+        self.account.connections_tab = False
+        self._sync_connections_tab()
+        try:
+            update_mutable_profile(
+                self.account,
+                self.password,
+                connections_tab=False,
+                saved_networks=[],
+                active_network_id="",
+            )
+        except Exception as exc:  # noqa: BLE001 - the session already left
+            logger.warning("could not persist leaving Fi.Connections: %s", exc)
+        if str(getattr(self.account, "transport_mode", "") or "").lower() == TRANSPORT_CONNECTIONS:
+            self.network_tab.choose_mode(TRANSPORT_DHT)
+
+    def _sync_connections_tab(self) -> None:
+        """Add or remove the Fi.Connections tab without losing its state."""
+        wanted = bool(getattr(self.account, "connections_tab", False))
+        # The tab can also be enabled from the Network page, so keep the
+        # Settings switch honest and let it turn the tab back off.
+        if self.settings.connections_tab.isChecked() != wanted:
+            self.settings.connections_tab.blockSignals(True)
+            self.settings.connections_tab.setChecked(wanted)
+            self.settings.connections_tab.blockSignals(False)
+        index = self.tabs.indexOf(self.connections_view)
+        if wanted and index < 0:
+            anchor = max(0, self.tabs.indexOf(self.network_tab))
+            self.tabs.insertTab(anchor, self.connections_view, T("tab_connections"))
+        elif not wanted and index >= 0:
+            self.tabs.removeTab(index)
+        self._apply_tab_icons()
+
+    def _tab_pairs(self):
+        return (
+            (self.t2t_view, "tab_t2t"),
+            (self.bay_view, "tab_bay"),
+            (self.servers_view, "tab_servers"),
+            (self.fields_view, "tab_fields"),
+            (self.drop_view, "tab_drop"),
+            (self.connections_view, "tab_connections"),
+            (self.network_tab, "tab_network"),
+            (self.settings, "tab_settings"),
+            (self.profile_settings, "tab_profile_settings"),
+        )
+
+    def _apply_tab_icons(self) -> None:
+        """Give the navigation its own glyphs, but only in the Modern-like shell.
+
+        The other themes keep the platform look they were designed around, so
+        the icon set is scoped to the theme that asked for it.  The selected
+        tab is painted in the accent so the eye lands on it; the rest stay in
+        the neutral that reads on every surface step.
+        """
+        modern = normalize_theme(self.account.theme) == "Modern-like"
+        current = self.tabs.currentIndex()
+        for widget, key in self._tab_pairs():
+            index = self.tabs.indexOf(widget)
+            if index < 0:
+                continue
+            if not modern:
+                self.tabs.setTabIcon(index, QIcon())
+                continue
+            glyph = finet_icons.TAB_ICON_BY_KEY.get(key, "network")
+            color = finet_icons.ACCENT if index == current else finet_icons.NEUTRAL
+            self.tabs.setTabIcon(index, finet_icons.icon(glyph, color, 18))
+
+    def _open_connections_tab(self) -> None:
+        """Open Fi.Connections from the Network settings page."""
+        if not getattr(self.account, "connections_tab", False):
+            self.account.connections_tab = True
+            self._sync_connections_tab()
+            try:
+                update_mutable_profile(self.account, self.password, connections_tab=True)
+            except Exception as exc:  # noqa: BLE001 - the tab is already shown
+                logger.warning("could not persist the Fi.Connections tab choice: %s", exc)
+        index = self.tabs.indexOf(self.connections_view)
+        if index >= 0:
+            self.tabs.setCurrentIndex(index)
+
+    def _refresh_network_info(self) -> None:
+        """Force an immediate discovery sweep from the Refresh button."""
+        self.network.submit({"op": "refresh_discovery"})
+
+    def _on_profile_saved(self) -> None:
+        """Push an edited profile out now instead of on the next heartbeat.
+
+        The periodic hello/presence beats are what used to carry status and
+        description changes, so a save became visible to other people only
+        after three to five seconds — or never, if their client cached the old
+        profile.  The open t2t chat gets a direct presence request, and the
+        node broadcasts a fresh hello plus a rich BayEvery presence.
+        """
+        self.profile.refresh(self.account)
+        try:
+            self.t2t_view.announce_profile()
+        except Exception:
+            logger.exception("t2t profile announce failed")
+        try:
+            self.network.submit({"op": "profile_changed"})
+        except Exception:
+            logger.exception("profile change submit failed")
+
+    def _open_t2t_chat(self, nid: str) -> None:
+        """Jump from a Fi.Connections member straight into their private chat."""
+        if not nid:
+            return
+        self.tabs.setCurrentWidget(self.t2t_view)
+        try:
+            self.t2t_view.open_chat_with(nid)
+        except Exception as exc:  # noqa: BLE001 - the tab is already open
+            logger.warning("could not open t2t chat for %s: %s", nid[:12], exc)
+
+    def _transport_sign_pin(self, nid: str) -> str:
+        node = self.network.node
+        return node.sign_pin(nid) if node else ""
+
+    def _current_public_ip(self) -> str:
+        if not self.network.node:
+            return ""
+        mapping = getattr(self.network.node, "stun_mapping", {}) or {}
+        if mapping.get("address"):
+            return str(mapping.get("address"))
+        rec = self.network.node.dht.get_nid(self.account.nid) or {}
+        return str(rec.get("public_ip") or "")
+
+    def _on_ready(self) -> None:
+        self.t2t_svc.db = self.network.db
+        port = self.network.node.port if self.network.node else "?"
+        mode = getattr(self.network.node, "transport_mode", "tcp")
+        self.net_status.setText(f"{T('connected')} :{port} [{mode}]")
+        self._net_state("online")
+
+    def _on_nid_lookup(self, nid: str, record: object) -> None:
+        if record and isinstance(record, dict):
+            profile = record.get("profile") or {}
+            self.t2t_view.on_peer(
+                {
+                    "peer_id": record.get("peer_id", ""),
+                    "nid": nid,
+                    "name": profile.get("name", nid[:8]),
+                    "mode": "enet",
+                    "profile": profile,
+                    "snpid": profile.get("snpid", ""),
+                }
+            )
+
+    def _update_bootstrap_peers(self, peers: list[str]) -> None:
+        self.network.submit({"op": "set_bootstrap", "peers": list(peers)})
+
+    def _update_transport_mode(self, mode: str, peers: list[str], own_server: str = "") -> None:
+        # Assign the server address first: switching mode starts the link loop,
+        # and an address applied afterwards would dial the previous server once.
+        extras = list(getattr(self.account, "active_networks", []) or [])
+        if mode == TRANSPORT_SERVER or TRANSPORT_SERVER in extras:
+            self.network.submit({"op": "set_own_server", "address": own_server or ""})
+        self.network.submit({"op": "set_transport_mode", "mode": mode, "peers": list(peers)})
+        if mode == TRANSPORT_CONNECTIONS:
+            # The settings page already persisted ``connections_tab=True``, so
+            # the flag cannot be used as "did this change": sync unconditionally
+            # or the tab only appears after a restart.
+            self.account.connections_tab = True
+            self._sync_connections_tab()
+
+    def _update_dht_network(self, network: str, routers: list[str]) -> None:
+        self.network.submit({"op": "set_dht_network", "network": network, "routers": list(routers)})
+
+    def _update_dht_servers(self, servers: list[str]) -> None:
+        self.network.submit({"op": "set_dht_servers", "servers": list(servers)})
+
+    def _update_active_networks(self, networks: list[str], multi: bool) -> None:
+        self.network.submit({
+            "op": "set_active_networks",
+            "networks": list(networks),
+            "multi": bool(multi),
+        })
+        if TRANSPORT_SERVER in networks:
+            # The address may have been saved while the network was inactive.
+            self.network.submit({
+                "op": "set_own_server",
+                "address": str(getattr(self.account, "own_server", "") or ""),
+            })
+        if TRANSPORT_CONNECTIONS in networks:
+            # Adding Fi.Connections as a network is the same request as choosing
+            # it as the method: the tab has to appear immediately.
+            self.account.connections_tab = True
+            self._sync_connections_tab()
+        # The tab titles and the per-room network badges are drawn from the
+        # account, so they have to be redrawn when the scope changes.
+        for view in (self.bay_view, self.servers_view):
+            refresh = getattr(view, "refresh_network_label", None)
+            if refresh:
+                refresh()
+
+    def _select_best_dht(self) -> None:
+        self.network.submit({"op": "select_best_dht"})
+
+    def _update_relay_enabled(self, enabled: bool) -> None:
+        self.network.submit({"op": "set_relay_enabled", "enabled": bool(enabled)})
+
+    def _on_network_status(self, snapshot: dict) -> None:
+        """Show the active discovery scope in the header status line."""
+        if not isinstance(snapshot, dict):
+            return
+        node = self.network.node
+        port = node.port if node else "?"
+        mode = str(snapshot.get("mode") or "")
+        label = {
+            TRANSPORT_AUTO: T("conn_mode_auto"),
+            TRANSPORT_DHT: T("conn_mode_dht"),
+            TRANSPORT_BOOTSTRAP: T("conn_mode_bootstrap"),
+            TRANSPORT_CONNECTIONS: T("conn_mode_connections"),
+            TRANSPORT_SERVER: T("conn_mode_server"),
+        }.get(mode, mode)
+        if snapshot.get("multi_network"):
+            label += " · " + T("net_multi_suffix")
+        self.net_status.setText(f"{T('connected')} :{port} · {label}")
+        self._net_state("online")
+
+    def _refresh_language(self) -> None:
+        """Update the shell immediately; views use the saved language at open."""
+        for widget, key in self._tab_pairs():
+            index = self.tabs.indexOf(widget)
+            if index >= 0:
+                self.tabs.setTabText(index, T(key))
+        self._apply_tab_icons()
+        self.btn_about.setText(T("about_us"))
+        self.settings.retranslate()
+        self.profile_settings.retranslate()
+        self.network_tab.retranslate()
+        for view in (
+            self.t2t_view, self.bay_view, self.connections_view,
+            self.servers_view, self.fields_view, self.drop_view,
+        ):
+            retranslate = getattr(view, "retranslate", None)
+            if retranslate:
+                retranslate()
+        for action, key in getattr(self, "_tray_actions", ()):
+            action.setText(T(key))
+        self.net_status.setText(T("connected") if self.network.node else T("connecting"))
+        self._net_state("online" if self.network.node else "pending")
+
+    def _net_state(self, state: str) -> None:
+        """Drive the header pulse and the status pill from one state string."""
+        self.net_pulse.set_state(state)
+        if self.net_status.property("state") != state:
+            self.net_status.setProperty("state", state)
+            style = self.net_status.style()
+            style.unpolish(self.net_status)
+            style.polish(self.net_status)
+
+    def _on_status(self, s: str) -> None:
+        key = {"connected": "connected", "disconnected": "disconnected", "connecting": "connecting"}.get(s, s)
+        try:
+            self.net_status.setText(T(key))
+        except Exception:
+            self.net_status.setText(s)
+        self._net_state({"connected": "online", "connecting": "pending"}.get(s, "offline"))
+
+    def _on_network_error(self, message: str) -> None:
+        """Show a background failure once instead of once per failed command.
+
+        A broken database used to emit the same error for every queued
+        command, stacking identical modal dialogs until the window looked
+        frozen.  Identical text is collapsed onto one dialog per minute; the
+        full message always reaches the log file.
+        """
+        text = str(message or "").strip()
+        if not text:
+            return
+        logger.warning("network error: %s", text)
+        now = time.monotonic()
+        if text == self._last_net_error and now - self._last_net_error_at < 60.0:
+            return
+        self._last_net_error = text
+        self._last_net_error_at = now
+        QMessageBox.warning(self, T("msg_err"), text)
+
+    def _on_peer_lost(self, peer_id: str) -> None:
+        try:
+            self.servers_view.on_peer_lost(peer_id)
+        except Exception:
+            logger.exception("peer_lost handler failed")
+
+    def _on_peer(self, peer: dict) -> None:
+        try:
+            self.t2t_view.on_peer(peer)
+        except Exception:
+            logger.exception("on_peer handler failed")
+
+    def _on_packet(self, peer_id: str, packet: dict) -> None:
+        # PyQt6 aborts the process when a slot raises, so every handler
+        # reached from a network packet is isolated here: one malformed
+        # packet must never take the whole client down.
+        try:
+            self.t2t_view.on_packet(peer_id, packet)
+        except Exception:
+            logger.exception("t2t on_packet failed for %s", peer_id)
+        try:
+            self.servers_view.on_packet(peer_id, packet)
+        except Exception:
+            logger.exception("servers on_packet failed for %s", peer_id)
+
+    def _on_bay(self, envelope: dict) -> None:
+        try:
+            self.bay_view.on_envelope(envelope)
+        except Exception:
+            logger.exception("bay on_envelope failed")
+
+    def closeEvent(self, event) -> None:
+        # Settings that only apply on Save would otherwise vanish with the
+        # window that holds them.  Cancel must leave the hub running, so this
+        # check comes before anything is flushed or stopped.
+        if not confirm_unsaved(
+            getattr(self.settings, "unsaved", None),
+            getattr(self.profile_settings, "unsaved", None),
+            getattr(self.network_tab, "unsaved", None),
+        ):
+            event.ignore()
+            return
+        # A queued draft command cannot survive the thread stop, and a tray
+        # icon outlives the window if we do not hide it here.
+        try:
+            self.t2t_view.flush_draft()
+        except Exception:
+            logger.debug("draft flush failed", exc_info=True)
+        try:
+            self.servers_view.flush_drafts()
+        except Exception:
+            logger.debug("room draft flush failed", exc_info=True)
+        if getattr(self, "_tray", None) is not None:
+            self._tray.hide()
+        self.network.stop_network()
+        self.network.wait(3000)
+        super().closeEvent(event)
