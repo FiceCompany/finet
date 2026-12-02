@@ -2,11 +2,11 @@ Fi.Net Source-Available License 1.0
 Лицензия на исходный код Fi.Net, версия 1.0
 Licencia de código disponible de Fi.Net, versión 1.0
 
-Copyright © 2026 Fice Company. Все права защищены.
-Copyright © 2026 Fice Company. All rights reserved.
-Copyright © 2026 Fice Company. Todos los derechos reservados.
+Copyright © 2026 Fice Company (Felix Baroyan). Все права защищены.
+Copyright © 2026 Fice Company (Felix Baroyan). All rights reserved.
+Copyright © 2026 Fice Company (Felix Baroyan). Todos los derechos reservados.
 
-Правообладатель / Rights holder / Titular: Fice Company
+Правообладатель / Rights holder / Titular: Fice Company (Felix Baroyan)
 Контакты / Contacts / Contacto: fice.sup@gmail.com, Telegram: t.me/ficenet
 
 ВНИМАНИЕ: это не лицензия открытого исходного кода в смысле OSI. Исходный код
@@ -31,7 +31,7 @@ PARTE I. RUSO (versión autoritativa)
 1. Термины
 1.1. «Программа» — Fi.Net (Fi.Net Kennet), включая исходный код, исполняемые
 файлы, ресурсы, документацию и обновления.
-1.2. «Автор» — Fice Company, обладатель исключительного права
+1.2. «Автор» — Fice Company (Felix Baroyan), обладатель исключительного права
 на Программу.
 1.3. «Вы» — физическое или юридическое лицо, использующее Программу.
 1.4. «Коммерческое использование» — использование, направленное на получение
@@ -132,7 +132,7 @@ PARTE II. INGLÉS
 1. Definitions
 1.1. "Program" means Fi.Net (Fi.Net Kennet), including its source code, executable
 files, resources, documentation and updates.
-1.2. "Author" means Fice Company, the holder of the exclusive right
+1.2. "Author" means Fice Company (Felix Baroyan), the holder of the exclusive right
 to the Program.
 1.3. "You" means any natural or legal person using the Program.
 1.4. "Commercial use" means use aimed at profit: sale, paid distribution, inclusion
@@ -225,7 +225,7 @@ PART III. SPANISH
 1. Términos
 1.1. «Programa» significa Fi.Net (Fi.Net Kennet), incluido su código fuente, archivos
 ejecutables, recursos, documentación y actualizaciones.
-1.2. «Autor» significa Fice Company, titular del derecho exclusivo
+1.2. «Autor» significa Fice Company (Felix Baroyan), titular del derecho exclusivo
 sobre el Programa.
 1.3. «Usted» significa cualquier persona física o jurídica que utilice el Programa.
 1.4. «Uso comercial» significa el uso dirigido a obtener beneficio: venta,
