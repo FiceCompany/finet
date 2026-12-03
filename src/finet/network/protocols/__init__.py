@@ -7,6 +7,25 @@ from typing import Any, Dict, Optional
 from finet.core.config import MAX_PACKET_BYTES
 
 
+#: Largest line a peer may send before it has completed the handshake.  The
+#: hello carries the profile pictures and a DHT dump, so it is generous, but
+#: it is nowhere near MAX_PACKET_BYTES: an unauthenticated socket must not be
+#: able to make us buffer tens of megabytes.
+HELLO_MAX_BYTES = 8 * 1024 * 1024
+
+
+def lift_read_limit(reader) -> None:
+    """Raise a stream's line limit to ``MAX_PACKET_BYTES`` once the peer is admitted.
+
+    Sockets are opened with the small ``HELLO_MAX_BYTES`` limit; only an
+    authenticated connection may send full-size packets.
+    """
+    try:
+        reader._limit = MAX_PACKET_BYTES
+    except AttributeError:
+        pass
+
+
 class PacketTooLarge(ValueError):
     """The packet cannot be framed: it exceeds ``MAX_PACKET_BYTES``.
 

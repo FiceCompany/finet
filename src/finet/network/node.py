@@ -73,7 +73,14 @@ from finet.network.mainline_dht import (
     server_infohash,
 )
 from finet.network.presence import presence_counts
-from finet.network.protocols import PacketTooLarge, encode_packet, read_packet, write_packet
+from finet.network.protocols import (
+    HELLO_MAX_BYTES,
+    PacketTooLarge,
+    encode_packet,
+    lift_read_limit,
+    read_packet,
+    write_packet,
+)
 from finet.storage.files import safe_filename
 from finet.network.protocols import field as field_proto
 from finet.network.protocols import server as srv_proto
@@ -109,6 +116,13 @@ MAX_UDP_PACKET_BYTES = 60_000
 #: alive by sending one byte per read timeout, which denied service to everyone
 #: else without ever completing a handshake.
 MAX_HANDSHAKES_PER_IP = 8
+#: Sockets in the handshake stage across *all* addresses.  The per-address cap
+#: alone does not stop a botnet: each host stays under it while together they
+#: hold every handshake slot and buffer a hello each.
+MAX_HANDSHAKES_TOTAL = 64
+#: How far a signed hello's timestamp may be from our clock.  A captured hello
+#: replayed later (to push the real peer off its connection slot) is refused.
+HELLO_MAX_SKEW = 600.0
 
 #: Address ranges treated as "local" for UDP relay decisions.  A datagram from
 #: these cannot be relayed beyond the local network, so relaying it is not an
@@ -504,6 +518,8 @@ class FinetNode:
         #: that never finishes its hello still occupies a slot, so this is what
         #: stops one host from holding them all; see ``MAX_HANDSHAKES_PER_IP``.
         self._handshake_by_ip: Dict[str, int] = {}
+        #: ``peer_id:nonce`` of recently accepted signed hellos (replay guard).
+        self._hello_nonces: Dict[str, float] = {}
         self._server: Optional[asyncio.AbstractServer] = None
         self._udp_transport = None
         self._lan: Optional[LANDiscovery] = None
@@ -870,7 +886,7 @@ class FinetNode:
             for host in (None, "0.0.0.0"):
                 try:
                     server = await asyncio.start_server(
-                        self._handle_client, host=host, port=self.port, limit=MAX_PACKET_BYTES
+                        self._handle_client, host=host, port=self.port, limit=HELLO_MAX_BYTES
                     )
                 except OSError as exc:
                     last_error = exc
@@ -2695,9 +2711,26 @@ class FinetNode:
         signature = payload.get("sig")
         sign_pub = payload.get("sign_pub")
         if signature or sign_pub:
+            try:
+                hello_ts = float(payload.get("ts"))
+            except (TypeError, ValueError):
+                return None
+            if abs(time.time() - hello_ts) > HELLO_MAX_SKEW:
+                logger.warning("Rejected hello from %s: stale or future timestamp", remote_id)
+                return None
             if not tcrypto.verify_hello(payload, signature, sign_pub):
                 logger.warning("Rejected hello from %s: bad identity signature", remote_id)
                 return None
+            nonce_key = f"{remote_id}:{payload.get('nonce')}"
+            if nonce_key in self._hello_nonces:
+                logger.warning("Rejected hello from %s: replayed nonce", remote_id)
+                return None
+            self._hello_nonces[nonce_key] = time.time()
+            if len(self._hello_nonces) > 4096:
+                cutoff = time.time() - HELLO_MAX_SKEW
+                self._hello_nonces = {k: t for k, t in self._hello_nonces.items() if t >= cutoff}
+                if len(self._hello_nonces) > 4096:
+                    self._hello_nonces.clear()
             claimed_nid = payload.get("nid")
             if claimed_nid and claimed_nid != profile.get("nid"):
                 logger.warning("Rejected hello from %s: profile nID does not match signature", remote_id)
@@ -2775,7 +2808,7 @@ class FinetNode:
         adopted = False
         try:
             reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(host, port, limit=MAX_PACKET_BYTES), timeout=5)
+                asyncio.open_connection(host, port, limit=HELLO_MAX_BYTES), timeout=5)
             eph: Dict[str, Any] = {}
             await asyncio.wait_for(write_packet(writer, self._hello(eph)), timeout=5)
             hello = await read_packet(reader, timeout=5)
@@ -2789,6 +2822,7 @@ class FinetNode:
                 conn, hello, initiator=True, eph_private=eph.get("private")
             ):
                 return None
+            lift_read_limit(reader)
             selected = self._adopt_connection(conn)
             adopted = selected is conn
             if adopted:
@@ -2829,6 +2863,12 @@ class FinetNode:
             if task in self._conn_tasks:
                 self._conn_tasks.remove(task)
             return
+        if sum(self._handshake_by_ip.values()) >= MAX_HANDSHAKES_TOTAL:
+            logger.warning("Too many concurrent handshakes; refusing another socket")
+            writer.close()
+            if task in self._conn_tasks:
+                self._conn_tasks.remove(task)
+            return
         if peer_host:
             self._handshake_by_ip[peer_host] = self._handshake_by_ip.get(peer_host, 0) + 1
         #: Filled by ``_hello`` with this connection's ephemeral private key.
@@ -2845,6 +2885,7 @@ class FinetNode:
                 conn, hello, initiator=False, eph_private=eph.get("private")
             ):
                 return
+            lift_read_limit(reader)
             adopted = self._adopt_connection(conn) is conn
             if adopted:
                 await self._send_recent_gossip(conn)
@@ -3581,7 +3622,11 @@ class FinetNode:
                 conn.close()
             return False
         conn._rate_tokens = tokens - 1.0
-        conn._rate_strikes = 0
+        # Strikes are forgiven only once the peer has calmed down.  Resetting on
+        # every allowed packet let a sustained flood slightly above the refill
+        # rate alternate dropped/allowed packets and never reach the limit.
+        if tokens >= PACKET_BURST / 2:
+            conn._rate_strikes = 0
         return True
 
     @staticmethod
@@ -4518,6 +4563,10 @@ class FinetNode:
             # partial copy by themselves once no further chunk arrives.
             self._drop_chunk_buffer(key)
             return
+        if buf["path"] is not None and not self._disk_has_room(len(chunk)):
+            logger.warning("Not enough free disk for an upload from %s; dropping it", sender)
+            self._drop_chunk_buffer(key)
+            return
         if buf["path"] is not None and not self._write_chunk(buf["path"], index * chunk_size, chunk):
             self._discard_staging(buf)
         buf["seen"].add(index)
@@ -4526,7 +4575,7 @@ class FinetNode:
         buf["ts"] = now
         # Solicited traffic: a chunk of a transfer the room already accepted
         # must not count against the flood budget, or the sender is kicked.
-        self._rate_credit(conn)
+        self._rate_credit(conn, 1.0)
 
         relayed = dict(buf["meta"])
         relayed.update(
@@ -4616,6 +4665,16 @@ class FinetNode:
         except Exception:
             logger.debug("Could not open a staging file", exc_info=True)
             return None
+
+    @staticmethod
+    def _disk_has_room(nbytes: int, reserve: int = 512 * 1024 * 1024) -> bool:
+        """Whether ``nbytes`` more can be staged while keeping ``reserve`` free."""
+        try:
+            import shutil
+
+            return shutil.disk_usage(TEMP_DIR).free - nbytes > reserve
+        except Exception:  # noqa: BLE001 - an unreadable volume must not block transfers
+            return True
 
     @staticmethod
     def _write_chunk(path: Path, offset: int, chunk: bytes) -> bool:
@@ -4811,6 +4870,17 @@ class FinetNode:
 
         if index in buf["seen"]:
             return
+        # The host is not trusted with our disk: a transfer may not outgrow the
+        # size it declared (or the global ceiling), nor the free space we have.
+        try:
+            declared = int(buf["meta"].get("size") or 0)
+        except (TypeError, ValueError):
+            declared = 0
+        limit = declared if 0 < declared <= SERVER_CHUNK_MAX_BYTES else SERVER_CHUNK_MAX_BYTES
+        if buf["bytes"] + len(chunk) > limit or not self._disk_has_room(len(chunk)):
+            logger.warning("Dropped an oversized relayed transfer from host %s", conn.peer_id)
+            self._drop_relay_buffer(key)
+            return
         if not self._write_chunk(buf["path"], index * chunk_size, chunk):
             self._drop_relay_buffer(key)
             return
@@ -4820,7 +4890,7 @@ class FinetNode:
         buf["ts"] = now
         # Solicited traffic: it must not count against the flood budget, or the
         # receiver would drop the host mid-transfer.
-        self._rate_credit(conn)
+        self._rate_credit(conn, 1.0)
         if buf["received"] < buf["total"]:
             return
 
