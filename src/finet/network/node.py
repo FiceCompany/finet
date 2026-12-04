@@ -365,7 +365,7 @@ class PeerConnection:
 class FinetNode:
     """
     Decentralized host.
-    Uses asyncio TCP as transport (compatible with optional py-libp2p later).
+    Uses the native asyncio TCP mesh; libp2p is no longer part of the runtime.
     Protocols are namespaced /finet/* as in the plan.
     """
 

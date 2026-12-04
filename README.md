@@ -7,7 +7,9 @@
 - **Идентичность:** Fi.nID (87-HEX), Fi.linklocal, аккаунты `.fdbt` (AES-256-GCM)
 - **Fi.t2t:** личные чаты Fi.e-net (nID/DHT) и Fi.Locals (mDNS/LAN), файлы, звонки
 - **Fi.BayEvery:** глобальный gossip-чат, slow mode 5с, 250 символов, банворды (17 языков)
-- **Fi.Servers:** групповые серверы, админ-панель, модераторы, kick/ban, лимиты файлов
+- **Fi.Servers:** групповые серверы, админ-панель, модераторы, kick/ban, лимиты файлов, голосовая комната и демонстрация экрана
+- **Fi.Fields:** комнаты без постоянного хоста: создатель задаёт чаты и голосовые каналы, комнату ведёт избранный смотритель
+- **Fi.Drop:** одноразовая передача файла, папки или текста по ссылке и QR-коду — принимающей стороне нужен только браузер
 - **Fi.Connections:** оверлей-сети (аналог Hamachi/Radmin VPN) — вкладка включается в Настройках
 - **Способы подключения:** Mainline DHT, bootstrap-узлы, Fi.Connections или собственный сервер (Your Server)
 - **Звонки t2t:** WebRTC/Opus через aiortc (опциональный extra)
@@ -35,12 +37,6 @@ pip install ".[voice]"
 ваш TURN relay. Укажите его перед запуском: `FINET_TURN_URL`,
 `FINET_TURN_USERNAME`, `FINET_TURN_PASSWORD`. STUN сам по себе не гарантирует
 глобальную связь.
-
-Опционально (когда доступен py-libp2p):
-
-```bash
-pip install "libp2p[webrtc]>=0.6"
-```
 
 ## Запуск
 
@@ -79,9 +75,10 @@ python server.py --port 9400 --name "My Server" --max-clients 64
 
 ## Структура
 
-См. `src/finet/` — модульная архитектура (core, network, services, ui, storage, moderation).
-
-Legacy-референс: `examples/Fi.Net-1.4.c.py` (не используется в runtime).
+См. `src/finet/` — модульная архитектура: `core` (аккаунт, криптография,
+конфигурация), `network` (TCP-mesh, DHT, relay, WebRTC), `services`
+(Fi.t2t, Fi.Servers, Fi.Fields, Fi.BayEvery, Fi.Drop), `ui` (PyQt6),
+`storage` (SQLite) и `moderation`.
 
 ## Сеть
 
@@ -104,15 +101,18 @@ TCP-порт по умолчанию 9400, UDP 9401 — обнаружение �
 
 ## Тесты
 
-Каждый файл — самостоятельный сценарий; запускайте последовательно:
+Каждый файл в `tests/` — самостоятельный сценарий. Весь набор (71 файл)
+запускается одной командой:
 
 ```bash
 set PYTHONIOENCODING=utf-8
 set QT_QPA_PLATFORM=offscreen
-python tests/test_worldwide_network.py
-python tests/test_your_server.py
-python tests/test_ui_smoke.py
+python tests/run_all.py
 ```
+
+Отдельный сценарий можно запустить напрямую, например
+`python tests/test_fields.py`. Каждый файл печатает итог проверок и
+возвращает код 0 при успехе.
 
 ## Примечание по TURN
 

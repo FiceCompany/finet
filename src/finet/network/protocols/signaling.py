@@ -1,4 +1,4 @@
-"""WebRTC signaling over libp2p/TCP streams."""
+"""WebRTC signaling over the Fi.Net TCP mesh."""
 from __future__ import annotations
 
 import time
