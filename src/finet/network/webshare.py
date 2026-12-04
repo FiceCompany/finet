@@ -528,6 +528,10 @@ class _ShareHandler(BaseHTTPRequestHandler):
 
     server_version = "FiDrop"
     sys_version = ""
+    #: Per-socket I/O timeout.  Without one, a client that connects and then
+    #: sends nothing (or reads a download at one byte a minute) holds its
+    #: thread forever.
+    timeout = 60
 
     def log_message(self, *_args: Any) -> None:  # silence the default stderr log
         pass
@@ -704,6 +708,34 @@ class _ShareHandler(BaseHTTPRequestHandler):
 class _Server(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = 32
+    #: Connections served at once.  The share is reachable from the internet
+    #: when a router port is mapped, and a thread per connection is otherwise
+    #: unbounded.
+    MAX_CONNECTIONS = 32
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        self._slots = threading.BoundedSemaphore(self.MAX_CONNECTIONS)
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request, client_address) -> None:  # type: ignore[override]
+        if not self._slots.acquire(blocking=False):
+            try:
+                request.close()
+            except OSError:
+                pass
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address) -> None:  # type: ignore[override]
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
 
 
 #: The share listens on a stable port instead of an ephemeral one.  Windows
@@ -1019,7 +1051,12 @@ def _bind_share_server() -> Optional["_Server"]:
             continue
         try:
             context = _server_ssl_context(*_certificate_paths()[:2])
-            server.socket = context.wrap_socket(server.socket, server_side=True)
+            # The handshake runs lazily in the connection's own thread (bounded by the
+            # handler timeout).  Done inside accept(), one client that stalls the
+            # TLS exchange would freeze the whole listener.
+            server.socket = context.wrap_socket(
+                server.socket, server_side=True, do_handshake_on_connect=False
+            )
         except Exception:  # noqa: BLE001 - a broken TLS stack disables the share
             logger.warning("drop web: cannot start TLS", exc_info=True)
             try:

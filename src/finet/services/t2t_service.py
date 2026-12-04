@@ -767,6 +767,13 @@ class T2TService:
     #: Absolute ceiling for an announced transfer size, regardless of mode.
     MAX_INCOMING_BYTES = max(T2T_LOCAL_MAX_FILE, T2T_ENET_MAX_FILE)
 
+    #: Transfers one person may have in flight at once.  The global cap above
+    #: alone lets a single peer take every slot and starve everybody else.
+    MAX_TRANSFERS_PER_SENDER = 4
+
+    #: Free space that must remain on the downloads volume after a transfer.
+    DISK_RESERVE_BYTES = 512 * 1024 * 1024
+
     def handle_packet(self, peer_id: str, packet: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         if packet.get("protocol") != "/finet/t2t/1.0.0":
             return None
@@ -874,6 +881,21 @@ class T2TService:
 
         if total > self.MAX_INCOMING_BYTES:
             return fail("transfer exceeds size limit")
+        # The sender enforces the per-mode limits, but nothing obliges a peer to
+        # be honest, so the receiver applies the same ones.
+        local_mode = payload.get("transport", "enet") == "locals"
+        if payload.get("is_photo"):
+            mode_limit = T2T_LOCAL_MAX_PHOTO if local_mode else T2T_ENET_MAX_PHOTO
+        else:
+            mode_limit = T2T_LOCAL_MAX_FILE if local_mode else T2T_ENET_MAX_FILE
+        if total > mode_limit:
+            return fail("transfer exceeds size limit")
+        # The identity the decrypted packet proved (see ``_decrypt_payload``).
+        claimed_sender = payload.get("sender") or {}
+        owner = (
+            str(claimed_sender.get("nid") or ""),
+            str(claimed_sender.get("linklocal") or ""),
+        )
         try:
             data = base64.b64decode(payload.get("data_b64") or "", validate=True)
         except Exception:
@@ -888,7 +910,15 @@ class T2TService:
                 return fail("missing or out-of-order chunk")
             if len(self._incoming_files) >= self.MAX_INCOMING_TRANSFERS:
                 return fail("too many concurrent transfers")
+            if sum(1 for e in self._incoming_files.values() if e.get("owner") == owner) >= self.MAX_TRANSFERS_PER_SENDER:
+                return fail("too many concurrent transfers")
             ensure_dirs(self.downloads_dir)
+            try:
+                free = shutil.disk_usage(self.downloads_dir).free
+            except OSError:
+                free = None
+            if free is not None and total + self.DISK_RESERVE_BYTES > free:
+                return fail("not enough disk space")
             # ``fid`` is attacker-controlled.  The partial file name is derived
             # from a digest of it, so a peer cannot use ``../`` to escape the
             # temp directory or collide with another transfer's scratch file.
@@ -896,8 +926,14 @@ class T2TService:
             entry = self._incoming_files[fid] = {
                 "name": safe_filename(payload.get("name") or "file.bin"), "total": total,
                 "expected": 0, "part_path": part_path, "is_photo": bool(payload.get("is_photo")),
+                "owner": owner,
                 "transport": payload.get("transport", "enet"), "updated": time.monotonic(),
             }
+        if entry.get("owner") != owner:
+            # ``file_id`` travels in the clear, so another peer can know it.  Its
+            # chunks are ignored: appending them would corrupt the real
+            # transfer, and failing it would let anybody abort it.
+            return None
         if entry["total"] != total:
             return fail("conflicting transfer metadata")
         if offset < entry["expected"]:  # duplicate retransmission

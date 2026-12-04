@@ -58,6 +58,17 @@ def _safe_int(value: object, default: int = 0) -> int:
         return default
 
 
+def _remote_path(value: object) -> bool:
+    """Whether ``value`` is a network (UNC) path.
+
+    ``local_path`` can ride in on a peer-supplied payload.  Opening a
+    ``\\\\host\\share`` path on Windows makes the OS authenticate to that host,
+    which hands the attacker the user's NTLM hash.  Such paths are never read.
+    """
+    text = str(value or "")
+    return text.startswith(("\\\\", "//"))
+
+
 def attachment_id(att: dict) -> str:
     """Return a stable, attribute-safe UI id for an attachment payload.
 
@@ -98,7 +109,7 @@ def decode_attachment(att: dict) -> bytes:
     cheap equivalent, and without it the sender cannot play their own video.
     """
     local = str(att.get("local_path") or "")
-    if local and not att.get("data_b64"):
+    if local and not att.get("data_b64") and not _remote_path(local):
         try:
             return Path(local).read_bytes()
         except Exception:
@@ -203,7 +214,7 @@ def cache_media(att: dict) -> Optional[Path]:
             # from the local path costs nothing, whereas decoding it would mean
             # holding a multi-gigabyte base64 blob in memory just to show it.
             local = str(att.get("local_path") or "")
-            if local:
+            if local and not _remote_path(local):
                 try:
                     import shutil
 
@@ -227,7 +238,7 @@ def video_poster_path(att: dict) -> Optional[Path]:
         from finet.ui.media import video_poster
 
         local = str(att.get("local_path") or "")
-        if local:
+        if local and not _remote_path(local):
             poster = video_poster(attachment_id(att), b"", path=local)
             if poster is not None:
                 return poster

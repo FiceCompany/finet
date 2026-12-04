@@ -233,7 +233,15 @@ class LANDiscovery:
             except Exception:
                 logger.debug("LAN broadcast to %s failed", target, exc_info=True)
 
+    #: An announce is a few hundred bytes; anything bigger is not one.
+    MAX_DATAGRAM = 4096
+    #: Live LAN peers kept at once.  Anybody on the segment can broadcast
+    #: announces with invented identities, so the table is bounded.
+    MAX_LAN_PEERS = 512
+
     def _handle_udp(self, data: bytes, addr) -> None:
+        if len(data) > self.MAX_DATAGRAM:
+            return
         try:
             pkt = json.loads(data.decode("utf-8"))
         except Exception:
@@ -256,10 +264,17 @@ class LANDiscovery:
         if typ != "FINET_ANNOUNCE":
             return
         linklocal = pkt.get("linklocal", "")
-        if not linklocal:
+        if not linklocal or not isinstance(linklocal, str) or len(linklocal) > 64:
             return
         if pkt.get("instance") == self._instance:
             return
+        nid_value = pkt.get("nid", "")
+        name_value = pkt.get("name", linklocal)
+        if not isinstance(nid_value, str) or len(nid_value) > 128:
+            return
+        if not isinstance(name_value, str):
+            name_value = linklocal
+        name_value = name_value[:64]
         # The UDP source is where the announce actually came from; the ``host``
         # field is self-reported and is 127.0.0.1 on a machine with no routable
         # address, which made every receiver dial its own loopback instead.
@@ -276,8 +291,8 @@ class LANDiscovery:
         key = f"{linklocal}|{host}:{port}"
         peer = {
             "linklocal": linklocal,
-            "nid": pkt.get("nid", ""),
-            "name": pkt.get("name", linklocal),
+            "nid": nid_value,
+            "name": name_value,
             "host": host,
             "port": port,
             "mode": "locals",
@@ -285,6 +300,8 @@ class LANDiscovery:
         }
         with self._lock:
             previous = self.peers.get(key)
+            if previous is None and len(self.peers) >= self.MAX_LAN_PEERS:
+                return
             self.peers[key] = peer
             self._peer_seen[key] = time.monotonic()
         if previous is None and self.on_peer:

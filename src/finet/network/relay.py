@@ -65,6 +65,11 @@ ROLE_RELAYED = "relayed"
 ROLE_UNKNOWN = "unknown"
 
 
+def _conn_nid(conn: Any) -> str:
+    """The nID a connection proved in its (signed) hello, or ``""``."""
+    return str((getattr(conn, "profile", None) or {}).get("nid") or "")
+
+
 def relay_key(nid: str) -> str:
     return f"{RELAY_KEY_PREFIX}{nid}"
 
@@ -302,6 +307,12 @@ class RelayService:
         nid = str(payload.get("nid") or "")
         if not nid or nid == self._node.account.nid:
             return
+        # Registering under somebody else's nID would take over their relayed
+        # traffic (``clients`` wins over every other route).
+        proven = _conn_nid(conn)
+        if proven and nid != proven:
+            logger.warning("Refused a relay registration for a foreign nID")
+            return
         if not getattr(self._node, "relay_enabled", True):
             # The user switched relaying off, so we do not take on new clients.
             self.refused += 1
@@ -345,8 +356,17 @@ class RelayService:
         to_nid = str(payload.get("to") or "")
         from_nid = str(payload.get("from") or "")
         inner = payload.get("packet")
-        hops = int(payload.get("hops") or 0)
+        hops = payload.get("hops") or 0
         if not to_nid or not isinstance(inner, dict):
+            return
+        try:
+            hops = int(hops)
+        except (TypeError, ValueError):
+            return
+        proven = _conn_nid(conn)
+        if from_nid and proven and from_nid != proven:
+            # A forged ``from`` would also poison ``routes`` below.
+            logger.warning("Dropped a relayed packet with a forged sender nID")
             return
         if hops >= MAX_RELAY_HOPS:
             self.failed += 1

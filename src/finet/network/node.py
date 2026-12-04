@@ -57,7 +57,7 @@ from finet.core.config import (
     lan_udp_port,
 )
 from finet.network import netif
-from finet.network.dht import DHTStore
+from finet.network.dht import DHTStore, canonical_record, key_owner
 from finet.network.gossip import GossipHub, sign_envelope, verify_envelope
 from finet.network.lan import LANDiscovery
 from finet.network.mainline_dht import (
@@ -123,6 +123,13 @@ MAX_HANDSHAKES_TOTAL = 64
 #: How far a signed hello's timestamp may be from our clock.  A captured hello
 #: replayed later (to push the real peer off its connection slot) is refused.
 HELLO_MAX_SKEW = 600.0
+#: Virtual peers standing in for nodes reached through a relay.  The cap keeps a
+#: stream of ``deliver`` packets with fresh nIDs from growing the table forever.
+MAX_RELAY_PEERS = 512
+#: Gossip older than this (or from the future) is not a live message: a signed
+#: entry captured today could otherwise be re-injected after the dedup window.
+GOSSIP_MAX_AGE = 24 * 3600.0
+GOSSIP_MAX_FUTURE = 600.0
 
 #: Address ranges treated as "local" for UDP relay decisions.  A datagram from
 #: these cannot be relayed beyond the local network, so relaying it is not an
@@ -396,9 +403,23 @@ class FinetNode:
         # Deterministic Ed25519 identity for signing the hello handshake.  Only
         # available once the account's identity secret has been unlocked; a
         # dedicated server node without a password keeps speaking unsigned.
-        self._sign_private, self._sign_public = tcrypto.signing_keypair(
-            identity_secret or b""
-        )
+        secret = identity_secret or b""
+        if not secret:
+            # A dedicated server (and a bare account) keeps its identity key
+            # unencrypted: 32 bytes of hex.  An encrypted account blob is longer,
+            # so this never mistakes one for the other.
+            raw_key = str(getattr(account, "peer_priv_enc", "") or "")
+            if len(raw_key) == 64:
+                try:
+                    secret = bytes.fromhex(raw_key)
+                except ValueError:
+                    secret = b""
+        self._sign_private, self._sign_public = tcrypto.signing_keypair(secret)
+        if self._sign_private is None:
+            logger.warning(
+                "No identity key: this node cannot sign its hello, and every "
+                "other node will refuse the connection"
+            )
         #: peer_id -> Ed25519 public key observed on the first signed hello.
         self._peer_sign_keys: Dict[str, str] = {}
         #: Peers that have completed an encrypted handshake at least once.  A
@@ -507,7 +528,7 @@ class FinetNode:
         #: (host, port) -> last key-negotiation knock, so an endpoint we cannot
         #: yet seal to is not re-knocked on every packet.
         self._udp_knock: Dict[Tuple[str, int], float] = {}
-        self.dht = DHTStore()
+        self.dht = DHTStore(signer=self._dht_sign, verifier=self._dht_verify)
         self.gossip = GossipHub(
             signer=lambda env: sign_envelope(
                 self._sign_private, self._sign_public, env, sender_nid=self.account.nid
@@ -2710,6 +2731,11 @@ class FinetNode:
             return None
         signature = payload.get("sig")
         sign_pub = payload.get("sign_pub")
+        if not signature or not sign_pub:
+            # Every node signs its hello (see ``__init__``).  An unsigned one is
+            # an impostor's or a downgrade, so nothing it carries is believed.
+            logger.warning("Rejected unsigned hello from %s", remote_id)
+            return None
         if signature or sign_pub:
             try:
                 hello_ts = float(payload.get("ts"))
@@ -2732,7 +2758,7 @@ class FinetNode:
                 if len(self._hello_nonces) > 4096:
                     self._hello_nonces.clear()
             claimed_nid = payload.get("nid")
-            if claimed_nid and claimed_nid != profile.get("nid"):
+            if not claimed_nid or claimed_nid != profile.get("nid"):
                 logger.warning("Rejected hello from %s: profile nID does not match signature", remote_id)
                 return None
             pinned = self._peer_sign_keys.get(remote_id)
@@ -2746,9 +2772,6 @@ class FinetNode:
                 str(claimed_nid or profile.get("nid") or ""), str(sign_pub or "")
             ):
                 return None
-        elif remote_id in self._peer_sign_keys:
-            logger.warning("Rejected unsigned hello from known peer %s", remote_id)
-            return None
         conn = PeerConnection(remote_id, reader, writer, profile)
         conn.outbound = outbound
         conn.listen_port = int(payload.get("port", 0))
@@ -3131,6 +3154,61 @@ class FinetNode:
         self._claim_sign_pin(nid, sign_pub)
         return True
 
+    def _dht_sign(self, key: str, value: Dict[str, Any], ts: float) -> Optional[Dict[str, Any]]:
+        """Sign a record this node publishes (called by ``DHTStore.put``)."""
+        if self._sign_private is None:
+            return None
+        nid = self.account.nid
+        sig = tcrypto.sign_bytes(self._sign_private, canonical_record(key, value, ts, nid))
+        if not sig:
+            return None
+        return {"nid": nid, "sign_pub": self._sign_public, "sig": sig, "ts": ts}
+
+    def _dht_verify(
+        self,
+        key: str,
+        value: Dict[str, Any],
+        auth: Any,
+        existing_auth: Optional[Dict[str, Any]],
+    ) -> bool:
+        """May this record, published by somebody else, enter our DHT store?
+
+        Three things must hold: the signature is genuine; the signing key is not
+        one that contradicts what we have pinned for that nID; and the publisher
+        is the node the key names (``key_owner``) — otherwise anyone could write
+        ``/finet/relay/<victim>`` or ``/finet/nid/<victim>`` and steal the
+        victim's traffic.  Keys keyed by an object rather than a publisher (a
+        network's meta record, a field head, which carries its own creator
+        signature) only need to be authentic.
+        """
+        if not isinstance(auth, dict) or not isinstance(key, str) or not isinstance(value, dict):
+            return False
+        nid, sign_pub, sig = auth.get("nid"), auth.get("sign_pub"), auth.get("sig")
+        for part in (nid, sign_pub, sig):
+            if not isinstance(part, str) or not part or len(part) > 256:
+                return False
+        if not tcrypto.verify_bytes(
+            canonical_record(key, value, auth.get("ts"), nid), sig, sign_pub
+        ):
+            return False
+        if not self._check_sign_pin(nid, sign_pub):
+            return False
+        owner = key_owner(key)
+        if owner and owner != nid:
+            return False
+        if key.startswith("/finet/pub-srv/") and str(value.get("host_nid") or "") != nid:
+            return False
+        if (
+            owner
+            and existing_auth
+            and existing_auth.get("nid") == nid
+            and existing_auth.get("sign_pub") != sign_pub
+        ):
+            # Same publisher, different key: a re-key is not something a record
+            # can announce.  The pinned transport key is the only authority.
+            return False
+        return True
+
     def _may_publish_key(self, conn: Any, key: str) -> bool:
         """Whether this link is allowed to write ``key`` into the DHT store.
 
@@ -3174,6 +3252,18 @@ class FinetNode:
                 str(envelope.get("msg_id") or "")[:40], self.GOSSIP_MAX_BYTES,
             )
             return False
+        gossip_ts = envelope.get("ts")
+        if gossip_ts is not None:
+            try:
+                age = time.time() - float(gossip_ts)
+            except (TypeError, ValueError):
+                return False
+            if age > GOSSIP_MAX_AGE or age < -GOSSIP_MAX_FUTURE:
+                logger.warning(
+                    "Dropped gossip entry %s: timestamp outside the accepted window",
+                    str(envelope.get("msg_id") or "")[:40],
+                )
+                return False
         if not verify_envelope(envelope):
             logger.warning(
                 "Dropped gossip entry %s: bad or missing signature",
@@ -3788,6 +3878,22 @@ class FinetNode:
             inner = payload.get("packet")
             if not nid or not isinstance(inner, dict):
                 return
+            # ``from_peer`` is chosen by whoever sent this packet.  It must not
+            # name a peer id that already belongs to somebody else, or the inner
+            # packet would be dispatched as that peer (a room host, say).
+            claimed_peer = str(payload.get("from_peer") or "")
+            existing = self.peers.get(claimed_peer) if claimed_peer else None
+            if existing is not None:
+                owner = str(
+                    getattr(existing, "nid", "")
+                    or (getattr(existing, "profile", None) or {}).get("nid")
+                    or ""
+                )
+                if owner != nid:
+                    logger.warning("Dropped a relayed packet claiming peer id %s", claimed_peer[:24])
+                    return
+            if nid not in self._relay_peers and len(self._relay_peers) >= MAX_RELAY_PEERS:
+                return
             peer = self._relay_peer_for(nid, payload)
             if payload.get("relay_nid"):
                 peer.relay_nid = str(payload["relay_nid"])
@@ -3936,7 +4042,8 @@ class FinetNode:
             key = payload.get("key", "")
             val = self.dht.get(key)
             await conn.send(
-                {"action": "dht_put", "protocol": "finet/control", "payload": {"key": key, "value": val}}
+                {"action": "dht_put", "protocol": "finet/control",
+                 "payload": {"key": key, "value": val, "auth": self.dht.get_auth(key)}}
             )
             return
 
@@ -3944,7 +4051,8 @@ class FinetNode:
             key = payload.get("key")
             if key and payload.get("value") is not None:
                 if self._may_publish_key(conn, key):
-                    self.dht.put(key, payload["value"])
+                    if not self.dht.put_remote(key, payload["value"], payload.get("auth")):
+                        logger.debug("Dropped an unsigned or invalid DHT record %s", str(key)[:48])
                 else:
                     logger.warning(
                         "Refused a DHT write for %s from %s: a peer may publish "
@@ -4672,7 +4780,10 @@ class FinetNode:
         try:
             import shutil
 
-            return shutil.disk_usage(TEMP_DIR).free - nbytes > reserve
+            probe = Path(TEMP_DIR)
+            while not probe.exists() and probe != probe.parent:
+                probe = probe.parent
+            return shutil.disk_usage(probe).free - nbytes > reserve
         except Exception:  # noqa: BLE001 - an unreadable volume must not block transfers
             return True
 

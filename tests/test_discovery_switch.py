@@ -512,7 +512,7 @@ class _HostDouble(_Helpers):
     async def relay_server(self, server_id, pkt, exclude=None):
         self.packets.append((server_id, pkt))
 
-    def _rate_credit(self, conn):
+    def _rate_credit(self, conn, packets: float = 0.0):
         return None
 
 

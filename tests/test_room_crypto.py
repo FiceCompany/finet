@@ -214,8 +214,10 @@ def test_signed_hello_and_downgrade() -> None:
     legacy["payload"]["peer_id"] = "legacy-unseen-peer"
     legacy["payload"].pop("sig", None)
     legacy["payload"].pop("sign_pub", None)
-    check("unsigned hello from an unseen legacy peer accepted",
-          node_a._connection_from_hello(legacy, None, None) is not None)
+    # The security pass rejects every unsigned hello, including an unseen
+    # "legacy" peer: a peer that cannot prove its nID must not be admitted.
+    check("unsigned hello from an unseen legacy peer rejected",
+          node_a._connection_from_hello(legacy, None, None) is None)
 
     # ── transport admission ──
     plain = PeerConnection("plain-peer", None, None, {"nid": "plain"})

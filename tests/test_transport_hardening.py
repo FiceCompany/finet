@@ -96,6 +96,12 @@ def make_node(signed: bool = True) -> FinetNode:
     _pub, priv = generate_peer_keypair_material(seed)
     node = FinetNode(
         make_account(name), port=0, identity_secret=(priv if signed else b""))
+    if not signed:
+        # ``FinetNode`` falls back to a 64-hex ``peer_priv_enc`` as the signing
+        # seed, so an empty ``identity_secret`` alone is not enough to model a
+        # node with no identity.  Clear the derived key explicitly.
+        node._sign_private = None
+        node._sign_public = ""
     node._running = False
     node._udp_transport = None
     node.dht = types.SimpleNamespace(dump_for_gossip=lambda n=200: [])

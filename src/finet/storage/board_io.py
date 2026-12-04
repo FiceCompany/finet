@@ -18,9 +18,16 @@ def export_fmbl(path: Path, board: Dict[str, Any]) -> None:
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+#: An imported board is untrusted input; refuse a file that would have to be
+#: read whole into memory before it can be checked.
+FMBL_MAX_BYTES = 64 * 1024 * 1024
+
+
 def import_fmbl(path: Path) -> Dict[str, Any]:
+    if path.stat().st_size > FMBL_MAX_BYTES:
+        raise ValueError("Board file is too large")
     data = json.loads(path.read_text(encoding="utf-8"))
-    if data.get("format") != "fmbl":
+    if not isinstance(data, dict) or data.get("format") != "fmbl":
         raise ValueError("Not an .fmbl file")
     return {
         "id": data.get("id") or "",
