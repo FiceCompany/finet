@@ -202,6 +202,103 @@ def test_unsigned_hello_refused() -> None:
     check("an unsigned hello is refused", n._connection_from_hello(hello, None, None) is None)
 
 
+def test_database_seals_metadata_and_survives_locked_reads() -> None:
+    """At-rest sealing must cover metadata and never erase rows it cannot open."""
+    import json
+    import sqlite3
+    import tempfile
+
+    from finet.storage.db import AT_REST_PREFIX, Database
+
+    async def run() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "finet.db"
+
+            db = Database(path, secret=b"correct horse")
+            await db.open()
+            await db.upsert_server({
+                "id": "s1", "name": "Room", "room_key": "room-secret",
+                "join_code": "FMS-room-code", "is_host": True,
+                "config": {"channels": [{"id": "general", "kind": "text"}]},
+                "field": {"creator": {"nid": "AA"}},
+            })
+            await db.add_message(
+                "m1", "c1", "in", "enc1:user text", meta={"path": "C:\\secret.txt"}
+            )
+            await db.add_server_message(
+                "sm1", "s1", "alice", "hello", meta={"path": "C:\\room.txt"}
+            )
+            await db.outbox_enqueue(
+                "o1", "c1", "enet", "peer", "queued", meta={"path": "C:\\out.txt"}
+            )
+            await db.set_chat_state("c1", draft="draft-secret")
+            await db.close()
+
+            raw = sqlite3.connect(path)
+            body = raw.execute("SELECT body FROM messages WHERE id='m1'").fetchone()[0]
+            meta = raw.execute("SELECT meta_json FROM messages WHERE id='m1'").fetchone()[0]
+            room_meta = raw.execute(
+                "SELECT meta_json FROM server_messages WHERE id='sm1'"
+            ).fetchone()[0]
+            out_meta = raw.execute(
+                "SELECT meta_json FROM outbox WHERE id='o1'"
+            ).fetchone()[0]
+            raw.close()
+            check("a body that looks like a marker survives sealing",
+                  body != "enc1:user text" and "user text" not in body)
+            check("message metadata is sealed at rest",
+                  meta.startswith(AT_REST_PREFIX) and "secret.txt" not in meta)
+            check("room message metadata is sealed at rest",
+                  room_meta.startswith(AT_REST_PREFIX) and "room.txt" not in room_meta)
+            check("outbox metadata is sealed at rest",
+                  out_meta.startswith(AT_REST_PREFIX) and "out.txt" not in out_meta)
+
+            db = Database(path, secret=b"correct horse")
+            await db.open()
+            messages = await db.get_messages("c1")
+            room_messages = await db.get_server_messages("s1")
+            queued = await db.outbox_list()
+            check("user prose starting with enc1: comes back verbatim",
+                  messages[0]["body"] == "enc1:user text", messages[0]["body"])
+            check("message metadata comes back after unsealing",
+                  messages[0]["meta"].get("path") == "C:\\secret.txt")
+            check("room metadata comes back after unsealing",
+                  room_messages[0]["meta"].get("path") == "C:\\room.txt")
+            check("outbox metadata comes back after unsealing",
+                  queued[0]["meta"].get("path") == "C:\\out.txt")
+            await db.close()
+
+            # A locked session (no at-rest key) cannot read sealed values.  Saving
+            # the room or the chat state must not overwrite them with blanks.
+            locked = Database(path, secret=b"")
+            await locked.open()
+            locked_room = (await locked.list_servers())[0]
+            check("a locked session cannot read the room key",
+                  locked_room["room_key"] == "")
+            await locked.upsert_server({
+                "id": "s1", "name": "Room", "room_key": "", "join_code": "",
+                "config": {}, "field": {},
+            })
+            await locked.set_chat_state("c1", unread=4)
+            await locked.close()
+
+            db = Database(path, secret=b"correct horse")
+            await db.open()
+            room = (await db.list_servers())[0]
+            state = await db.get_chat_state("c1")
+            await db.close()
+            check("a locked save keeps the sealed room key",
+                  room["room_key"] == "room-secret", room["room_key"])
+            check("a locked save keeps the sealed join code",
+                  room["join_code"] == "FMS-room-code", room["join_code"])
+            check("a locked save keeps the room config",
+                  bool(room["config"].get("channels")), str(room["config"]))
+            check("a locked unread bump keeps the sealed draft",
+                  state["draft"] == "draft-secret", state["draft"])
+
+    asyncio.run(run())
+
+
 def main() -> int:
     test_dht_key_owner()
     test_dht_records_are_signed()
@@ -214,6 +311,7 @@ def main() -> int:
     test_disk_guard()
     test_relay_identity_helper()
     test_lan_announce_bounds()
+    test_database_seals_metadata_and_survives_locked_reads()
     if check.failed:
         print(f"\nRESULT: FAIL ({check.failed} failed)")
         return 1

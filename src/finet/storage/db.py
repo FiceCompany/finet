@@ -1,11 +1,11 @@
 """SQLite storage for chats, contacts, servers.
 
 Nothing a stranger could read is kept in the clear: room keys and join codes,
-message bodies, the contact-list preview and an unsent draft are all sealed
-with a key derived from the account's unlocked identity secret (the same
-material that never leaves the encrypted ``.fdbt`` container).  Rows written by
-older builds are plain text and are still readable; they are re-sealed the next
-time the record is saved.
+message bodies and their metadata, the contact-list preview, an unsent draft
+and queued outbox payloads are all sealed with a key derived from the account's
+unlocked identity secret (the same material that never leaves the encrypted
+``.fdbt`` container).  Rows written by older builds are plain text and are still
+readable; they are re-sealed the next time the record is saved.
 """
 from __future__ import annotations
 
@@ -25,14 +25,24 @@ logger = logging.getLogger(__name__)
 
 #: Marks a value sealed for storage.  Anything else is a legacy plaintext row.
 AT_REST_PREFIX = "enc1:"
+#: Escapes plaintext that itself starts with a storage marker, so a message
+#: reading ``enc1:…`` is stored and returned verbatim instead of being mistaken
+#: for ciphertext and silently dropped.
+_AT_REST_ESCAPE = "enc0:"
 _AT_REST_SALT = b"finet.db.at-rest.v1"
 _AT_REST_AAD = b"finet.db.server-secret.v1"
 #: Each kind of text carries its own context so a sealed blob from one column
 #: cannot be pasted into another and still decrypt.
 _BODY_AAD = b"finet.db.message-body.v1"
+_META_AAD = b"finet.db.message-meta.v1"
 _PREVIEW_AAD = b"finet.db.contact-preview.v1"
 _DRAFT_AAD = b"finet.db.chat-draft.v1"
 _PROFILE_AAD = b"finet.db.contact-profile.v1"
+
+#: AES-GCM output is a 12-byte nonce followed by ciphertext and a 16-byte tag,
+#: so anything shorter cannot be a sealed blob.  The check distinguishes a
+#: legacy plaintext value that merely starts with ``enc1:`` from real ciphertext.
+_MIN_SEALED_BYTES = 28
 
 #: How many newest rows a search is willing to decrypt looking for a match.
 #: Chat history is read linearly by the UI and searched rarely; the cap keeps a
@@ -280,6 +290,17 @@ def _escape_like(text: str) -> str:
     return str(text).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
+def _is_sealed_blob(text: str) -> bool:
+    """Whether ``text`` is long enough to be an AES-GCM blob, not user prose."""
+    if not text.startswith(AT_REST_PREFIX):
+        return False
+    try:
+        blob = base64.b64decode(text[len(AT_REST_PREFIX):], validate=True)
+    except (ValueError, TypeError):
+        return False
+    return len(blob) >= _MIN_SEALED_BYTES
+
+
 def _message_row(row: Any) -> Dict[str, Any]:
     """Normalise a stored message row for the UI.
 
@@ -477,14 +498,33 @@ class Database:
 
     def _seal(self, value: Any, aad: bytes = _AT_REST_AAD) -> str:
         text = str(value or "")
-        if not text or text.startswith(AT_REST_PREFIX) or not self._at_rest_key:
+        if not text:
+            return text
+        if text.startswith(_AT_REST_ESCAPE) or (
+            text.startswith(AT_REST_PREFIX) and not _is_sealed_blob(text)
+        ):
+            # User prose that happens to start with a storage marker must survive
+            # a round trip; escape it instead of treating it as ciphertext.
+            return _AT_REST_ESCAPE + base64.b64encode(text.encode("utf-8")).decode("ascii")
+        if text.startswith(AT_REST_PREFIX):
+            return text
+        if not self._at_rest_key:
             return text
         blob = aes_encrypt(self._at_rest_key, text.encode("utf-8"), aad)
         return AT_REST_PREFIX + base64.b64encode(blob).decode("ascii")
 
     def _open(self, value: Any, aad: bytes = _AT_REST_AAD) -> str:
         text = str(value or "")
+        if text.startswith(_AT_REST_ESCAPE):
+            try:
+                raw = base64.b64decode(text[len(_AT_REST_ESCAPE):], validate=True)
+                return raw.decode("utf-8")
+            except (ValueError, TypeError, UnicodeDecodeError):
+                return text
         if not text.startswith(AT_REST_PREFIX):
+            return text
+        if not _is_sealed_blob(text):
+            # A legacy plaintext row that merely starts with ``enc1:``.
             return text
         if not self._at_rest_key:
             # Sealed with an identity we do not hold (another account's file or
@@ -497,9 +537,12 @@ class Database:
             return ""
 
     def _message_out(self, row: Any) -> Dict[str, Any]:
-        """A stored message row with its body back in plain text."""
+        """A stored message row with its body and metadata back in plain text."""
         data = _message_row(row)
         data["body"] = self._open(data.get("body"), _BODY_AAD)
+        meta = _json_dict(self._open(data.get("meta_json"), _META_AAD))
+        data["meta"] = meta
+        data["meta_json"] = json.dumps(meta, ensure_ascii=False)
         return data
 
     async def _search_messages(
@@ -582,7 +625,8 @@ class Database:
                 n_font=excluded.n_font,
                 m_font=excluded.m_font,
                 peer_id=excluded.peer_id,
-                profile_json=excluded.profile_json
+                profile_json=CASE WHEN ?=0 THEN contacts.profile_json
+                                  ELSE excluded.profile_json END
             """,
             (
                 contact.get("id"),
@@ -600,6 +644,7 @@ class Database:
                 float(contact["created_ts"])
                 if contact.get("created_ts") is not None
                 else time.time(),
+                1 if self.can_seal else 0,
             ),
         )
         await self.db.commit()
@@ -671,7 +716,8 @@ class Database:
             """,
             (
                 msg_id, contact_id, mode, target, kind,
-                self._seal(body, _BODY_AAD), json.dumps(meta or {}),
+                self._seal(body, _BODY_AAD),
+                self._seal(json.dumps(meta or {}), _META_AAD),
                 status, ts or now, now,
             ),
         )
@@ -706,19 +752,23 @@ class Database:
         )
         row = await cur.fetchone()
         if row is not None:
-            try:
-                meta = json.loads(row["meta_json"] or "{}")
-            except (TypeError, ValueError):
-                meta = {}
-            if not isinstance(meta, dict):
-                meta = {}
+            meta = _json_dict(self._open(row["meta_json"], _META_AAD))
             meta["status"] = status
             await self.db.execute(
                 "UPDATE messages SET meta_json=? WHERE id=?",
-                (json.dumps(meta), msg_id),
+                (self._seal(json.dumps(meta), _META_AAD), msg_id),
             )
         await self.db.commit()
         return True
+
+    def _outbox_out(self, row: Any) -> Dict[str, Any]:
+        """A stored outbox row with its body and metadata back in plain text."""
+        data = dict(row)
+        data["body"] = self._open(data.get("body"), _BODY_AAD)
+        meta = _json_dict(self._open(data.get("meta_json"), _META_AAD))
+        data["meta"] = meta
+        data["meta_json"] = json.dumps(meta, ensure_ascii=False)
+        return data
 
     async def outbox_mark_attempt(self, msg_id: str, delay: float) -> None:
         await self.db.execute(
@@ -742,17 +792,7 @@ class Database:
             "ORDER BY created_ts ASC, rowid ASC LIMIT ?",
             (now, max(1, int(limit))),
         )
-        out = []
-        for row in await cur.fetchall():
-            data = dict(row)
-            data["body"] = self._open(data.get("body"), _BODY_AAD)
-            try:
-                meta = json.loads(data.get("meta_json") or "{}")
-            except (TypeError, ValueError):
-                meta = {}
-            data["meta"] = meta if isinstance(meta, dict) else {}
-            out.append(data)
-        return out
+        return [self._outbox_out(row) for row in await cur.fetchall()]
 
     async def outbox_list(self, limit: int = 200) -> List[Dict[str, Any]]:
         """Every unsettled message plus recent delivered ones, newest first."""
@@ -760,17 +800,7 @@ class Database:
             "SELECT * FROM outbox ORDER BY created_ts DESC, rowid DESC LIMIT ?",
             (max(1, int(limit)),),
         )
-        out = []
-        for row in await cur.fetchall():
-            data = dict(row)
-            data["body"] = self._open(data.get("body"), _BODY_AAD)
-            try:
-                meta = json.loads(data.get("meta_json") or "{}")
-            except (TypeError, ValueError):
-                meta = {}
-            data["meta"] = meta if isinstance(meta, dict) else {}
-            out.append(data)
-        return out
+        return [self._outbox_out(row) for row in await cur.fetchall()]
 
     async def outbox_stats(self) -> Dict[str, int]:
         cur = await self.db.execute(
@@ -837,7 +867,11 @@ class Database:
             INSERT OR IGNORE INTO messages (id, contact_id, direction, kind, body, ts, meta_json)
             VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            (msg_id, contact_id, direction, kind, self._seal(body, _BODY_AAD), ts, json.dumps(meta or {})),
+            (
+                msg_id, contact_id, direction, kind,
+                self._seal(body, _BODY_AAD), ts,
+                self._seal(json.dumps(meta or {}), _META_AAD),
+            ),
         )
         preview = body[:80] if kind == "text" else f"[{kind}]"
         await self.db.execute(
@@ -913,11 +947,15 @@ class Database:
             ON CONFLICT(id) DO UPDATE SET
                 name=excluded.name,
                 host_peer=excluded.host_peer,
-                room_key=excluded.room_key,
-                join_code=excluded.join_code,
+                room_key=CASE WHEN excluded.room_key='' AND ?=0
+                              THEN servers.room_key ELSE excluded.room_key END,
+                join_code=CASE WHEN excluded.join_code='' AND ?=0
+                               THEN servers.join_code ELSE excluded.join_code END,
                 is_host=excluded.is_host,
-                config_json=excluded.config_json,
-                field_json=excluded.field_json,
+                config_json=CASE WHEN excluded.config_json='{}' AND ?=0
+                                 THEN servers.config_json ELSE excluded.config_json END,
+                field_json=CASE WHEN excluded.field_json='{}' AND ?=0
+                                THEN servers.field_json ELSE excluded.field_json END,
                 last_ts=excluded.last_ts
             """,
             (
@@ -930,6 +968,10 @@ class Database:
                 json.dumps(config or {}),
                 json.dumps(field or {}, ensure_ascii=False),
                 server.get("last_ts", time.time()),
+                1 if self.can_seal else 0,
+                1 if self.can_seal else 0,
+                1 if self.can_seal else 0,
+                1 if self.can_seal else 0,
             ),
         )
         await self.db.commit()
@@ -970,7 +1012,11 @@ class Database:
             (id, server_id, sender, kind, body, ts, meta_json)
             VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            (msg_id, server_id, sender, kind, self._seal(body, _BODY_AAD), ts, json.dumps(meta or {})),
+            (
+                msg_id, server_id, sender, kind,
+                self._seal(body, _BODY_AAD), ts,
+                self._seal(json.dumps(meta or {}), _META_AAD),
+            ),
         )
         await self.db.execute(
             "UPDATE servers SET last_ts=? WHERE id=?",
@@ -1064,10 +1110,15 @@ class Database:
             ON CONFLICT(chat_id) DO UPDATE SET
                 unread=excluded.unread,
                 last_read_ts=excluded.last_read_ts,
-                draft=excluded.draft,
+                draft=CASE WHEN ?=1 THEN chat_state.draft
+                           ELSE excluded.draft END,
                 updated_ts=excluded.updated_ts
             """,
-            (chat_id, values["unread"], values["last_read_ts"], self._seal(values["draft"], _DRAFT_AAD), time.time()),
+            (
+                chat_id, values["unread"], values["last_read_ts"],
+                self._seal(values["draft"], _DRAFT_AAD), time.time(),
+                1 if (not self.can_seal and draft is None) else 0,
+            ),
         )
         await self.db.commit()
         return {"chat_id": chat_id, **values}
