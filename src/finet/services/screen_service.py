@@ -771,6 +771,13 @@ class ScreenRelayHost:
         call_id = str(payload.get("call_id") or "")
         if not is_screen_call(call_id):
             return False
+        # A member may only signal the host, never another member.  The host
+        # generates its own signals to viewers; a packet addressed elsewhere is
+        # somebody trying to reach past it.
+        to_nid = str(payload.get("to_nid") or "")
+        host_nid = str(getattr(getattr(self.node, "account", None), "nid", "") or "")
+        if to_nid and host_nid and to_nid != host_nid:
+            return True
         # call_id is "<prefix><server>:<owner>:<peer>" and the host is always
         # one of the two ends, so the owner can be read straight back out of it.
         owner = _call_owner(call_id)
@@ -786,7 +793,11 @@ class ScreenRelayHost:
                 await session.handle_answer(str(payload.get("sdp") or ""))
             return True
         if kind == KIND_ICE:
-            session = share.viewers.get(nid) or share.publisher
+            # The broadcaster's candidates belong to the publisher session and
+            # a viewer's to that viewer's session.  Falling back to the
+            # publisher for an unknown viewer used to let any member inject
+            # candidates into the broadcaster's connection.
+            session = share.publisher if nid == share.nid else share.viewers.get(nid)
             if session is not None:
                 await session.add_ice(payload.get("candidate"))
             return True

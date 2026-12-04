@@ -193,8 +193,8 @@ def test_server_host_authority() -> None:
     check("own room always accepted", _from_host({"is_host": True, "host_peer": "h"}, "stranger"))
     check("host accepted", _from_host({"host_peer": "h"}, "h"))
     check("stranger rejected", not _from_host({"host_peer": "h"}, "stranger"))
-    check("unknown host id allowed", _from_host({}, "stranger"))
-    check("local packet allowed", _from_host({"host_peer": "h"}, ""))
+    check("unknown host id rejected", not _from_host({}, "stranger"))
+    check("anonymous packet rejected", not _from_host({"host_peer": "h"}, ""))
 
     account, _priv = make_account("MEMBER")
     svc = ServerService(account, lambda cmd: None)

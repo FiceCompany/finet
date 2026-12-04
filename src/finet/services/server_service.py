@@ -43,10 +43,10 @@ def _from_host(srv: Dict[str, Any], peer_id: str) -> bool:
         return True  # this is our own room
     host_peer = str(srv.get("host_peer") or "")
     if not host_peer or not peer_id:
-        # Legacy join codes carry no host id, and locally injected packets have
-        # no originating connection; neither can be verified, so both are let
-        # through to preserve existing behaviour.
-        return True
+        # A room whose host is not known yet (a Field waiting for its election)
+        # cannot verify anything.  Accepting the packet would let any mesh peer
+        # forge room state, so the authoritative action waits for the host.
+        return False
     return peer_id == host_peer
 
 
