@@ -960,6 +960,19 @@ def test_room_channel_sidebar() -> None:
               "the open channels arm their edit buttons")
         check(window._channel == srv_proto.GENERAL_CHANNEL, "the first chat is open")
         check(window._voice_channel == srv_proto.VOICE_CHANNEL, "the first voice channel is selected")
+        check(not window.voice_bar.isHidden(),
+              "the ГЧ bar is on screen before the user has joined")
+        check(not window.btn_voice.isHidden() and window.btn_screen.isHidden(),
+              "the bar shows Join Voice, and hides the demonstration until joined")
+        check(i18n.T("chan_voice") in window.lbl_voice_chan.text()
+              or "ГЧ" in window.lbl_voice_chan.text(),
+              "the bar names the selected voice channel", window.lbl_voice_chan.text())
+        window._on_voice_joined(True)
+        check(not window.btn_screen.isHidden(),
+              "the demonstration button appears once voice is joined")
+        window._on_voice_joined(False)
+        check(window.btn_screen.isHidden(),
+              "leaving voice hides the demonstration button again")
         check(i18n.T("fields_creator_you") in window.server_info.text(),
               "the creator is told they are the creator, not the caretaker",
               window.server_info.text())

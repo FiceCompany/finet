@@ -1844,6 +1844,11 @@ class ServerWindow(QDialog):
         # After the fill: the lists set their current item with signals
         # blocked, so the edit buttons are armed here rather than by a signal.
         self._update_channel_buttons()
+        # The voice bar names the selected voice channel and carries the join
+        # button.  A Field starts with a voice channel selected, so the bar must
+        # be on screen from the first paint — hiding it until the user has
+        # already joined made the ГЧ look absent from the room.
+        self._update_voice_bar()
 
     def _msg_channel(self, payload: dict) -> str:
         if not self._is_field:
@@ -2197,21 +2202,26 @@ class ServerWindow(QDialog):
         self.chat.append(system_html(T("sys_voice_closed")))
 
     def _update_voice_bar(self) -> None:
-        """Show the in-ГЧ controls exactly while a voice channel is open.
+        """Show the Field's voice surface: channel name and the join/leave button.
 
-        The bar is the Field's voice surface: it names the channel the user is
-        in and carries the demonstration and leave buttons, so the room header
-        no longer needs its own.
+        The bar is visible as soon as the room has a selected voice channel, not
+        only after joining.  A Field otherwise looked like it had no ГЧ at all:
+        the header buttons live in this bar, and the bar used to stay hidden
+        until the user had already found and clicked the voice channel.  The
+        demonstration button appears only once the user is actually in voice —
+        before that it could only answer with "join the voice channel first".
         """
         bar = getattr(self, "voice_bar", None)
         if bar is None or not self._is_field:
             # Plain rooms keep their header buttons; the bar exists there but
             # never enters a layout, so it must never be shown.
             return
-        visible = self._voice_dialog is not None or self._voice_joined
+        in_voice = self._voice_dialog is not None or self._voice_joined
+        visible = in_voice or bool(self._voice_channel)
         bar.setVisible(visible)
         if not visible:
             return
+        self.btn_screen.setVisible(in_voice)
         name = ""
         chans = getattr(self, "voice_chans", None)
         for i in range(chans.count() if chans is not None else 0):
