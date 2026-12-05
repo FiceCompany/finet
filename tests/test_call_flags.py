@@ -222,6 +222,103 @@ def test_call_dialog_controls() -> None:
     dialog.close()
 
 
+def test_pending_call_state_is_cleared() -> None:
+    print("\n-- call flags: a ring that ends leaves no pending call --")
+    from finet.ui.t2t import T2TView
+
+    class FakeTimer:
+        def __init__(self) -> None:
+            self.stopped = 0
+
+        def stop(self) -> None:
+            self.stopped += 1
+
+    class FakeCallView:
+        current_mode = "enet"
+
+        def __init__(self) -> None:
+            self.chat: list[str] = []
+            self.sent: list[tuple] = []
+            self.ui: list[str] = []
+            self.accepted = None
+            self._call = None
+            self._pending_call_payload = None
+            self._pending_call_ice: dict[str, list] = {}
+            self._call_target_mode = ""
+            self._call_target_value = ""
+            self._call_timeout = FakeTimer()
+            self._ringback = FakeTimer()
+            self.network = SimpleNamespace(_loop=None)
+
+        def _set_call_ui(self, state: str, name: str | None = None) -> None:
+            self.ui.append(state)
+
+        def _stop_ringtone(self) -> None:
+            pass
+
+        def _submit_signal(self, packet, mode, target) -> None:
+            self.sent.append((packet, mode, target))
+
+        def _post_coroutine(self, coro) -> None:
+            coro.close()
+
+        def _accept_call(self, payload: dict) -> None:
+            self.accepted = payload
+            self._call = None
+
+        def _hangup(self, announce: bool = True) -> None:
+            T2TView._hangup(self, announce=announce)
+
+    timed_out = FakeCallView()
+    timed_out._pending_call_payload = {"call_id": "c1"}
+    timed_out._pending_call_ice = {"c1": ["ice"], "other": ["x"]}
+    timed_out._call_target_mode = "enet"
+    timed_out._call_target_value = "peer"
+    T2TView._call_timed_out(timed_out)
+    check("a timed-out ring clears the pending offer",
+          timed_out._pending_call_payload is None)
+    check("a timed-out ring forgets its buffered ICE",
+          "c1" not in timed_out._pending_call_ice)
+    check("a timed-out ring returns the window to idle", timed_out.ui[-1] == "idle")
+    check("a timed-out ring stops the 30 s timer",
+          timed_out._call_timeout.stopped == 1)
+    check("a timed-out ring does not leave a stale target",
+          timed_out._call_target_mode == "" and timed_out._call_target_value == "")
+
+    rejected = FakeCallView()
+    rejected._pending_call_payload = {"call_id": "c2", "sender": {"nid": "peer"}}
+    rejected._pending_call_ice = {"c2": ["ice"]}
+    T2TView._reject_pending_call(rejected)
+    check("a rejected ring clears the pending offer",
+          rejected._pending_call_payload is None)
+    check("a rejected ring forgets its buffered ICE",
+          "c2" not in rejected._pending_call_ice)
+    check("a rejected ring returns the window to idle", rejected.ui[-1] == "idle")
+    check("a rejected ring does not send through a dead loop",
+          rejected.sent == [], str(rejected.sent))
+
+    failed = FakeCallView()
+    failed._pending_call_payload = {"call_id": "c3"}
+    failed._pending_call_ice = {"c3": ["ice"]}
+    T2TView._accept_pending_call(failed)
+    check("accepting a ring really offered it", failed.accepted == {"call_id": "c3"})
+    check("a failed accept clears the pending offer",
+          failed._pending_call_payload is None)
+    check("a failed accept forgets its buffered ICE",
+          "c3" not in failed._pending_call_ice)
+    check("a failed accept returns the window to idle", failed.ui[-1] == "idle")
+
+    hung_up = FakeCallView()
+    hung_up._pending_call_payload = {"call_id": "c4"}
+    hung_up._pending_call_ice = {"c4": ["ice"]}
+    T2TView._hangup(hung_up, announce=False)
+    check("hanging up clears a ringing offer", hung_up._pending_call_payload is None)
+    check("hanging up forgets its buffered ICE",
+          "c4" not in hung_up._pending_call_ice)
+    check("a silent hangup does not add a second 'Hung up' line",
+          hung_up.chat == [], str(hung_up.chat))
+
+
 def test_roster_signature() -> None:
     print("\n-- call flags: live roster --")
 
@@ -274,6 +371,7 @@ def main() -> int:
     test_call_state_on_the_wire()
     test_voice_session_flags()
     test_call_dialog_controls()
+    test_pending_call_state_is_cleared()
     test_roster_signature()
     test_new_strings_exist()
     print()

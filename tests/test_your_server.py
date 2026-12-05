@@ -106,6 +106,14 @@ def test_server_identity() -> None:
         check("a restart keeps the same link-local", second.linklocal == first.linklocal)
         check("a restart keeps the same peer key", second.peer_pub == first.peer_pub)
 
+        # A file copied from a looser directory must be tightened on load, not
+        # only on the first creation.
+        if os.name != "nt":
+            path.chmod(0o644)
+            load_or_create_identity(data_dir, "VPS One")
+            mode = stat.S_IMODE(path.stat().st_mode)
+            check("a reload re-tightens owner-only permissions", mode == 0o600, oct(mode))
+
         # A corrupt identity must fail loudly: silently minting a new one would
         # orphan every client while looking like a normal start.
         path.write_text("{not json", encoding="utf-8")

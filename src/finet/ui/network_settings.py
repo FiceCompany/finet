@@ -87,6 +87,10 @@ class NetworkSettingsTab(QWidget):
         #: Last live snapshot, so a language switch can re-render the composite
         #: lines (scope list, router measurements) without waiting for a round.
         self._last_snapshot: dict = {}
+        #: When the UAC prompt was requested.  While it is open the button stays
+        #: disabled instead of inviting a second prompt, but a denied prompt
+        #: must give the button back instead of leaving it dead forever.
+        self._fw_pending_until = 0.0
 
         mode = str(getattr(account, "transport_mode", "") or DEFAULT_TRANSPORT_MODE).lower()
         self._mode = mode if mode in (
@@ -732,8 +736,12 @@ class NetworkSettingsTab(QWidget):
         self.btn_fw_allow.setEnabled(False)
         self.fw_label.setText(T("net_fw_asking"))
         if callable(self.on_allow_inbound):
+            # A prompt can stay open for a while, but not forever: after this
+            # window a denied request must not leave the control disabled.
+            self._fw_pending_until = time.monotonic() + 90.0
             self.on_allow_inbound()
         else:
+            self._fw_pending_until = 0.0
             self.btn_fw_allow.setEnabled(True)
 
     def _on_refresh(self) -> None:
@@ -810,8 +818,15 @@ class NetworkSettingsTab(QWidget):
         blocked = not bool(snapshot.get("fw_ok", True))
         self.fw_box.setVisible(blocked)
         if blocked:
+            waiting = self._fw_pending_until > time.monotonic()
+            self.btn_fw_allow.setEnabled(not waiting)
             self.btn_fw_allow.setText(T("net_fw_allow"))
-            self.fw_label.setText(T("net_fw_blocked"))
+            self.fw_label.setText(
+                T("net_fw_asking") if waiting else T("net_fw_blocked")
+            )
+        else:
+            # The rule is in place; the next blocked snapshot starts clean.
+            self._fw_pending_until = 0.0
 
         self.dht_state_label.setText(f"{mark} {self._state_word(state)} — {detail}")
         self.dht_state_label.setToolTip(self._dht_tooltip(dht))

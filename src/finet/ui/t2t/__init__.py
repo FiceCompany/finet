@@ -781,7 +781,7 @@ class T2TView(QWidget):
             self._stop_ringtone()
             if self._call is not None:
                 self.chat.append(f"<i>{T('call_ended_lost')}</i>")
-                self._hangup()
+                self._hangup(announce=False)
         elif state == "disconnected":
             if self._call is not None:
                 # ICE can recover; give it the same window as the initial
@@ -792,9 +792,23 @@ class T2TView(QWidget):
             self._set_call_status("call_audio_error")
 
     def _call_timed_out(self) -> None:
-        if self._call or self._pending_call_payload:
+        # Nobody answered.  Clear the pending offer and its buffered ICE, or a
+        # later accept/reject would act on a call that no longer exists and
+        # the next offer would inherit a stale target.
+        if self._pending_call_payload:
+            call_id = str(self._pending_call_payload.get("call_id") or "")
+            self._pending_call_payload = None
+            if call_id:
+                self._pending_call_ice.pop(call_id, None)
+            self._call_target_mode = ""
+            self._call_target_value = ""
+            self._call_timeout.stop()
             self.chat.append(f"<i>{T('call_timed_out')}</i>")
-            self._hangup()
+            self._set_call_ui("idle")
+            return
+        if self._call:
+            self.chat.append(f"<i>{T('call_timed_out')}</i>")
+            self._hangup(announce=False)
 
     def _update_crypto_status(self) -> None:
         remote = self.svc._remote_profile(self.current_mode, self.current_target) if self.current_target else {}
@@ -2266,8 +2280,23 @@ class T2TView(QWidget):
                 self._submit_signal(pkt, transport, target)
                 return
             sender = handled.get("sender") or handled["payload"].get("sender") or {}
-            self._call_target_mode = handled["payload"].get("transport", "enet")
-            self._call_target_value = sender.get("linklocal") if self._call_target_mode == "locals" else sender.get("nid", "")
+            transport = handled["payload"].get("transport", "enet")
+            target = sender.get("linklocal") if transport == "locals" else sender.get("nid", "")
+            if self._call is not None or self._pending_call_payload is not None:
+                # Do not let a second caller steal an active call or replace
+                # the offer the user is already looking at.  Tell the caller
+                # this device is busy and keep the current state untouched.
+                pkt = t2t_proto.make_call_signal(
+                    "call_hangup",
+                    sdp="",
+                    call_id=handled["payload"].get("call_id", ""),
+                    sender_profile=self.account.public_profile(),
+                    transport=transport,
+                )
+                self._submit_signal(pkt, transport, target)
+                return
+            self._call_target_mode = transport
+            self._call_target_value = target
             self._pending_call_payload = handled["payload"]
             self._call_peer_display = str(
                 sender.get("name")
@@ -2292,6 +2321,15 @@ class T2TView(QWidget):
                     self._call.add_ice(handled["payload"].get("candidate"))
                 )
             elif call_id:
+                # A trickled candidate can arrive before its offer.  Buffer it,
+                # but bounded: the id comes from the wire, so an endless stream
+                # of invented ids must not grow this dictionary forever.
+                if (
+                    call_id not in self._pending_call_ice
+                    and len(self._pending_call_ice) >= 8
+                ):
+                    oldest = next(iter(self._pending_call_ice))
+                    self._pending_call_ice.pop(oldest, None)
                 candidates = self._pending_call_ice.setdefault(call_id, [])
                 if len(candidates) < 128:
                     candidates.append(handled["payload"].get("candidate"))
@@ -2527,34 +2565,61 @@ class T2TView(QWidget):
 
     def _accept_pending_call(self) -> None:
         self._stop_ringtone()
-        if self._pending_call_payload:
-            self._accept_call(self._pending_call_payload)
-            self._pending_call_payload = None
-            self._call_timeout.stop()
+        payload = self._pending_call_payload
+        if not payload:
+            self._set_call_ui("idle")
+            return
+        self._pending_call_payload = None
+        self._call_timeout.stop()
+        self._accept_call(payload)
+        if self._call is None:
+            # Accepting failed (no network loop, missing audio stack, a
+            # session error).  The timer is already stopped, so without this
+            # the window would ring forever with no way out.
+            call_id = str(payload.get("call_id") or "")
+            if call_id:
+                self._pending_call_ice.pop(call_id, None)
+            self._call_target_mode = ""
+            self._call_target_value = ""
+            self._set_call_ui("idle")
 
     def _reject_pending_call(self) -> None:
         self._stop_ringtone()
-        if self._pending_call_payload and self.network._loop:
-            payload = self._pending_call_payload
+        payload = self._pending_call_payload
+        self._pending_call_payload = None
+        self._call_timeout.stop()
+        if not payload:
+            self._set_call_ui("idle")
+            return
+        call_id = str(payload.get("call_id") or "")
+        if call_id:
+            self._pending_call_ice.pop(call_id, None)
+        if getattr(self.network, "_loop", None):
             sender = payload.get("sender") or {}
             transport = payload.get("transport", "enet")
             target = sender.get("linklocal") if transport == "locals" else sender.get("nid", "")
             pkt = t2t_proto.make_call_signal(
                 "call_hangup",
                 sdp="",
-                call_id=payload.get("call_id", ""),
+                call_id=call_id,
                 sender_profile=self.account.public_profile(),
                 transport=transport,
             )
             self._submit_signal(pkt, transport, target)
-            self._pending_call_payload = None
-            self._set_call_ui("idle")
-            self.chat.append("<i>Call rejected</i>")
+        self._call_target_mode = ""
+        self._call_target_value = ""
+        self._set_call_ui("idle")
+        self.chat.append("<i>Call rejected</i>")
 
-    def _hangup(self) -> None:
+    def _hangup(self, announce: bool = True) -> None:
         self._call_timeout.stop()
         self._ringback.stop()
         self._stop_ringtone()
+        pending = self._pending_call_payload
+        pending_id = str((pending or {}).get("call_id") or "")
+        self._pending_call_payload = None
+        if pending_id:
+            self._pending_call_ice.pop(pending_id, None)
         if self._call:
             self._pending_call_ice.pop(self._call.call_id, None)
         if self._call:
@@ -2563,7 +2628,7 @@ class T2TView(QWidget):
             mode = self._call_target_mode or self.current_mode
             pkt = t2t_proto.make_call_signal(
                 "call_hangup",
-                call_id=getattr(self._call, "call_id", ""),
+                call_id=getattr(self._call, "call_id", "") or pending_id,
                 sender_profile=self.account.public_profile(),
                 transport=mode,
             )
@@ -2572,7 +2637,8 @@ class T2TView(QWidget):
         self._call_target_mode = ""
         self._call_target_value = ""
         self._set_call_ui("idle")
-        self.chat.append("<i>Hung up</i>")
+        if announce:
+            self.chat.append("<i>Hung up</i>")
 
     def closeEvent(self, event) -> None:
         self.flush_draft()

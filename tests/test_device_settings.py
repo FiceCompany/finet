@@ -615,6 +615,37 @@ def test_network_tab_reminds_about_the_address() -> None:
         flush(50)
 
 
+def test_network_tab_firewall_prompt_recovers() -> None:
+    print("\n-- network settings: a denied firewall prompt gives the button back --")
+    from finet.ui.network_settings import NetworkSettingsTab
+
+    called: list[bool] = []
+    tab = NetworkSettingsTab(
+        account("firewall"), "pw", on_allow_inbound=lambda: called.append(True)
+    )
+    try:
+        tab.fw_box.setVisible(True)
+        tab._on_allow_inbound()
+        check("the firewall button waits for the UAC answer",
+              tab.btn_fw_allow.isEnabled() is False)
+        check("the request reached the network thread", called == [True], str(called))
+        tab.apply_status({"fw_ok": False})
+        check("a snapshot during the prompt keeps the button disabled",
+              tab.btn_fw_allow.isEnabled() is False)
+        tab._fw_pending_until = 0.0
+        tab.apply_status({"fw_ok": False})
+        check("a denied prompt gives the button back",
+              tab.btn_fw_allow.isEnabled() is True)
+        check("the blocked text returns", tab.fw_label.text() != "", tab.fw_label.text())
+        tab.apply_status({"fw_ok": True})
+        check("an allowed port hides the firewall box", tab.fw_box.isHidden() is True)
+        check("a successful grant clears the pending timer",
+              tab._fw_pending_until == 0.0)
+    finally:
+        tab.deleteLater()
+        flush(50)
+
+
 def test_network_tab_disclaims_the_public_dht() -> None:
     print("\n-- network settings: who owns the public DHT --")
     from finet.ui.i18n import LANG_DICT, T
@@ -1016,6 +1047,7 @@ def main() -> int:
         test_settings_tab_devices,
         test_profile_tab_reminds,
         test_network_tab_reminds_about_the_address,
+        test_network_tab_firewall_prompt_recovers,
         test_network_tab_disclaims_the_public_dht,
         test_no_sounds_added_outside_t2t,
         test_language_tables_have_the_new_keys,

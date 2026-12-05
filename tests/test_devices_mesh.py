@@ -11,6 +11,7 @@ explicitly.  These tests pin three properties that are easy to break later:
 import os
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -107,6 +108,23 @@ def main() -> int:
     unsigned = dict(cert)
     unsigned.pop("sig", None)
     check("unsigned certificate is refused", not devices_mesh.verify_standalone(unsigned))
+
+    # ── a pairing certificate is short-lived ────────────────────────────────
+    _tablet_private, _tablet_public, tablet_request = other_device("Tablet")
+    stale = devices_mesh.build_certificate(
+        tablet_request, acct.nid, master_private, master_public
+    )
+    check("a current certificate can be aged", stale is not None)
+    stale["issued"] = int(time.time()) - devices_mesh.PAIR_TTL_SECONDS - 60
+    stale["sig"] = transport_crypto.sign_bytes(
+        master_private, devices_mesh.canonical(stale)
+    )
+    check("the aged certificate still has a valid signature",
+          devices_mesh.verify_standalone(stale))
+    check("a stale pairing certificate is refused",
+          devices_mesh.add_device(acct, stale) == (False, "stale-certificate"))
+    check("the stale certificate did not add the device",
+          devices_mesh.find_device(acct, tablet_request["device_id"]) is None)
 
     # ── revoke is sticky ────────────────────────────────────────────────────
     check("revoke finds the row", devices_mesh.revoke_device(acct, request["device_id"]))

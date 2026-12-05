@@ -257,6 +257,11 @@ def add_device(account: Any, cert: Dict[str, Any]) -> Tuple[bool, str]:
     existing = find_device(account, device_id)
     if existing and existing.get("revoked"):
         return False, "revoked"
+    # A pairing certificate is a short-lived permission slip, not a permanent
+    # credential: without this, a certificate captured months ago could be
+    # replayed onto a new installation whose device id is still free.
+    if not certificate_is_fresh(cert):
+        return False, "stale-certificate"
     row = {
         "device_id": device_id,
         "name": str(cert.get("device_name") or "")[:60],

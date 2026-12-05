@@ -662,7 +662,7 @@ class SettingsTab(QWidget):
             return self._saved_interface_font
         return chosen
 
-    def _save(self) -> None:
+    def _save(self) -> bool:
         theme = self.theme.currentText()
         font = self._chosen_interface_font()
         icon_token = str(self.app_icon.currentData() or "") or DEFAULT_ICON_TOKEN
@@ -721,8 +721,10 @@ class SettingsTab(QWidget):
                 # Run after the dialog is gone: repolishing widgets from inside
                 # the button slot crashed natively on Windows.
                 QTimer.singleShot(0, self._apply_look)
+            return True
         except Exception as e:
             QMessageBox.critical(self, T("msg_err"), str(e))
+            return False
 
     def _apply_look(self) -> None:
         """Reapply the saved font and theme outside any click or modal loop."""
@@ -972,7 +974,7 @@ class ProfileSettingsTab(QWidget):
         self._refresh_mood_swatch()
         self._refresh_mood_preview()
 
-    def _save(self) -> None:
+    def _save(self) -> bool:
         try:
             update_mutable_profile(
                 self.account,
@@ -987,13 +989,14 @@ class ProfileSettingsTab(QWidget):
             )
         except Exception as exc:  # noqa: BLE001 - surface it, never swallow a save
             QMessageBox.critical(self, T("msg_err"), str(exc))
-            return
+            return False
         self.unsaved.set_saved()
         # Before the confirmation modal: the edit reaches other people while
         # the user reads it, not after they dismiss the dialog.
         if self.on_profile_saved:
             self.on_profile_saved()
         QMessageBox.information(self, T("save"), T("ok"))
+        return True
 
 
 class MainHub(QWidget):
@@ -1004,6 +1007,10 @@ class MainHub(QWidget):
         self.password = password
         self._last_net_error = ""
         self._last_net_error_at = 0.0
+        #: Set once the unsaved prompt has been answered and shutdown began.
+        #: A second close request must not ask again, and must not destroy a
+        #: network thread that is still winding down.
+        self._closing = False
         self.setWindowTitle(f"Fi.Net — {account.name}")
         self.resize(1100, 700)
 
@@ -1041,8 +1048,14 @@ class MainHub(QWidget):
         # Network
         try:
             private_material = unlock_peer_private(account, password)
-        except Exception:
-            private_material = None
+        except Exception as exc:  # noqa: BLE001 - a broken key is not a silent mode
+            logger.exception("could not unlock the account identity key")
+            raise RuntimeError(T("identity_unlock_failed")) from exc
+        if not private_material:
+            # Starting without it would leave the node unable to sign its
+            # hello, unable to read sealed room secrets and refused by every
+            # peer — a broken session that looks like a network outage.
+            raise RuntimeError(T("identity_unlock_failed"))
         self.network = NetworkThread(account, identity_secret=private_material)
         self.network.status_changed.connect(self._on_status)
         self.network.peer_found.connect(self._on_peer)
@@ -1051,6 +1064,9 @@ class MainHub(QWidget):
         self.network.error.connect(self._on_network_error)
         self.network.ready.connect(self._on_ready)
         self.network.nid_lookup.connect(self._on_nid_lookup)
+        # If shutdown ran out of patience, the window waits hidden-free and
+        # closes itself the moment the thread really stops.
+        self.network.finished.connect(self._on_network_finished)
 
         # Services (submit bound after thread starts; use network.submit)
         self.t2t_svc = T2TService(
@@ -1544,29 +1560,44 @@ class MainHub(QWidget):
         except Exception:
             logger.exception("bay on_envelope failed")
 
+    def _on_network_finished(self) -> None:
+        """Finish a close that had to wait for the network thread."""
+        if self._closing:
+            self.close()
+
     def closeEvent(self, event) -> None:
         # Settings that only apply on Save would otherwise vanish with the
         # window that holds them.  Cancel must leave the hub running, so this
-        # check comes before anything is flushed or stopped.
-        if not confirm_unsaved(
-            getattr(self.settings, "unsaved", None),
-            getattr(self.profile_settings, "unsaved", None),
-            getattr(self.network_tab, "unsaved", None),
-        ):
+        # check comes before anything is flushed or stopped.  Once the prompt
+        # was answered, a second close request must not ask again.
+        if not self._closing:
+            if not confirm_unsaved(
+                getattr(self.settings, "unsaved", None),
+                getattr(self.profile_settings, "unsaved", None),
+                getattr(self.network_tab, "unsaved", None),
+            ):
+                event.ignore()
+                return
+            self._closing = True
+            # A queued draft command cannot survive the thread stop, and a tray
+            # icon outlives the window if we do not hide it here.
+            try:
+                self.t2t_view.flush_draft()
+            except Exception:
+                logger.debug("draft flush failed", exc_info=True)
+            try:
+                self.servers_view.flush_drafts()
+            except Exception:
+                logger.debug("room draft flush failed", exc_info=True)
+            if getattr(self, "_tray", None) is not None:
+                self._tray.hide()
+            self.network.stop_network()
+        # Destroying a running QThread aborts the process.  If the node is
+        # still closing a socket or a relay, keep the window alive and let the
+        # ``finished`` signal call us back; QThread.wait() is not allowed to
+        # block the GUI forever.
+        if self.network.isRunning() and not self.network.wait(3000):
+            logger.info("network thread is still stopping; waiting for it")
             event.ignore()
             return
-        # A queued draft command cannot survive the thread stop, and a tray
-        # icon outlives the window if we do not hide it here.
-        try:
-            self.t2t_view.flush_draft()
-        except Exception:
-            logger.debug("draft flush failed", exc_info=True)
-        try:
-            self.servers_view.flush_drafts()
-        except Exception:
-            logger.debug("room draft flush failed", exc_info=True)
-        if getattr(self, "_tray", None) is not None:
-            self._tray.hide()
-        self.network.stop_network()
-        self.network.wait(3000)
         super().closeEvent(event)

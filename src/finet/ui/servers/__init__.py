@@ -607,7 +607,7 @@ class VoiceDialog(QDialog):
             fill_audio_combo(combo, kind, current)
             self._device_shown[kind] = selected_device(combo)
 
-    def _save_device(self, kind: str) -> None:
+    def _save_device(self, kind: str) -> bool:
         """Remember the picked device on the account for every future session."""
         combo = {
             "input": self.input_device,
@@ -623,13 +623,16 @@ class VoiceDialog(QDialog):
             self.devices_unsaved.rebaseline(combo)
         except Exception as exc:  # noqa: BLE001 - keep the choice live regardless
             logger.warning("could not persist the %s device: %s", kind, exc)
+            self._set_info("device_save_failed", error=str(exc))
+            return False
         label = combo.currentText()
         self._set_info("device_saved", device=label)
         for button in (self.btn_default_in, self.btn_default_out, self.btn_default_cam):
             button.setEnabled(False)
             QTimer.singleShot(1200, lambda b=button: b.setEnabled(True))
+        return True
 
-    def _save_all_devices(self) -> None:
+    def _save_all_devices(self) -> bool:
         """Persist the pickers the user moved: one account write each.
 
         The comparison is against what the picker was filled with, not against
@@ -638,6 +641,7 @@ class VoiceDialog(QDialog):
         answers shows nothing at all — saving either of those would erase a pin
         nobody touched.
         """
+        saved = True
         for kind, combo in (
             ("input", self.input_device),
             ("output", self.output_device),
@@ -646,7 +650,8 @@ class VoiceDialog(QDialog):
             if kind not in self._device_shown:
                 continue
             if selected_device(combo) != self._device_shown[kind]:
-                self._save_device(kind)
+                saved = self._save_device(kind) and saved
+        return saved
 
     @staticmethod
     def _device_id(combo: QComboBox):
@@ -4010,7 +4015,7 @@ class AdminPanel(QDialog):
             return
         super().closeEvent(a0)
 
-    def _save(self) -> None:
+    def _save(self) -> bool:
         updates = {
             "name": self.name_edit.text().strip(),
             "max_msg_len": self.msg_limit.value(),
@@ -4032,9 +4037,10 @@ class AdminPanel(QDialog):
         notices = self.svc.apply_admin(updates, server_id=self.sid)
         if not notices:
             QMessageBox.warning(self, T("msg_err"), T("admin_apply_failed"))
-            return
+            return False
         self.unsaved.set_saved()
         self.accept()
+        return True
 
 
 class ServersView(QWidget):

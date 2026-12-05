@@ -147,7 +147,9 @@ def test_signals_line_up_both_ways() -> None:
     thread_text = open(THREAD, encoding="utf-8").read()
     declared = declared_signals(thread_text)
     connected = connected_signals()
-    missing = sorted(connected - declared)
+    # ``finished`` is QThread's own signal, not one declared in the class; the
+    # hub uses it to close a window that had to wait for a slow shutdown.
+    missing = sorted(connected - declared - {"finished"})
     check("every signal the UI connects exists on the thread",
           not missing, ", ".join(missing[:6]))
     unheard = sorted(declared - connected)
