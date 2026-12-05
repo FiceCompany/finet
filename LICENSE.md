@@ -45,8 +45,9 @@ PARTE I. RUSO (versión autoritativa)
 1.6. «Изменённая версия» — Программа, в которую внесены правки, патчи,
 дополнительный код, реклама или посторонние компоненты, а также переименованная
 или ребрендированная версия.
-1.7. «Официальный репозиторий» — репозиторий, который Автор публично указал как
-официальный источник Программы.
+1.7. «Официальный репозиторий» — репозиторий и официальные каналы
+распространения (официальный сайт и Telegram-канал Автора), которые Автор
+публично указал как официальный источник Программы.
 2. Предоставляемые права
 2.1. Лицензия простая (неисключительная), безвозмездная, непередаваемая,
 действует на территории всех стран мира и предоставляется на срок до прекращения
@@ -77,7 +78,8 @@ Fice Company способом, вводящим в заблуждение о п�
 статусе Программы.
 3.7. Передавать настоящую лицензию или права по ней третьим лицам.
 4. Официальный репозиторий и GitHub
-4.1. Единственное разрешённое место публикации Программы — Официальный репозиторий.
+4.1. Единственное разрешённое место публикации Программы — Официальный
+репозиторий, включая официальные каналы распространения.
 4.2. Публикация в Официальном репозитории не даёт права размещать копию где-либо ещё.
 4.3. Публичный репозиторий работает по правилам GitHub: GitHub вправе показывать код
 и разрешать создание форков в рамках своего сервиса. Настоящая лицензия не даёт
@@ -144,8 +146,9 @@ cloud storage, torrent trackers, pirate mirrors, app stores and package managers
 well as granting access to the repository or a build.
 1.6. "Modified version" means the Program with edits, patches, additional code,
 advertising or third-party components, and any renamed or rebranded version.
-1.7. "Official repository" means the repository that the Author publicly designates
-as the official source of the Program.
+1.7. "Official repository" means the repository and official distribution channels
+(the Author's official website and Telegram channel) that the Author publicly
+designates as the official source of the Program.
 2. Rights granted
 2.1. This license is simple (non-exclusive), royalty-free, non-transferable, valid
 worldwide and granted until termination under Section 5. The fee is 0 (zero).
@@ -173,7 +176,8 @@ license text or the link to the Official repository.
 a way that misleads about the origin or official status of the Program.
 3.7. Transfer this license or the rights under it to third parties.
 4. Official repository and GitHub
-4.1. The only permitted place to publish the Program is the Official repository.
+4.1. The only permitted place to publish the Program is the Official repository,
+including the official distribution channels.
 4.2. Publishing in the Official repository does not grant the right to post a copy
 anywhere else.
 4.3. A public repository operates under GitHub rules: GitHub may display the code and
@@ -240,8 +244,9 @@ repositorio o a una compilación.
 1.6. «Versión modificada» significa el Programa con ediciones, parches, código
 adicional, publicidad o componentes de terceros, y cualquier versión renombrada o
 con otra marca.
-1.7. «Repositorio oficial» significa el repositorio que el Autor designa públicamente
-como fuente oficial del Programa.
+1.7. «Repositorio oficial» significa el repositorio y los canales oficiales de
+distribución (el sitio web oficial y el canal de Telegram del Autor) que el
+Autor designa públicamente como fuente oficial del Programa.
 2. Derechos concedidos
 2.1. Esta licencia es simple (no exclusiva), gratuita, intransferible, válida en todo
 el mundo y concedida hasta su terminación conforme a la sección 5. La remuneración es
@@ -270,7 +275,8 @@ Fice Company de forma que induzca a error sobre el origen o el carácter oficial
 Programa.
 3.7. Transferir esta licencia o los derechos que de ella derivan a terceros.
 4. Repositorio oficial y GitHub
-4.1. El único lugar permitido para publicar el Programa es el Repositorio oficial.
+4.1. El único lugar permitido para publicar el Programa es el Repositorio oficial,
+incluidos los canales oficiales de distribución.
 4.2. Publicar en el Repositorio oficial no otorga el derecho de publicar una copia en
 ningún otro lugar.
 4.3. Un repositorio público funciona según las reglas de GitHub: GitHub puede mostrar

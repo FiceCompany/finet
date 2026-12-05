@@ -143,6 +143,19 @@ if not defined RENAME_OK (
     exit /b 1
 )
 
+REM Ship the user guide and the licence inside the signed payload, next to the
+REM executable the user actually launches.
+if exist "RELEASE_README.txt" copy /Y "RELEASE_README.txt" "%DIST%\README-RU.txt" >nul
+if exist "LICENSE.md" copy /Y "LICENSE.md" "%DIST%\LICENSE.md" >nul
+if not exist "%DIST%\README-RU.txt" (
+    echo [ERROR] Could not stage the user guide
+    exit /b 1
+)
+if not exist "%DIST%\LICENSE.md" (
+    echo [ERROR] Could not stage LICENSE.md
+    exit /b 1
+)
+
 REM Sign the immutable payload before the smoke test, so smoke also proves
 REM that the startup integrity check accepts this exact build.
 if exist "%DIST%\FiNet.manifest" del /Q "%DIST%\FiNet.manifest"

@@ -70,6 +70,26 @@ def test_pyproject_and_readme() -> None:
           "the README installs from this folder", "cd path not updated")
 
 
+def test_release_documents() -> None:
+    print("\n-- version: the release documents agree --")
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    release = (ROOT / "RELEASE_README.txt").read_text(encoding="utf-8")
+    licence = (ROOT / "LICENSE.md").read_text(encoding="utf-8")
+    check(f"Публичный релиз: {version.VERSION}" in release,
+          "the release notes name this version", release.splitlines()[1] if release else "")
+    check(f"Fi.Net Kennet (Module 3) {version.VERSION}" in release,
+          "the release notes carry the product name")
+    check("Fi.Net Source-Available License 1.0" in readme
+          and "Fi.Net Source-Available License 1.0" in licence,
+          "README and LICENSE name the same licence")
+    check("Официальные каналы" in readme and "Официальные каналы" in release,
+          "both user documents name the official channels")
+    for script in ("build.bat", "build_wss.bat"):
+        text = (ROOT / script).read_text(encoding="utf-8", errors="replace")
+        check("LICENSE.md" in text and "README-RU.txt" in text,
+              f"{script} ships the licence and the user guide")
+
+
 def test_no_stale_literals() -> None:
     print("\n-- version: no stale numbers left in the tree --")
     stale = {f"1.2.{n}" for n in range(0, 10)} - {version.VERSION}
@@ -115,6 +135,7 @@ def test_about_dialog_shows_it() -> None:
 def main() -> int:
     test_single_source()
     test_pyproject_and_readme()
+    test_release_documents()
     test_no_stale_literals()
     test_about_dialog_shows_it()
     print(f"\n{checks - failed}/{checks} checks passed")

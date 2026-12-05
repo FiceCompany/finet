@@ -25,8 +25,8 @@ MANIFEST_NAME = "FiNet.manifest"
 SIGNATURE_NAME = "FiNet.manifest.sig"
 SCHEMA = 1
 
-#: Raw 32-byte Ed25519 public key.  The private half lives in
-#: ``keys/manifest_signing.key`` and is never shipped.
+#: Raw 32-byte Ed25519 public key.  The private half lives outside the tree,
+#: in ``%USERPROFILE%\.finet\manifest_signing.key``, and is never shipped.
 PUBLIC_KEY_HEX = "b9b87b52f4c6614065a90b0d2106c39f6271238c6dc07e0016b7193b4fdd7708"
 
 #: State written by the running client, not part of the immutable payload.

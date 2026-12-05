@@ -186,6 +186,17 @@ if not exist "%SIGN_KEY%" (
     goto :fail
 )
 echo Подписываю манифест...
+REM Инструкция и лицензия лежат рядом с exe и входят в подписанный payload.
+if exist "RELEASE_README.txt" copy /Y "RELEASE_README.txt" "%DIST_DIR%\README-RU.txt" >nul
+if exist "LICENSE.md" copy /Y "LICENSE.md" "%DIST_DIR%\LICENSE.md" >nul
+if not exist "%DIST_DIR%\README-RU.txt" (
+    echo [ОШИБКА] Не удалось положить инструкцию в сборку.
+    goto :fail
+)
+if not exist "%DIST_DIR%\LICENSE.md" (
+    echo [ОШИБКА] Не удалось положить LICENSE.md в сборку.
+    goto :fail
+)
 if exist "%DIST_DIR%\FiNet.manifest" del /Q "%DIST_DIR%\FiNet.manifest"
 if exist "%DIST_DIR%\FiNet.manifest.sig" del /Q "%DIST_DIR%\FiNet.manifest.sig"
 "%PYTHON%" tools\sign_release.py "%DIST_DIR%" --key "%SIGN_KEY%"
@@ -234,15 +245,14 @@ if errorlevel 1 (
     goto :fail
 )
 
-REM Инструкция для пользователя кладётся рядом с папкой релиза.
-if exist "RELEASE_README.txt" copy /Y "RELEASE_README.txt" "%RELEASE_DIR%\ЧИТАЙ_МЕНЯ.txt" >nul
-if exist "%RELEASE_DIR%\ЧИТАЙ_МЕНЯ.txt" echo   %RELEASE_DIR%\ЧИТАЙ_МЕНЯ.txt
+REM Инструкция и лицензия уже лежат внутри FiNet.dist (рядом с exe), поэтому
+REM отдельная копия в корне релиза не нужна.
 
 if defined MAKEZIP (
-    set "ZIP=%RELEASE_DIR%\FiNet-1.3-WSS-win64.zip"
+    set "ZIP=%RELEASE_DIR%\FiNet-1.3.0-FSS-win64.zip"
     echo Упаковываю в zip...
     if exist "!ZIP!" del "!ZIP!"
-    powershell -NoProfile -Command "Compress-Archive -Path '%RELEASE_DIR%\FiNet.dist\*' -DestinationPath '!ZIP!' -Force"
+    powershell -NoProfile -Command "Compress-Archive -Path '%RELEASE_DIR%\FiNet.dist' -DestinationPath '!ZIP!' -Force"
     if errorlevel 1 (
         echo [ПРЕДУПРЕЖДЕНИЕ] zip не создан, но релиз готов.
     ) else (
