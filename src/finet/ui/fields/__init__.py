@@ -35,6 +35,7 @@ from PyQt6.QtWidgets import (
 from finet.network.protocols import field as field_proto
 from finet.services.field_service import FIELD_CREATE_COOLDOWN, FieldCooldownError, FieldService
 from finet.ui import dsstyle
+from finet.ui.export_viewer import open_fijson_viewer
 from finet.ui.i18n import T
 from finet.ui.network_scope import network_badge
 
@@ -268,12 +269,15 @@ class FieldsView(QWidget):
         self.btn_open.clicked.connect(self._open_selected)
         self.btn_leave = QPushButton(T("fields_leave"))
         self.btn_leave.clicked.connect(self._leave_selected)
+        self.btn_open_export = QPushButton(T("fijson_open"))
+        self.btn_open_export.clicked.connect(lambda: open_fijson_viewer(self))
         self.status = QLabel("")
         self.status.setStyleSheet(f"color:{FIELD_MUTED};")
         tools.addWidget(self.btn_refresh)
         tools.addWidget(self.btn_join)
         tools.addWidget(self.btn_open)
         tools.addWidget(self.btn_leave)
+        tools.addWidget(self.btn_open_export)
         tools.addWidget(self.status, 1)
         root.addLayout(tools)
 
@@ -648,6 +652,7 @@ class FieldsView(QWidget):
         self.btn_join.setText(T("fields_join"))
         self.btn_open.setText(T("fields_open"))
         self.btn_leave.setText(T("fields_leave"))
+        self.btn_open_export.setText(T("fijson_open"))
         self.lbl_fields.setText(T("fields_title"))
         if self._cd_unknown:
             self.cooldown_label.setText(T("fields_cooldown_unknown"))

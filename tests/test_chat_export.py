@@ -25,9 +25,10 @@ from finet.core import chat_export  # noqa: E402
 RESULTS: list[tuple[bool, str]] = []
 
 
-def check(name: str, ok: bool) -> None:
+def check(name: str, ok: bool, detail: str = "") -> None:
     RESULTS.append((bool(ok), name))
-    print(("  [ok] " if ok else "  [FAIL] ") + name)
+    suffix = f" ({detail})" if detail else ""
+    print(("  [ok] " if ok else "  [FAIL] ") + name + suffix)
 
 
 ROOM = {
@@ -94,8 +95,33 @@ def test_json_roundtrip() -> None:
         path = chat_export.write_json(Path(tmp) / "chats.json", payload)
         loaded = json.loads(path.read_text(encoding="utf-8"))
         check("json keeps readable Russian text", "Тестовый сервер" in path.read_text(encoding="utf-8"))
+        reopened = chat_export.read_export(path)
+        check("the shared reader opens a plain export",
+              reopened["message_count"] == loaded["message_count"] == 2)
+        foreign = Path(tmp) / "foreign.json"
+        foreign.write_text('{"format": "not-finet"}', encoding="utf-8")
+        try:
+            chat_export.read_export(foreign)
+            check("the shared reader rejects a foreign JSON file", False)
+        except ValueError as exc:
+            check("the shared reader rejects a foreign JSON file",
+                  str(exc) == "bad-payload")
+        broken = Path(tmp) / "broken.json"
+        broken.write_text("{", encoding="utf-8")
+        try:
+            chat_export.read_export(broken)
+            check("the shared reader rejects broken JSON", False)
+        except ValueError as exc:
+            check("the shared reader rejects broken JSON",
+                  str(exc) == "bad-envelope")
     check("json re-reads", loaded["message_count"] == 2)
     check("default name is safe", ".." not in chat_export.default_export_name({"name": "..\\x"}))
+    transcript = chat_export.transcript_text(payload)
+    check("the transcript names the room", "Тестовый сервер" in transcript)
+    check("the transcript lists messages",
+          "second" in transcript and "notice_x" in transcript)
+    check("the transcript names an attachment",
+          "photo.png" in transcript and "12 B" in transcript)
 
 
 def test_fijson_roundtrip() -> None:
@@ -108,6 +134,15 @@ def test_fijson_roundtrip() -> None:
         check("plaintext body is not in the file", "second" not in raw)
         opened = chat_export.read_fijson(path, "correct horse")
         check("the right password opens it", opened["message_count"] == 2)
+        reopened = chat_export.read_export(path, "correct horse")
+        check("the shared reader opens a sealed export",
+              reopened["message_count"] == 2)
+        try:
+            chat_export.read_export(path, "wrong")
+            check("the shared reader refuses a wrong password", False)
+        except ValueError as exc:
+            check("the shared reader refuses a wrong password",
+                  str(exc) == "bad-password")
         try:
             chat_export.read_fijson(path, "wrong")
             check("the wrong password is rejected", False)
@@ -134,6 +169,50 @@ def test_fijson_roundtrip() -> None:
             check("tampered ciphertext is rejected", False)
         except ValueError:
             check("tampered ciphertext is rejected", True)
+
+
+def test_viewer() -> None:
+    print("\n-- export viewer --")
+    try:
+        from PyQt6.QtWidgets import QApplication
+    except ImportError:
+        print("  [skip] PyQt6 is not installed")
+        return
+    app = QApplication.instance() or QApplication([])
+    from finet.ui.export_viewer import FijsonViewerDialog
+
+    payload = chat_export.build_export(ROOM, HISTORY, exported_at=1700000200)
+    with tempfile.TemporaryDirectory() as tmp:
+        sealed = chat_export.write_fijson(
+            Path(tmp) / "chats.fijson", payload, "correct horse"
+        )
+        dialog = FijsonViewerDialog(path=str(sealed), password="correct horse")
+        try:
+            text = dialog.view.toPlainText()
+            check("the viewer opens a sealed file with its password",
+                  "second" in text and "notice_x" in text)
+            check("the viewer names the room and count",
+                  "Тестовый сервер" in dialog.meta.text()
+                  and "2" in dialog.meta.text(),
+                  dialog.meta.text())
+            check("the opened export can be saved as plain JSON",
+                  dialog.btn_save.isEnabled())
+            check("the viewer window is titled after the room",
+                  "Тестовый сервер" in dialog.windowTitle())
+        finally:
+            dialog.close()
+            dialog.deleteLater()
+            app.processEvents()
+
+        plain = chat_export.write_json(Path(tmp) / "chats.json", payload)
+        plain_dialog = FijsonViewerDialog(path=str(plain))
+        try:
+            check("the viewer opens a plain export without a password",
+                  "second" in plain_dialog.view.toPlainText())
+        finally:
+            plain_dialog.close()
+            plain_dialog.deleteLater()
+            app.processEvents()
 
 
 def test_admin_buttons() -> None:
@@ -164,6 +243,7 @@ def main() -> int:
     test_plain_payload()
     test_json_roundtrip()
     test_fijson_roundtrip()
+    test_viewer()
     test_admin_buttons()
 
     failed = [name for ok, name in RESULTS if not ok]

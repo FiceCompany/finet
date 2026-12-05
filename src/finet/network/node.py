@@ -4287,22 +4287,20 @@ class FinetNode:
             # must refresh their membership silently, not look like a second
             # arrival every time a flaky link re-establishes.
             if not already_member:
-                notice = {
-                    "action": "msg",
-                    "protocol": PROTOCOL_SERVER,
-                    "payload": {
-                        "server_id": server_id,
-                        "kind": "system",
-                        "body": "",
-                        "notice": {
-                            "key": "notice_member_joined",
-                            "args": {"name": (conn.profile or {}).get("name") or "peer"},
+                name = (conn.profile or {}).get("name") or "peer"
+                if srv.get("field"):
+                    people = self._room_people(server_id)
+                    notice = {
+                        "key": "notice_actions_join",
+                        "args": {
+                            "name": name,
+                            "total": len(people),
+                            "names": srv_proto.compact_names(list(people.values())),
                         },
-                        "sender": "system",
-                        "id": str(uuid.uuid4()),
-                    },
-                }
-                await self.relay_server(server_id, notice)
+                    }
+                else:
+                    notice = {"key": "notice_member_joined", "args": {"name": name}}
+                await self._announce_room(server_id, notice)
             return
 
         if action in ("msg", "file", "admin", "board_op", "voice", "signal", "file_chunk", "channel") and server_id in self.hosted_servers:
@@ -4343,12 +4341,9 @@ class FinetNode:
                 notice = notice or {"key": "notice_channel_added", "args": {}}
                 await self.relay_server(server_id, srv_proto.make_server_packet(
                     "admin",
-                    {"server_id": server_id, "config": cfg, "notices": [notice], "name": srv.get("name")},
+                    {"server_id": server_id, "config": cfg, "name": srv.get("name")},
                 ))
-                sys_pkt = srv_proto.system_message(notice=notice)
-                sys_pkt["payload"]["server_id"] = server_id
-                await self.relay_server(server_id, sys_pkt)
-                srv_proto.append_history(srv, sys_pkt["payload"])
+                await self._announce_room(server_id, notice)
                 return True
             if action == "msg":
                 body = payload.get("body", "")
@@ -4364,15 +4359,10 @@ class FinetNode:
                     chan = str(payload.get("chan") or "")
                     payload["chan"] = chan if chan in text_ids else srv_proto.default_text_channel(cfg)
                     if payload["chan"] == srv_proto.ACTIONS_CHANNEL:
-                        if not cfg.get("actions_enabled", True):
-                            return True
-                        if cfg.get("actions_admin_only", False):
-                            creator_nid = str(
-                                ((srv.get("field") or {}).get("creator") or {}).get("nid")
-                                or ""
-                            )
-                            if not creator_nid or profile.get("nid") != creator_nid:
-                                return True
+                        # #Actions is the host's delivery/action log now.  No
+                        # member may post there, and that includes the creator:
+                        # the only writer is the host itself.
+                        return True
                 attachment = payload.get("attachment")
                 if attachment:
                     if not isinstance(attachment, dict) or not self._upload_allowed(cfg, attachment):
@@ -4473,6 +4463,11 @@ class FinetNode:
                 if not self._apply_hosted_board_packet(conn, server_id, payload):
                     return True
             await self.relay_server(server_id, pkt, exclude={conn.peer_id})
+            if action == "msg" and str(payload.get("kind") or "") == "system":
+                # ``relay_server`` already handed the host its own copy of a
+                # system line; letting ``_dispatch`` deliver it again would show
+                # and store the same notice twice.
+                return True
 
     def _apply_hosted_board_packet(self, conn: PeerConnection, server_id: str, payload: Dict[str, Any]) -> bool:
         srv = self.hosted_servers.get(server_id)
@@ -5037,6 +5032,8 @@ class FinetNode:
         self, server_id: str, pkt: Dict[str, Any], exclude: Optional[Set[str]] = None
     ) -> None:
         exclude = exclude or set()
+        original = pkt.get("payload") if isinstance(pkt.get("payload"), dict) else {}
+        plain_pkt = pkt
         pkt = self._seal_server_packet(server_id, pkt)
         if pkt.get("action") == "voice" and server_id in self.hosted_servers:
             payload = pkt.get("payload") or {}
@@ -5051,11 +5048,154 @@ class FinetNode:
             for pid in list(members)
             if pid not in exclude and self.peers.get(pid)
         ]
+        delivered: Set[str] = set()
         if targets:
             # Fan out concurrently.  Sequential awaits let one stalled viewer
             # block every other member (and the heartbeat behind it), which
             # tripped the 65 s read timeout and kicked healthy peers in waves.
-            await asyncio.gather(*(peer.send(pkt) for peer in targets), return_exceptions=True)
+            results = await asyncio.gather(
+                *(peer.send(pkt) for peer in targets), return_exceptions=True
+            )
+            for peer, result in zip(targets, results):
+                if result is True:
+                    delivered.add(peer.peer_id)
+        if plain_pkt.get("action") == "msg":
+            if str(original.get("kind") or "") == "system":
+                self._deliver_room_system(server_id, plain_pkt)
+            await self._log_room_delivery(server_id, original, delivered)
+
+    def _deliver_room_system(self, server_id: str, pkt: Dict[str, Any]) -> None:
+        """Show a host-written system line in the host's own window.
+
+        A relay has no inbound copy of itself: the fan-out reaches members only,
+        so the host used to miss its own notices unless it reopened the room.
+        The callback is also what stores the line; the fallback keeps a node
+        without a UI (tests, headless use) from losing it.
+        """
+        srv = self.hosted_servers.get(server_id)
+        if not srv:
+            return
+        if self.on_packet:
+            try:
+                self.on_packet(self.peer_id, pkt)
+                return
+            except Exception:
+                logger.debug("room system callback failed", exc_info=True)
+        srv_proto.append_history(srv, pkt.get("payload") or {})
+
+    def _room_people(self, server_id: str) -> Dict[str, str]:
+        """nID -> display name for the host and every joined member."""
+        people: Dict[str, str] = {}
+
+        def add(nid: Any, name: Any) -> None:
+            key = str(nid or "").strip()
+            if not key:
+                return
+            label = " ".join(str(name or key).split())[:80] or key
+            people.setdefault(key, label)
+
+        add(getattr(self.account, "nid", ""), getattr(self.account, "name", ""))
+        profiles = self.server_member_profiles.get(server_id) or {}
+        for peer_id in self.server_members.get(server_id, set()):
+            profile = profiles.get(peer_id) or {}
+            add(profile.get("nid") or peer_id, profile.get("name") or peer_id)
+        for peer_id, profile in profiles.items():
+            add(profile.get("nid") or peer_id, profile.get("name") or peer_id)
+        return people
+
+    async def _log_room_delivery(
+        self, server_id: str, payload: Dict[str, Any], delivered: Set[str]
+    ) -> None:
+        """Write one delivery line to a Field's read-only ``#Actions`` log.
+
+        The host is the only machine that sees the whole fan-out, so it is the
+        only one that can say truthfully how many members received a line.  The
+        note is a normal system message: clients persist it with the room
+        history and render it in the log instead of a chat channel.
+        """
+        srv = self.hosted_servers.get(server_id)
+        if not srv or not srv.get("field"):
+            return
+        if str(payload.get("kind") or "") == "system":
+            return
+        if str(payload.get("chan") or "") == srv_proto.ACTIONS_CHANNEL:
+            return
+        cfg = srv.get("config") or {}
+        if not cfg.get("actions_enabled", True):
+            return
+        sender_nid = str(payload.get("sender_nid") or "")
+        sender_name = " ".join(str(payload.get("sender") or "?").split()) or "?"
+        people = self._room_people(server_id)
+        if sender_nid:
+            people.setdefault(sender_nid, sender_name)
+        if len(people) < 2:
+            # A solo room has no delivery to report; logging every line would
+            # turn the audit log into a duplicate of the chat.
+            return
+        profiles = self.server_member_profiles.get(server_id) or {}
+        delivered_ids = {str(getattr(self.account, "nid", "") or "")}
+        if sender_nid:
+            delivered_ids.add(sender_nid)
+        for peer_id in delivered:
+            profile = profiles.get(peer_id) or {}
+            delivered_ids.add(str(profile.get("nid") or peer_id))
+        delivered_ids.discard("")
+        delivered_names = [
+            name for nid, name in people.items() if nid in delivered_ids
+        ]
+        failed_names = [
+            name for nid, name in people.items() if nid not in delivered_ids
+        ]
+        args: Dict[str, Any] = {
+            "sender": sender_name,
+            "delivered": len(delivered_names),
+            "total": len(people),
+            "names": srv_proto.compact_names(delivered_names),
+            "failed": srv_proto.compact_names(failed_names),
+        }
+        channel_id = str(payload.get("chan") or "")
+        channel = srv_proto.channel_by_id(cfg, channel_id) or {}
+        label = str(channel.get("name") or "")
+        if label:
+            args["channel"] = label
+        else:
+            args["channel_key"] = "chan_general"
+        key = (
+            "notice_actions_delivery_all"
+            if not failed_names
+            else "notice_actions_delivery_partial"
+        )
+        await self._emit_room_action(server_id, {"key": key, "args": args})
+
+    async def _emit_room_action(self, server_id: str, notice: Dict[str, Any]) -> None:
+        """Append one host-authored system line to the Field's ``#Actions``."""
+        srv = self.hosted_servers.get(server_id)
+        if not srv or not srv.get("field"):
+            return
+        cfg = srv.get("config") or {}
+        if not cfg.get("actions_enabled", True):
+            return
+        pkt = srv_proto.actions_packet(notice, server_id)
+        # ``relay_server`` hands system lines to the host's own window and
+        # storage as well as to the members, so one path keeps the log complete.
+        await self.relay_server(server_id, pkt)
+
+    async def _announce_room(self, server_id: str, notice: Dict[str, Any]) -> None:
+        """Route a room system line to ``#Actions`` or to the general chat.
+
+        Servers have no audit channel, and a Field whose creator switched the
+        log off still needs to show the event, so both fall back to a normal
+        system message in the room.
+        """
+        srv = self.hosted_servers.get(server_id)
+        if srv and srv.get("field"):
+            cfg = srv.get("config") or {}
+            if cfg.get("actions_enabled", True):
+                await self._emit_room_action(server_id, notice)
+                return
+        pkt = srv_proto.system_message(notice=notice)
+        pkt["payload"]["server_id"] = server_id
+        await self.relay_server(server_id, pkt)
 
     def _on_bayevery_envelope(self, envelope: Dict[str, Any]) -> None:
         if self.on_packet:
@@ -5547,24 +5687,21 @@ class FinetNode:
                 except Exception as exc:
                     logger.debug("Screen cleanup for %s failed: %s", nid, exc)
             await self._broadcast_member_snapshot(server_id)
-            notice = {
-                "action": "msg",
-                "protocol": PROTOCOL_SERVER,
-                "payload": {
-                    "server_id": server_id,
-                    "kind": "system",
-                    "body": "",
-                    "notice": {
-                        "key": "notice_member_left",
-                        "args": {"name": (conn.profile or {}).get("name") or "peer"},
+            name = (conn.profile or {}).get("name") or "peer"
+            srv = self.hosted_servers.get(server_id) or {}
+            if srv.get("field"):
+                people = self._room_people(server_id)
+                notice = {
+                    "key": "notice_actions_leave",
+                    "args": {
+                        "name": name,
+                        "total": len(people),
+                        "names": srv_proto.compact_names(list(people.values())),
                     },
-                    "sender": "system",
-                    "id": str(uuid.uuid4()),
-                },
-            }
-            await self.relay_server(server_id, notice)
-            if self.on_packet:
-                self.on_packet(self.peer_id, notice)
+                }
+            else:
+                notice = {"key": "notice_member_left", "args": {"name": name}}
+            await self._announce_room(server_id, notice)
 
     async def connect_to_peer(self, host: str, port: int) -> bool:
         """Подключиться к пиру по адресу host:port"""

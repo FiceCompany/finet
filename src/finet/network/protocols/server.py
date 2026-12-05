@@ -494,10 +494,47 @@ def system_message(text: str = "", notice: Optional[Dict[str, Any]] = None) -> D
     the host cannot know the reader's language.  Plain ``text`` stays supported
     for callers with a literal line and for history written before notices.
     """
-    payload: Dict[str, Any] = {"kind": "system", "body": text, "sender": "system", "id": str(uuid.uuid4())}
+    payload: Dict[str, Any] = {
+        "kind": "system",
+        "body": text,
+        "sender": "system",
+        "id": str(uuid.uuid4()),
+        "ts": time.time(),
+    }
     if notice:
         payload["notice"] = dict(notice)
     return make_server_packet("msg", payload)
+
+
+def actions_packet(notice: Dict[str, Any], server_id: str = "") -> Dict[str, Any]:
+    """A system line that belongs to a Field's read-only ``#Actions`` log."""
+    pkt = system_message(notice=notice)
+    payload = pkt["payload"]
+    payload["chan"] = ACTIONS_CHANNEL
+    if server_id:
+        payload["server_id"] = str(server_id)
+    return pkt
+
+
+#: How many participant names one delivery line lists before it is shortened.
+ACTIONS_NAME_LIMIT = 12
+
+
+def compact_names(names: Any, limit: int = ACTIONS_NAME_LIMIT) -> str:
+    """Join participant names for one audit line, without duplicates.
+
+    A busy room can have more members than a transcript line can comfortably
+    hold; the trailing ``+N`` keeps the count honest instead of silently
+    dropping the rest.
+    """
+    seen: List[str] = []
+    for value in names or []:
+        text = " ".join(str(value or "").split())
+        if text and text not in seen:
+            seen.append(text)
+    if len(seen) > int(limit):
+        return ", ".join(seen[: int(limit)]) + f" +{len(seen) - int(limit)}"
+    return ", ".join(seen)
 
 
 def strip_attachment_data(payload: Dict[str, Any]) -> Dict[str, Any]:

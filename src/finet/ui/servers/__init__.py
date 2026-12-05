@@ -82,6 +82,7 @@ from finet.ui.devices import (
     save_default_device,
     selected_device,
 )
+from finet.ui.export_viewer import open_fijson_viewer
 from finet.ui.gif_picker import GifFetcher, GifPickerDialog
 from finet.ui import dsstyle
 from finet.ui.composer import Composer
@@ -1560,6 +1561,15 @@ class ServerWindow(QDialog):
             btn.setText(T(key))
         layout.addWidget(self.composer)
 
+        # #Actions is a host-written log, not a chat.  The composer is replaced
+        # by this line while that channel is selected, so there is no input to
+        # type in and no attach button to press.
+        self.actions_readonly = QLabel(T("actions_readonly_hint"))
+        self.actions_readonly.setWordWrap(True)
+        self.actions_readonly.setStyleSheet("color:#8b8f98; padding:8px 10px;")
+        self.actions_readonly.setVisible(False)
+        layout.addWidget(self.actions_readonly)
+
         # ── upload progress ─────────────────────────────────────────────────
         # Files can now be arbitrarily large, so a send can take minutes.  A
         # chat that shows nothing looks frozen, which is indistinguishable from
@@ -1634,6 +1644,7 @@ class ServerWindow(QDialog):
         self.btn_gif.setText(T("gif"))
         self.composer.retranslate()
         self.input.setPlaceholderText(T("chat_placeholder"))
+        self.actions_readonly.setText(T("actions_readonly_hint"))
         # The voice button reads "join" or "leave" depending on the session.
         self.btn_voice.setText(T("voice_leave") if self._voice_joined else T("voice_join"))
         self._update_voice_bar()
@@ -1929,6 +1940,7 @@ class ServerWindow(QDialog):
         # be on screen from the first paint — hiding it until the user has
         # already joined made the ГЧ look absent from the room.
         self._update_voice_bar()
+        self._sync_actions_mode()
 
     def _msg_channel(self, payload: dict) -> str:
         if not self._is_field:
@@ -1956,6 +1968,20 @@ class ServerWindow(QDialog):
         self._chan_sig = None
         self._rerender_chat()
         self._refresh_channels()
+
+    def _actions_open(self) -> bool:
+        return bool(self._is_field and self._channel == srv_proto.ACTIONS_CHANNEL)
+
+    def _sync_actions_mode(self) -> None:
+        """Swap the composer for the read-only note on the #Actions channel."""
+        readonly = self._actions_open()
+        self.composer.setVisible(not readonly)
+        self.actions_readonly.setVisible(readonly)
+        if readonly:
+            self.input.clear()
+            if self._pending_attach:
+                self._pending_attach = None
+                self._reset_attach_buttons()
 
     def _on_voice_channel_clicked(self, item: QListWidgetItem) -> None:
         cid = str(item.data(Qt.ItemDataRole.UserRole) or "")
@@ -3174,6 +3200,8 @@ class ServerWindow(QDialog):
             tile.deleteLater()
 
     def _send(self) -> None:
+        if self._actions_open():
+            return
         text = self.input.text().strip()
         if not text and not self._pending_attach:
             return
@@ -3201,6 +3229,8 @@ class ServerWindow(QDialog):
         """
         raw_bytes = None
         file_path = None
+        if self._actions_open():
+            return False
         if isinstance(attachment, dict):
             attachment = dict(attachment)
             raw_bytes = attachment.pop("raw_bytes", None)
@@ -4222,6 +4252,8 @@ class ServersView(QWidget):
         self.servers.itemDoubleClicked.connect(self._open_selected)
         self.btn_open = QPushButton(T("open_selected"))
         self.btn_open.clicked.connect(self._open_selected)
+        self.btn_open_export = QPushButton(T("fijson_open"))
+        self.btn_open_export.clicked.connect(lambda: open_fijson_viewer(self))
 
         self.lbl_servers = QLabel(T("servers_title"))
         self.lbl_servers.setObjectName("dsCategory")
@@ -4232,7 +4264,10 @@ class ServersView(QWidget):
         root.addLayout(join_row)
         root.addWidget(self.lbl_servers)
         root.addWidget(self.servers, 1)
-        root.addWidget(self.btn_open)
+        open_row = QHBoxLayout()
+        open_row.addWidget(self.btn_open, 1)
+        open_row.addWidget(self.btn_open_export, 1)
+        root.addLayout(open_row)
 
         root.addWidget(self.lbl_public)
         self.public_servers = QListWidget()
@@ -4277,6 +4312,7 @@ class ServersView(QWidget):
         self.join_host.setPlaceholderText(T("fms_host_placeholder"))
         self.btn_join.setText(T("join_server"))
         self.btn_open.setText(T("open_selected"))
+        self.btn_open_export.setText(T("fijson_open"))
         self.lbl_servers.setText(T("servers_title"))
         self.lbl_public.setText(T("public_servers_title"))
         self.btn_refresh_public.setText(T("refresh"))

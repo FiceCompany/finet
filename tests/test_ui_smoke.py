@@ -128,6 +128,10 @@ def test_main_hub_constructs() -> None:
         check("it has a password for the child views", bool(hub.password))
         check("the settings tab built", hub.settings is not None)
         check("the servers view built", hub.servers_view is not None)
+        check("the servers tab offers opening an export",
+              hub.servers_view.btn_open_export is not None)
+        check("the Fields tab offers opening an export",
+              hub.fields_view.btn_open_export is not None)
         check("the servers view got the password",
               getattr(hub.servers_view, "password", None) == "pw",
               repr(getattr(hub.servers_view, "password", None)))
@@ -518,6 +522,20 @@ def test_server_window_dialogs_open() -> None:
     from PyQt6.QtWidgets import QListWidgetItem as _QListWidgetItem
 
     from finet.ui import servers as servers_ui
+    from finet.ui.export_viewer import FijsonViewerDialog
+
+    raised = ""
+    viewer = None
+    try:
+        viewer = FijsonViewerDialog()
+        viewer.close()
+    except Exception as exc:  # noqa: BLE001
+        raised = f"{type(exc).__name__}: {exc}"
+    finally:
+        if viewer is not None:
+            viewer.deleteLater()
+            _app().processEvents()
+    check("the export viewer builds without raising", raised == "", raised)
 
     opened_profiles: list = []
 

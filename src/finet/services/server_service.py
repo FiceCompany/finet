@@ -504,6 +504,21 @@ class ServerService:
             }
         )
 
+    def _room_notice_packet(self, sid: str, notice: Dict[str, Any]) -> Dict[str, Any]:
+        """A system line in the place this room keeps system lines.
+
+        A Field's ``#Actions`` is the audit log, so its notices go there while
+        the channel is on.  If the creator has just switched the log off, the
+        notice still has to be visible, so it falls back to the general chat.
+        """
+        srv = self.active.get(sid) or {}
+        cfg = srv.get("config") or {}
+        if srv.get("field") and cfg.get("actions_enabled", True):
+            return srv_proto.actions_packet(notice, sid)
+        pkt = srv_proto.system_message(notice=notice)
+        pkt["payload"]["server_id"] = sid
+        return pkt
+
     def restore_server(
         self, row: Dict[str, Any], history: Optional[List[Dict[str, Any]]] = None
     ) -> Optional[Dict[str, Any]]:
@@ -646,6 +661,10 @@ class ServerService:
             return None
         srv = self.active[sid]
         cfg = srv.get("config") or {}
+        # #Actions is written by the host only: it carries delivery and room
+        # history, so a member (or the creator) must not be able to post there.
+        if str(channel or "") == srv_proto.ACTIONS_CHANNEL:
+            return None
         max_len = int(cfg.get("max_msg_len", 500) or 500)
         if text and len(text) > max_len:
             return None
@@ -725,11 +744,6 @@ class ServerService:
         }
         if srv.get("field"):
             channel = channel or srv_proto.default_text_channel(cfg)
-            if channel == srv_proto.ACTIONS_CHANNEL:
-                if not cfg.get("actions_enabled", True):
-                    return None
-                if cfg.get("actions_admin_only", False) and not self._room_admin(srv):
-                    return None
             payload["chan"] = channel
         if attachment or raw_bytes is not None:
             att = dict(attachment or {})
@@ -1024,12 +1038,11 @@ class ServerService:
         # Broadcast config + system messages
         pkt = srv_proto.make_server_packet(
             "admin",
-            {"server_id": sid, "config": cfg, "notices": notices, "name": self.active[sid].get("name")},
+            {"server_id": sid, "config": cfg, "name": self.active[sid].get("name")},
         )
         self.submit({"op": "relay_server", "server_id": sid, "packet": pkt})
         for n in notices:
-            sys_pkt = srv_proto.system_message(notice=n)
-            sys_pkt["payload"]["server_id"] = sid
+            sys_pkt = self._room_notice_packet(sid, n)
             self.submit({"op": "relay_server", "server_id": sid, "packet": sys_pkt})
             self.active[sid].setdefault("history", []).append(sys_pkt["payload"])
             self._persist_message(sid, sys_pkt["payload"])

@@ -17,7 +17,7 @@ import json
 import os
 import time
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
@@ -245,3 +245,102 @@ def read_fijson(path: Path | str, password: str) -> Dict[str, Any]:
     if not isinstance(payload, dict) or payload.get("format") != EXPORT_FORMAT:
         raise ValueError("bad-payload")
     return payload
+
+
+def read_export(path: Path | str, password: str = "") -> Dict[str, Any]:
+    """Open either format of an export: plain ``.json`` or sealed ``.fijson``.
+
+    The suffix picks the reader, so a viewer can offer both files without the
+    caller having to know which one the user picked.  A plain file is validated
+    against the same format marker a sealed one carries after decryption.
+    """
+    target = Path(path)
+    if target.suffix.lower() == ".fijson":
+        return read_fijson(target, password)
+    try:
+        payload = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError("bad-envelope") from exc
+    if not isinstance(payload, dict) or payload.get("format") != EXPORT_FORMAT:
+        raise ValueError("bad-payload")
+    return payload
+
+
+def format_message(
+    item: Dict[str, Any], translate: Optional[Callable[..., str]] = None
+) -> str:
+    """One exported message as a plain-text line, for the viewer and the CLI.
+
+    ``translate`` is the UI's ``T``: notices are stored as keys so a file
+    exported on one language still opens in the other.
+    """
+    item = item if isinstance(item, dict) else {}
+    stamp = str(item.get("time") or "")
+    if not stamp:
+        try:
+            value = float(item.get("ts") or 0.0)
+        except (TypeError, ValueError):
+            value = 0.0
+        if value:
+            stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(value))
+    channel = str(item.get("channel") or "")
+    sender = str(item.get("sender") or "?")
+    body = str(item.get("body") or "")
+    notice = item.get("notice")
+    if isinstance(notice, dict) and notice:
+        key = str(notice.get("key") or "")
+        args: Dict[str, Any] = {}
+        for name, value in (notice.get("args") or {}).items():
+            name = str(name)
+            if name.endswith("_key") and translate is not None:
+                args[name[:-4]] = translate(str(value))
+            else:
+                args[name] = value
+        if key and translate is not None:
+            try:
+                body = translate(key, **args)
+            except Exception:
+                body = key
+        elif key:
+            body = key
+    attachment = item.get("attachment")
+    if isinstance(attachment, dict) and attachment:
+        name = str(attachment.get("name") or "file")
+        try:
+            size = int(attachment.get("size") or 0)
+        except (TypeError, ValueError):
+            size = 0
+        suffix = f"[{name}, {size} B]"
+        body = f"{body} {suffix}".strip()
+    prefix = f"[{stamp}] " if stamp else ""
+    if channel:
+        prefix += f"#{channel} "
+    return f"{prefix}{sender}: {body}".rstrip()
+
+
+def transcript_text(
+    payload: Dict[str, Any], translate: Optional[Callable[..., str]] = None
+) -> str:
+    """A readable transcript of an opened export (header plus one line each)."""
+    payload = payload if isinstance(payload, dict) else {}
+    room = payload.get("room") if isinstance(payload.get("room"), dict) else {}
+    messages = payload.get("messages")
+    rows = messages if isinstance(messages, list) else []
+    kind = "field" if str(room.get("kind") or "") == "field" else "server"
+    if translate is not None:
+        kind_text = translate(f"fijson_kind_{kind}")
+        empty = translate("fijson_no_messages")
+    else:
+        kind_text = "Field" if kind == "field" else "Server"
+        empty = "No messages."
+    try:
+        count = int(payload.get("message_count") or len(rows))
+    except (TypeError, ValueError):
+        count = len(rows)
+    header = (
+        f"{room.get('name') or '?'} ({kind_text}) · "
+        f"{payload.get('exported_time') or ''} · "
+        f"{count}"
+    )
+    lines = [format_message(item, translate) for item in rows if isinstance(item, dict)]
+    return "\n".join([header, ""] + (lines or [empty]))
