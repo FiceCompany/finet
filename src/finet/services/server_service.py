@@ -303,7 +303,7 @@ class ServerService:
             "ipv6": "",
             "port": int(caretaker.get("port") or 0),
             "is_host": False,
-            "config": srv_proto.default_server_config(),
+            "config": srv_proto.default_server_config(field=True),
             "history": [],
             "members": {},
             "boards": {},
@@ -557,6 +557,7 @@ class ServerService:
             # former caretaker from registering the room again.
             server["is_host"] = False
             server["field"] = {k: v for k, v in field.items() if k not in ("host", "port")}
+            server["config"] = srv_proto.ensure_field_channels(server["config"])
         self.active[sid] = server
         if room_key:
             self.submit({"op": "server_room_key", "server_id": sid, "room_key": room_key})
@@ -620,6 +621,17 @@ class ServerService:
         except Exception:
             logger.debug("room notification failed", exc_info=True)
 
+    def _room_admin(self, srv: Dict[str, Any]) -> bool:
+        """Host, Field creator or a moderator named in the room config."""
+        cfg = srv.get("config") or {}
+        if srv.get("is_host"):
+            return True
+        creator = str(((srv.get("field") or {}).get("creator") or {}).get("nid") or "")
+        if creator and creator == str(self.account.nid):
+            return True
+        snpid = str(getattr(self.account, "snpid", "") or "")
+        return bool(snpid) and snpid in (cfg.get("moderators") or {})
+
     def send_chat(
         self,
         text: str,
@@ -638,10 +650,7 @@ class ServerService:
         if text and len(text) > max_len:
             return None
         if cfg.get("chat_mode") == "staff_only":
-            is_admin = srv.get("is_host")
-            # Moderators are keyed by Fi.snpID, not Fi.nID.
-            is_mod = bool(self.account.snpid) and self.account.snpid in (cfg.get("moderators") or {})
-            if not (is_admin or is_mod):
+            if not self._room_admin(srv):
                 return None
 
         # The declared size stays authoritative.  Decoding ``data_b64`` just to
@@ -715,7 +724,13 @@ class ServerService:
             "ts": time.time(),
         }
         if srv.get("field"):
-            payload["chan"] = channel or srv_proto.default_text_channel(cfg)
+            channel = channel or srv_proto.default_text_channel(cfg)
+            if channel == srv_proto.ACTIONS_CHANNEL:
+                if not cfg.get("actions_enabled", True):
+                    return None
+                if cfg.get("actions_admin_only", False) and not self._room_admin(srv):
+                    return None
+            payload["chan"] = channel
         if attachment or raw_bytes is not None:
             att = dict(attachment or {})
             # A caller may hand the payload over *inline*, as ``data_b64``, with
@@ -856,6 +871,8 @@ class ServerService:
         if not sid or not self.active.get(sid, {}).get("is_host"):
             return []
         cfg = self.active[sid].setdefault("config", srv_proto.default_server_config())
+        if self.active[sid].get("field"):
+            srv_proto.ensure_field_channels(cfg)
         notices: List[Dict[str, Any]] = []
 
         def note(key: str, **args: Any) -> None:
@@ -940,6 +957,12 @@ class ServerService:
         if "guests_see_fms" in updates:
             cfg["guests_see_fms"] = bool(updates["guests_see_fms"])
             note_flag("guests_see_fms", "feat_guests_see_fms")
+        if "actions_enabled" in updates:
+            cfg["actions_enabled"] = bool(updates["actions_enabled"])
+            note_flag("actions_enabled", "feat_actions")
+        if "actions_admin_only" in updates:
+            cfg["actions_admin_only"] = bool(updates["actions_admin_only"])
+            note_flag("actions_admin_only", "feat_actions_admin_only")
         if "add_channel" in updates:
             asked = updates["add_channel"] or {}
             made = srv_proto.make_channel(asked.get("name"), asked.get("kind"))
@@ -969,6 +992,8 @@ class ServerService:
                     kind=asked.get("kind") or "text",
                     chan=asked.get("chan") or "",
                     index=asked.get("index"),
+                    actions_enabled=asked.get("actions_enabled"),
+                    actions_admin_only=asked.get("actions_admin_only"),
                 )
                 if changed and change:
                     note(change["key"], **(change.get("args") or {}))
@@ -1098,6 +1123,37 @@ class ServerService:
             return False
         return self._channel_edit("move", chan, server_id=server_id, index=position)
 
+    def set_field_actions(
+        self,
+        enabled: bool,
+        admin_only: bool,
+        server_id: Optional[str] = None,
+    ) -> bool:
+        """Show, hide or switch off a Field's #Actions channel.
+
+        Only the creator may change it; a caretaker that is not the creator
+        keeps hosting the room but cannot reshape its channels.
+        """
+        sid = str(server_id or self.current_id or "") or None
+        srv = self.active.get(sid) if sid else None
+        if not srv or not srv.get("field"):
+            return False
+        creator_nid = str(((srv.get("field") or {}).get("creator") or {}).get("nid") or "")
+        if creator_nid != self.account.nid:
+            return False
+        update = {
+            "actions_enabled": bool(enabled),
+            "actions_admin_only": bool(admin_only),
+        }
+        if srv.get("is_host"):
+            notices = self.apply_admin(update, server_id=sid)
+            return bool(notices)
+        pkt = srv_proto.make_server_packet(
+            "channel", {"server_id": sid, "op": "actions", **update}
+        )
+        self.submit({"op": "send_peer", "peer_id": srv.get("host_peer"), "packet": pkt})
+        return True
+
     def handle_packet(self, peer_id: str, packet: Dict[str, Any]) -> Optional[Dict]:
         if packet.get("protocol") != PROTOCOL_SERVER:
             return None
@@ -1110,7 +1166,10 @@ class ServerService:
             return None
         if action == "join_ok" and sid:
             if sid in self.active:
-                self.active[sid]["config"] = payload.get("config") or self.active[sid]["config"]
+                cfg = payload.get("config") or self.active[sid]["config"]
+                if self.active[sid].get("field"):
+                    cfg = srv_proto.ensure_field_channels(cfg)
+                self.active[sid]["config"] = cfg
                 self.active[sid]["name"] = payload.get("name") or self.active[sid].get("name")
                 # The host's live discovery methods; the list shows them next
                 # to the room when the client uses several networks at once.
@@ -1136,7 +1195,10 @@ class ServerService:
             return {"kind": "msg", "payload": payload}
         if action == "admin":
             if sid and sid in self.active:
-                self.active[sid]["config"] = payload.get("config") or self.active[sid].get("config")
+                cfg = payload.get("config") or self.active[sid].get("config")
+                if self.active[sid].get("field"):
+                    cfg = srv_proto.ensure_field_channels(cfg)
+                self.active[sid]["config"] = cfg
                 if payload.get("name"):
                     self.active[sid]["name"] = payload.get("name")
                 self._persist_server(sid)

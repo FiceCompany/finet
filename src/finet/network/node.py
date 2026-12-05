@@ -4333,6 +4333,8 @@ class FinetNode:
                     kind=payload.get("kind") or "text",
                     chan=payload.get("chan") or "",
                     index=payload.get("index"),
+                    actions_enabled=payload.get("actions_enabled"),
+                    actions_admin_only=payload.get("actions_admin_only"),
                 )
                 if not changed:
                     logger.warning("Rejected a channel request on server %s", server_id)
@@ -4355,9 +4357,22 @@ class FinetNode:
                 if payload.get("sender_nid") != profile.get("nid"):
                     return True
                 if srv.get("field"):
-                    text_ids = {c["id"] for c in srv_proto.channels_of(cfg) if c["kind"] == "text"}
+                    srv_proto.ensure_field_channels(cfg)
+                    text_ids = {
+                        c["id"] for c in srv_proto.channels_of(cfg) if c["kind"] == "text"
+                    }
                     chan = str(payload.get("chan") or "")
                     payload["chan"] = chan if chan in text_ids else srv_proto.default_text_channel(cfg)
+                    if payload["chan"] == srv_proto.ACTIONS_CHANNEL:
+                        if not cfg.get("actions_enabled", True):
+                            return True
+                        if cfg.get("actions_admin_only", False):
+                            creator_nid = str(
+                                ((srv.get("field") or {}).get("creator") or {}).get("nid")
+                                or ""
+                            )
+                            if not creator_nid or profile.get("nid") != creator_nid:
+                                return True
                 attachment = payload.get("attachment")
                 if attachment:
                     if not isinstance(attachment, dict) or not self._upload_allowed(cfg, attachment):
@@ -5387,6 +5402,10 @@ class FinetNode:
 
     def register_hosted_server(self, server: Dict[str, Any]) -> None:
         sid = server["id"]
+        if server.get("field"):
+            server["config"] = srv_proto.ensure_field_channels(
+                server.get("config") or {}
+            )
         current = self.dht.get_nid(self.account.nid) or {}
         public_ip = str(self.stun_mapping.get("address") or current.get("public_ip") or server.get("public_ip") or "")
         lan_ipv4 = self._local_ipv4()

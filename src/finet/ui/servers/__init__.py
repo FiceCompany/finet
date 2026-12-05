@@ -37,6 +37,7 @@ from PyQt6.QtWidgets import (
 )
 
 from finet.core.account import EMPTY_CLEARS_PROFILE_FIELDS
+from finet.core import chat_export
 from finet.core.games import clean_games
 from finet.core.config import (
     DEFAULT_TCP_PORT,
@@ -170,6 +171,66 @@ def _history_payload(server_id: str, row: Dict) -> Dict:
     if isinstance(notice, dict) and notice:
         payload["notice"] = dict(notice)
     return payload
+
+
+def _export_room_chats(parent, svc, server_id: str) -> None:
+    """Save the locally known transcript as plain JSON or sealed .fijson."""
+    room = (getattr(svc, "active", {}) or {}).get(server_id) or {}
+    history = room.get("history") or []
+    if not history:
+        QMessageBox.information(parent, T("export_chats"), T("export_chats_empty"))
+        return
+    suggested = str(Path.home() / chat_export.default_export_name(room))
+    path, selected = QFileDialog.getSaveFileName(
+        parent,
+        T("export_chats_title"),
+        suggested,
+        f"{T('export_chats_json')} (*.json);;{T('export_chats_fijson')} (*.fijson)",
+    )
+    if not path:
+        return
+    suffix = Path(path).suffix.lower()
+    if suffix not in (".json", ".fijson"):
+        suffix = ".fijson" if "fijson" in str(selected).lower() else ".json"
+        path = str(path) + suffix
+    payload = chat_export.build_export(room, history)
+    try:
+        if suffix == ".fijson":
+            password, ok = QInputDialog.getText(
+                parent,
+                T("export_chats_password_title"),
+                T("export_chats_password"),
+                QLineEdit.EchoMode.Password,
+            )
+            if not ok or not password:
+                return
+            repeat, ok = QInputDialog.getText(
+                parent,
+                T("export_chats_password_title"),
+                T("export_chats_password_repeat"),
+                QLineEdit.EchoMode.Password,
+            )
+            if not ok:
+                return
+            if password != repeat:
+                QMessageBox.warning(
+                    parent, T("msg_err"), T("export_chats_password_mismatch")
+                )
+                return
+            chat_export.write_fijson(path, payload, password)
+        else:
+            chat_export.write_json(path, payload)
+    except Exception as exc:
+        logger.warning("chat export failed", exc_info=True)
+        QMessageBox.warning(
+            parent, T("msg_err"), T("export_chats_failed", error=str(exc))
+        )
+        return
+    QMessageBox.information(
+        parent,
+        T("export_chats"),
+        T("export_chats_saved", path=path, count=payload["message_count"]),
+    )
 
 
 
@@ -1772,6 +1833,18 @@ class ServerWindow(QDialog):
     def _is_creator(self) -> bool:
         return self._is_field and self._field_creator() == str(self.account.nid)
 
+    def _is_room_admin(self, cfg: Optional[dict] = None) -> bool:
+        """Host, Field creator or a moderator — the same rule the service uses.
+
+        ``#Actions`` hidden to non-administrators must stay visible to a
+        moderator, otherwise the sidebar would hide a channel they may post in.
+        """
+        cfg = cfg if isinstance(cfg, dict) else (self.server_data.get("config") or {})
+        if self.is_admin or self._is_creator():
+            return True
+        snpid = str(getattr(self.account, "snpid", "") or "")
+        return bool(snpid) and snpid in (cfg.get("moderators") or {})
+
     def _select_room(self) -> str:
         sid = str(self.server_data.get("id") or "")
         if sid and sid in getattr(self.svc, "active", {}):
@@ -1809,9 +1882,11 @@ class ServerWindow(QDialog):
         """
         if not self._is_field:
             return
-        channels = srv_proto.channels_of(self.server_data.get("config") or {})
+        cfg = self.server_data.get("config") or {}
+        room_admin = self._is_room_admin(cfg)
+        channels = srv_proto.visible_channels(cfg, is_admin=room_admin)
         creator = self._is_creator()
-        sig = (creator, tuple((c["id"], c["kind"], c["name"]) for c in channels),
+        sig = (room_admin, creator, tuple((c["id"], c["kind"], c["name"]) for c in channels),
                self._channel, self._voice_channel)
         if sig == self._chan_sig:
             return
@@ -3839,7 +3914,7 @@ class FieldAdminPanel(QDialog):
         self.sid = str(server_id or "")
         self.window_ref = parent
         self.setWindowTitle(T("admin_title"))
-        self.resize(440, 360)
+        self.resize(460, 520)
         layout = QVBoxLayout(self)
         layout.addWidget(QLabel(T("chan_chats")))
         self.channels = QListWidget()
@@ -3852,6 +3927,27 @@ class FieldAdminPanel(QDialog):
         for btn in (self.btn_chat, self.btn_voice, self.btn_rename, self.btn_delete):
             row.addWidget(btn)
         layout.addLayout(row)
+        self.btn_export = QPushButton(T("export_chats"))
+        self.btn_export.clicked.connect(
+            lambda: _export_room_chats(self, self.svc, self.sid)
+        )
+        layout.addWidget(self.btn_export)
+
+        self.actions_enabled = QCheckBox(T("actions_enable"))
+        self.actions_admin_only = QCheckBox(T("actions_admin_only"))
+        self.actions_enabled.setToolTip(T("actions_hint"))
+        self.actions_admin_only.setToolTip(T("actions_hint"))
+        cfg = self._room().get("config") or {}
+        self.actions_enabled.setChecked(bool(cfg.get("actions_enabled", True)))
+        self.actions_admin_only.setChecked(bool(cfg.get("actions_admin_only", False)))
+        self.actions_admin_only.setEnabled(self.actions_enabled.isChecked())
+        self.actions_enabled.toggled.connect(self.actions_admin_only.setEnabled)
+        layout.addWidget(self.actions_enabled)
+        layout.addWidget(self.actions_admin_only)
+        self.btn_settings = QPushButton(T("admin_save"))
+        self.btn_settings.clicked.connect(self._save_actions)
+        layout.addWidget(self.btn_settings)
+
         close_btn = QPushButton(T("close"))
         close_btn.clicked.connect(self.accept)
         layout.addWidget(close_btn)
@@ -3868,17 +3964,38 @@ class FieldAdminPanel(QDialog):
     def _reload(self) -> None:
         self.channels.clear()
         for chan in srv_proto.channels_of(self._room().get("config") or {}):
-            item = QListWidgetItem(
-                ("# " if chan.get("kind") == "text" else "ГЧ  ") + str(chan.get("name") or "")
-            )
+            name = str(chan.get("name") or "")
+            if chan.get("id") == srv_proto.ACTIONS_CHANNEL:
+                label = name or "#Actions"
+            elif chan.get("kind") == "text":
+                label = "# " + name
+            else:
+                label = "ГЧ  " + name
+            item = QListWidgetItem(label)
             item.setData(Qt.ItemDataRole.UserRole, str(chan.get("id") or ""))
             self.channels.addItem(item)
         self._sync_buttons()
 
     def _sync_buttons(self) -> None:
-        has = self.channels.currentItem() is not None
-        self.btn_rename.setEnabled(has)
-        self.btn_delete.setEnabled(has)
+        item = self.channels.currentItem()
+        cid = str(item.data(Qt.ItemDataRole.UserRole) or "") if item else ""
+        has = bool(cid)
+        # #Actions is fixed: the protocol refuses both edits as well.
+        locked = cid == srv_proto.ACTIONS_CHANNEL
+        self.btn_rename.setEnabled(has and not locked)
+        self.btn_delete.setEnabled(has and not locked)
+
+    def _save_actions(self) -> None:
+        ok = self.svc.set_field_actions(
+            self.actions_enabled.isChecked(),
+            self.actions_admin_only.isChecked(),
+            server_id=self.sid,
+        )
+        if not ok:
+            QMessageBox.warning(self, T("msg_err"), T("admin_apply_failed"))
+            return
+        QTimer.singleShot(300, self._reload)
+        self._refresh_window()
 
     def _add(self, kind: str) -> None:
         name, ok = QInputDialog.getText(self, T("chan_new_title"), T("chan_name_label"))
@@ -3908,6 +4025,9 @@ class FieldAdminPanel(QDialog):
         if item is None:
             return
         cid = str(item.data(Qt.ItemDataRole.UserRole) or "")
+        if cid == srv_proto.ACTIONS_CHANNEL:
+            QMessageBox.information(self, T("chan_delete"), T("chan_actions_locked"))
+            return
         if cid in srv_proto.CHANNEL_LOCKED:
             QMessageBox.information(self, T("chan_delete"), T("chan_locked"))
             return
@@ -3980,6 +4100,11 @@ class AdminPanel(QDialog):
 
         save_btn = QPushButton(T("admin_save"))
         save_btn.clicked.connect(self._save)
+        export_btn = QPushButton(T("export_chats"))
+        export_btn.clicked.connect(
+            lambda: _export_room_chats(self, self.svc, self.sid)
+        )
+        self.btn_export = export_btn
         layout.addRow(T("admin_server_name"), self.name_edit)
         layout.addRow(T("admin_max_msg"), self.msg_limit)
         layout.addRow(T("admin_max_file_gb"), self.file_limit)
@@ -4000,6 +4125,7 @@ class AdminPanel(QDialog):
         # pending instead of letting a moved slider look like it took effect.
         self.unsaved = UnsavedBar(self._save)
         layout.addRow(self.unsaved)
+        layout.addRow(export_btn)
         layout.addRow(save_btn)
         self.unsaved.watch(
             self.name_edit, self.msg_limit, self.file_limit, self.enable_voice,

@@ -948,9 +948,13 @@ def test_room_channel_sidebar() -> None:
     window = ServerWindow(server, account, net, svc, _StubBoards())
     try:
         check(window._is_field, "the window knows it is a Field")
-        check(window.chats.count() == 1 and window.voice_chans.count() == 1,
-              "both lists start with their default channel",
+        check(window.chats.count() == 2 and window.voice_chans.count() == 1,
+              "both lists start with their default channels",
               f"{window.chats.count()}/{window.voice_chans.count()}")
+        ids = [window.chats.item(i).data(Qt.ItemDataRole.UserRole)
+               for i in range(window.chats.count())]
+        check(srv_proto.ACTIONS_CHANNEL in ids,
+              "the fixed #Actions channel is listed next to the general chat", ids)
         check(not window.btn_add_chat.isHidden() and not window.btn_add_voice.isHidden()
               and not window.btn_ren_chat.isHidden() and not window.btn_del_chat.isHidden()
               and not window.btn_ren_voice.isHidden() and not window.btn_del_voice.isHidden(),
@@ -985,7 +989,7 @@ def test_room_channel_sidebar() -> None:
         news = svc.add_channel("news", "text")
         window._chan_sig = None
         window._refresh_channels()
-        check(window.chats.count() == 2, "the new chat appears in the list")
+        check(window.chats.count() == 3, "the new chat appears in the list")
         check([window.chats.item(i).text() for i in range(window.chats.count())][-1] == "news",
               "a creator-named channel keeps its name")
 
@@ -1028,7 +1032,7 @@ def test_room_channel_sidebar() -> None:
         check(not ops(net, "refresh_fields")[-1].get("force"),
               "the two-second tick recomputes locally instead of flooding the mesh")
         window.retranslate()
-        check(window.chats.count() == 2 and window.voice_chans.count() == 2,
+        check(window.chats.count() == 3 and window.voice_chans.count() == 2,
               "a language switch keeps the lists")
     finally:
         window._info_timer.stop()

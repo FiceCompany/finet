@@ -209,12 +209,16 @@ def parse_join_code_old(code: str) -> tuple[str, str, str]:
 #: broadcast as every other setting and survives a caretaker handover.
 GENERAL_CHANNEL = "general"
 VOICE_CHANNEL = "voice"
+#: A Field's fixed administration channel.  It is created with the room, cannot
+#: be renamed or deleted, and can be hidden or switched off from the creator's
+#: channel tools.
+ACTIONS_CHANNEL = "actions"
 CHANNEL_LIMIT = 24
 CHANNEL_NAME_MAX = 40
 
 
 def default_channels() -> List[Dict[str, Any]]:
-    """The two channels every Field starts with.
+    """The two channels every room starts with.
 
     Their names stay empty on purpose: the UI translates them, while a channel
     the creator named keeps that name in every language.
@@ -223,6 +227,39 @@ def default_channels() -> List[Dict[str, Any]]:
         {"id": GENERAL_CHANNEL, "kind": "text", "name": ""},
         {"id": VOICE_CHANNEL, "kind": "voice", "name": ""},
     ]
+
+
+def default_field_channels() -> List[Dict[str, Any]]:
+    """A Field starts with a chat, a voice channel and the locked #Actions log."""
+    return default_channels() + [
+        {"id": ACTIONS_CHANNEL, "kind": "text", "name": "#Actions"}
+    ]
+
+
+def ensure_field_channels(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Make an older or newly received Field config carry #Actions.
+
+    Fields created before 1.3 did not know the channel, and a caretaker running
+    an older build may broadcast a config without it.  Re-adding it here keeps
+    the channel present without touching the channels the creator made.
+    """
+    channels = channels_of(cfg)
+    if not any(c["id"] == ACTIONS_CHANNEL for c in channels):
+        channels.append({"id": ACTIONS_CHANNEL, "kind": "text", "name": "#Actions"})
+    cfg["channels"] = channels[:CHANNEL_LIMIT]
+    cfg.setdefault("actions_enabled", True)
+    cfg.setdefault("actions_admin_only", False)
+    return cfg
+
+
+def visible_channels(cfg: Dict[str, Any], is_admin: bool = False) -> List[Dict[str, Any]]:
+    """Channels this viewer may see, with a switched-off #Actions removed."""
+    channels = channels_of(cfg)
+    if not cfg.get("actions_enabled", True):
+        channels = [c for c in channels if c["id"] != ACTIONS_CHANNEL]
+    elif cfg.get("actions_admin_only", False) and not is_admin:
+        channels = [c for c in channels if c["id"] != ACTIONS_CHANNEL]
+    return channels
 
 
 def channels_of(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -262,10 +299,10 @@ def make_channel(name: str, kind: str) -> Optional[Dict[str, Any]]:
 
 #: Channel edits a Field's creator may make.  Discord's model: the owner shapes
 #: the list, everybody else only reads and posts in it.
-CHANNEL_OPS = ("add", "rename", "delete", "move")
-#: The two channels a Field cannot lose — ``channels_of`` would recreate them
-#: anyway, so deleting them would look like a no-op to the user.
-CHANNEL_LOCKED = frozenset({GENERAL_CHANNEL, VOICE_CHANNEL})
+CHANNEL_OPS = ("add", "rename", "delete", "move", "actions")
+#: Channels a Field cannot lose.  ``#Actions`` is recreated by
+#: ``ensure_field_channels`` and must not be renamed either.
+CHANNEL_LOCKED = frozenset({GENERAL_CHANNEL, VOICE_CHANNEL, ACTIONS_CHANNEL})
 
 
 def channel_by_id(cfg: Dict[str, Any], channel_id: str) -> Optional[Dict[str, Any]]:
@@ -283,6 +320,8 @@ def apply_channel_op(
     kind: str = "text",
     chan: str = "",
     index: Optional[int] = None,
+    actions_enabled: Optional[bool] = None,
+    actions_admin_only: Optional[bool] = None,
 ) -> tuple:
     """Apply one creator edit to ``cfg["channels"]`` in place.
 
@@ -293,6 +332,34 @@ def apply_channel_op(
     """
     channels = channels_of(cfg)
     op = str(op or "add")
+    if op == "actions":
+        if actions_enabled is None and actions_admin_only is None:
+            return False, None
+        changed = False
+        if actions_enabled is not None:
+            wanted = bool(actions_enabled)
+            if bool(cfg.get("actions_enabled", True)) != wanted:
+                cfg["actions_enabled"] = wanted
+                changed = True
+        if actions_admin_only is not None:
+            wanted = bool(actions_admin_only)
+            if bool(cfg.get("actions_admin_only", False)) != wanted:
+                cfg["actions_admin_only"] = wanted
+                changed = True
+        if not changed:
+            return False, None
+        ensure_field_channels(cfg)
+        return True, {
+            "key": "notice_actions_updated",
+            "args": {
+                "state_key": "actions_state_on"
+                if cfg.get("actions_enabled", True)
+                else "actions_state_off",
+                "who_key": "actions_visible_admins"
+                if cfg.get("actions_admin_only", False)
+                else "actions_visible_all",
+            },
+        }
     if op == "add":
         made = make_channel(name, kind)
         if made is None or len(channels) >= CHANNEL_LIMIT:
@@ -310,6 +377,8 @@ def apply_channel_op(
     if target is None:
         return False, None
     if op == "rename":
+        if target["id"] == ACTIONS_CHANNEL:
+            return False, None
         label = str(name or "").strip()[:CHANNEL_NAME_MAX]
         if not label or label == target["name"]:
             return False, None
@@ -369,9 +438,9 @@ def _channel_label(name: str, kind: str) -> str:
     return "voice" if kind == "voice" else "general"
 
 
-def default_server_config() -> Dict[str, Any]:
-    return {
-        "channels": default_channels(),
+def default_server_config(field: bool = False) -> Dict[str, Any]:
+    config = {
+        "channels": default_field_channels() if field else default_channels(),
         "max_file_bytes": 0,  # 0 = unlimited (capped at 50GB by UI)
         "max_msg_len": 500,
         "files_enabled": True,
@@ -402,7 +471,10 @@ def default_server_config() -> Dict[str, Any]:
         # only decides whether the FMS code it already typed in stays visible,
         # and a host who wants the line blank turns it off.
         "guests_see_fms": True,
+        "actions_enabled": True,
+        "actions_admin_only": False,
     }
+    return config
 
 
 def make_server_packet(action: str, payload: Optional[Dict] = None) -> Dict[str, Any]:
