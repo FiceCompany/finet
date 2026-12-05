@@ -12,7 +12,6 @@ from PyQt6.QtCore import QThread, pyqtSignal
 from finet.core.account import Account
 from finet.core.config import DEFAULT_TCP_PORT, MESH_TOPIC_BAYEVERY, PROTOCOL_SERVER, PROTOCOL_T2T, env_port
 from finet.network.drop_manager import DropManager
-from finet.network.guest_portal import GuestPortalError, GuestPortalManager
 from finet.network.node import FinetNode
 from finet.network.protocols.drop import PROTOCOL_DROP
 from finet.storage.db import (
@@ -101,10 +100,6 @@ class NetworkThread(QThread):
     drop_done = pyqtSignal(dict)
     #: A drop failed; "message" is an i18n key the view resolves.
     drop_error = pyqtSignal(dict)
-    #: The Fi.Drop Guest Portal changed: URL, expiry, device list or an error.
-    guest_portal_changed = pyqtSignal(dict)
-    #: A browser guest was signed into the account device table.
-    guest_devices_changed = pyqtSignal(list)
 
     def __init__(self, account: Account, parent=None, identity_secret: bytes | None = None):
         super().__init__(parent)
@@ -130,8 +125,6 @@ class NetworkThread(QThread):
         self._lan_emitted: set[str] = set()
         #: Fi.Drop runs on this thread's loop; the GUI only sees its signals.
         self.drop: Optional[DropManager] = None
-        #: The browser Guest Portal: a LAN HTTP server bridged into the rooms.
-        self.guest_portal: Optional[GuestPortalManager] = None
         #: Last Fi.Connections snapshot signature, so the status loop only
         #: rebuilds the roster when something actually changed.
         self._connections_sig: Optional[tuple] = None
@@ -181,20 +174,6 @@ class NetworkThread(QThread):
             on_error=self.drop_error.emit,
         )
         self.drop.start()
-        self.guest_portal = GuestPortalManager(
-            self.node,
-            self.account,
-            self.db,
-            identity_secret=(
-                self.identity_secret
-                or getattr(self.node, "identity_secret", b"")
-                or b""
-            ),
-            on_event=self.guest_portal_changed.emit,
-            on_devices=self.guest_devices_changed.emit,
-            on_packet=self._on_packet,
-            lang=str(getattr(self.account, "lang", "RU") or "RU"),
-        )
         await self.node.start()
         # Windows Firewall silently drops unsolicited inbound traffic: without
         # these rules the node is unreachable (nobody sees this user), LAN
@@ -277,9 +256,6 @@ class NetworkThread(QThread):
             pending.append(self._outbox_task)
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
-        if self.guest_portal:
-            await self.guest_portal.stop()
-            self.guest_portal = None
         if self.drop:
             await self.drop.stop()
             self.drop = None
@@ -661,41 +637,6 @@ class NetworkThread(QThread):
             self.drop.allow_web_inbound, str(cmd.get("drop_id") or "")
         )
 
-    # ── Fi.Drop Guest Portal ────────────────────────────────────────────────
-    async def _guest_portal_start(self) -> None:
-        if self.guest_portal is None:
-            return
-        try:
-            await self.guest_portal.start()
-        except GuestPortalError as exc:
-            self.guest_portal.report_error(exc.code)
-        except Exception:
-            logger.exception("guest portal start failed")
-            self.guest_portal.report_error("portal-error")
-
-    async def _guest_portal_stop(self) -> None:
-        if self.guest_portal is None:
-            return
-        try:
-            await self.guest_portal.stop()
-        except Exception:
-            logger.exception("guest portal stop failed")
-            self.guest_portal.report_error("portal-error")
-
-    async def _guest_portal_regenerate(self) -> None:
-        if self.guest_portal is None:
-            return
-        try:
-            await self.guest_portal.regenerate()
-        except GuestPortalError as exc:
-            # The UI disables the button until the clock allows it; a click
-            # racing that clock is not an error worth a warning banner.
-            if not exc.code.startswith("too-early"):
-                self.guest_portal.report_error(exc.code.split(":", 1)[0])
-        except Exception:
-            logger.exception("guest portal regenerate failed")
-            self.guest_portal.report_error("portal-error")
-
     async def _allow_inbound(self) -> None:
         """Open the node's TCP port in the firewall; the prompt blocks, so it
         runs off the event loop and the status is pushed afterwards."""
@@ -1014,12 +955,6 @@ class NetworkThread(QThread):
             self._spawn(lambda: self._drop_cancel(cmd))
         elif op == "drop_allow_inbound":
             self._spawn(lambda: self._drop_allow_inbound(cmd))
-        elif op == "guest_portal_start":
-            self._spawn(self._guest_portal_start, key=("guest-portal",))
-        elif op == "guest_portal_stop":
-            self._spawn(self._guest_portal_stop, key=("guest-portal",))
-        elif op == "guest_portal_regenerate":
-            self._spawn(self._guest_portal_regenerate, key=("guest-portal",))
         elif op == "allow_inbound":
             self._spawn(self._allow_inbound)
         elif op == "save_server_msg":
