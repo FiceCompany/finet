@@ -1102,7 +1102,7 @@ class MainHub(QWidget):
         )
         # Fi.Drop needs no service object: the network thread owns the transfer
         # engine and the view only speaks to it through the drop signals.
-        self.drop_view = DropView(account, self.network)
+        self.drop_view = DropView(account, self.network, password=self.password)
         # Rooms saved by a previous run reappear with their transcripts; the
         # view connects to that itself, so the hub does not route it.
         self.connections_view = ConnectionsView(

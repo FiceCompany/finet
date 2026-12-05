@@ -45,6 +45,11 @@ from finet.core.identity import (
 )
 
 
+#: Names the Guest Portal owns.  A real account with one of these names would
+#: blur the line between a browser guest and a person, so registration refuses
+#: them (case- and whitespace-insensitively, like the file name is built).
+RESERVED_ACCOUNT_NAMES = frozenset({"guest_zero"})
+
 LOCKED_FIELDS = frozenset(
     {
         "color",
@@ -586,6 +591,8 @@ def register_account(
     lang: str = "RU",
     gender: str = "none",
 ) -> Account:
+    if str(name or "").strip().casefold() in RESERVED_ACCOUNT_NAMES:
+        raise ValueError("This name is reserved for the Guest Portal: guest_zero")
     path = account_path(name)
     if path.exists():
         raise FileExistsError(f"Account already exists: {path.name}")

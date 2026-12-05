@@ -26,6 +26,9 @@ from PyQt6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMessageBox,
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
@@ -33,6 +36,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from finet.core.account import update_mutable_profile
 from finet.ui.i18n import T
 
 logger = logging.getLogger("finet.drop_ui")
@@ -119,25 +123,35 @@ def _default_dir() -> str:
 
 
 class DropView(QWidget):
-    def __init__(self, account, network, parent=None):
+    def __init__(self, account, network, parent=None, password: str = ""):
         super().__init__(parent)
         self.account = account
         self.network = network
+        self.password = str(password or "")
         self._share: Dict[str, Any] = {}
         self._receive_id = ""
         self._receive_dir = _default_dir()
         self._last_path = ""
         self._share_state = ""
+        #: Last Guest Portal snapshot from the network thread.
+        self._guest: Dict[str, Any] = {}
         # The countdown used to freeze at "1 min" because it was only redrawn
         # on a signal; a cheap timer keeps it true while the panel is open.
         self._expiry_timer = QTimer(self)
         self._expiry_timer.setInterval(15_000)
         self._expiry_timer.timeout.connect(self._refresh_expiry)
+        # The portal's invitation is short-lived, so its clock is shown to the
+        # second; one timer also decides when "New QR" becomes clickable.
+        self._guest_timer = QTimer(self)
+        self._guest_timer.setInterval(1_000)
+        self._guest_timer.timeout.connect(self._refresh_guest_clock)
         try:
             network.drop_shared.connect(self._on_shared)
             network.drop_progress.connect(self._on_progress)
             network.drop_done.connect(self._on_done)
             network.drop_error.connect(self._on_error)
+            network.guest_portal_changed.connect(self._on_guest_portal)
+            network.guest_devices_changed.connect(self._on_guest_devices)
         except Exception:
             logger.debug("drop signals are unavailable on this network object")
 
@@ -149,8 +163,10 @@ class DropView(QWidget):
 
         root.addWidget(self._build_send_box(), 0)
         root.addWidget(self._build_receive_box(), 0)
+        root.addWidget(self._build_guest_box(), 0)
         root.addStretch(1)
         self._set_share_visible(False)
+        self._apply_guest_state({})
 
     # ── construction ────────────────────────────────────────────────────────
     def _build_send_box(self) -> QGroupBox:
@@ -348,6 +364,79 @@ class DropView(QWidget):
         self.text_result.setVisible(False)
         return self.receive_box
 
+    def _build_guest_box(self) -> QGroupBox:
+        """The QR/browser door into this machine's Servers and Fields."""
+        self.guest_box = QGroupBox(T("guest_title"))
+        layout = QVBoxLayout(self.guest_box)
+
+        self.lbl_guest_hint = QLabel(T("guest_hint"))
+        self.lbl_guest_hint.setWordWrap(True)
+        self.lbl_guest_hint.setStyleSheet("color:#8b8f98;")
+        layout.addWidget(self.lbl_guest_hint)
+
+        row = QHBoxLayout()
+        self.btn_guest_toggle = QPushButton(T("guest_start"))
+        self.btn_guest_toggle.clicked.connect(self._toggle_guest_portal)
+        self.btn_guest_regen = QPushButton(T("guest_regenerate"))
+        self.btn_guest_regen.clicked.connect(self._regenerate_guest_portal)
+        self.btn_guest_regen.setEnabled(False)
+        row.addWidget(self.btn_guest_toggle)
+        row.addWidget(self.btn_guest_regen)
+        row.addStretch(1)
+        layout.addLayout(row)
+
+        self.lbl_guest_status = QLabel(T("guest_off"))
+        self.lbl_guest_status.setWordWrap(True)
+        self.lbl_guest_status.setStyleSheet("color:#8b8f98;")
+        layout.addWidget(self.lbl_guest_status)
+
+        self.guest_panel = QWidget()
+        panel = QVBoxLayout(self.guest_panel)
+        panel.setContentsMargins(0, 4, 0, 0)
+
+        link_row = QHBoxLayout()
+        self.lbl_guest_link = QLabel(T("guest_link"))
+        self.guest_url = QLineEdit()
+        self.guest_url.setReadOnly(True)
+        self.btn_guest_copy = QPushButton(T("guest_copy"))
+        self.btn_guest_copy.clicked.connect(self._copy_guest_link)
+        link_row.addWidget(self.lbl_guest_link)
+        link_row.addWidget(self.guest_url, 1)
+        link_row.addWidget(self.btn_guest_copy)
+        panel.addLayout(link_row)
+
+        self.lbl_guest_qr_hint = QLabel(T("guest_qr_hint"))
+        self.lbl_guest_qr_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_guest_qr_hint.setStyleSheet("color:#8b8f98;")
+        panel.addWidget(self.lbl_guest_qr_hint)
+        self.guest_qr = QLabel()
+        self.guest_qr.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        panel.addWidget(self.guest_qr)
+
+        self.lbl_guest_clock = QLabel("")
+        self.lbl_guest_clock.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_guest_clock.setStyleSheet("color:#8b8f98;")
+        panel.addWidget(self.lbl_guest_clock)
+
+        self.lbl_guest_devices = QLabel("")
+        self.lbl_guest_devices.setStyleSheet("color:#8b8f98;")
+        panel.addWidget(self.lbl_guest_devices)
+        self.guest_device_list = QListWidget()
+        # Eight rows fit without scrolling; the list is capped there anyway.
+        self.guest_device_list.setMaximumHeight(170)
+        self.guest_device_list.setVisible(False)
+        panel.addWidget(self.guest_device_list)
+
+        self.lbl_guest_error = QLabel("")
+        self.lbl_guest_error.setWordWrap(True)
+        self.lbl_guest_error.setStyleSheet("color:#f2c14e;")
+        self.lbl_guest_error.setVisible(False)
+        panel.addWidget(self.lbl_guest_error)
+
+        self.guest_panel.setVisible(False)
+        layout.addWidget(self.guest_panel)
+        return self.guest_box
+
     # ── sending ─────────────────────────────────────────────────────────────
     def _pick_file(self) -> None:
         path, _filter = QFileDialog.getOpenFileName(self, T("drop_send_file"))
@@ -461,6 +550,134 @@ class DropView(QWidget):
         path = Path(self._last_path)
         target = path if path.is_dir() else path.parent
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
+
+    # ── guest portal ────────────────────────────────────────────────────────
+    def _toggle_guest_portal(self) -> None:
+        active = bool(self._guest.get("active"))
+        self.btn_guest_toggle.setEnabled(False)
+        self.lbl_guest_status.setText(
+            T("guest_stopping") if active else T("guest_starting")
+        )
+        self.network.submit(
+            {"op": "guest_portal_stop" if active else "guest_portal_start"}
+        )
+
+    def _regenerate_guest_portal(self) -> None:
+        if not self._guest.get("active"):
+            return
+        if self._guest.get("devices"):
+            answer = QMessageBox.question(
+                self, T("guest_regenerate"), T("guest_regenerate_confirm")
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        self.btn_guest_regen.setEnabled(False)
+        self.network.submit({"op": "guest_portal_regenerate"})
+
+    def _copy_guest_link(self) -> None:
+        url = self.guest_url.text().strip()
+        if not url:
+            return
+        QApplication.clipboard().setText(url)
+        # The clock timer restores the countdown a second later; using the
+        # status line here would keep saying "copied" until the next signal.
+        self.lbl_guest_clock.setText(T("guest_copied"))
+
+    def _on_guest_portal(self, state: dict) -> None:
+        self._apply_guest_state(dict(state or {}))
+
+    def _on_guest_devices(self, devices: list) -> None:
+        """Persist the signed guest rows into the encrypted account file."""
+        rows = [dict(row) for row in (devices or []) if isinstance(row, dict)]
+        if not rows or not self.password or self.account is None:
+            return
+        try:
+            update_mutable_profile(self.account, self.password, devices=rows)
+        except Exception:
+            logger.debug("the guest device table was not saved", exc_info=True)
+
+    def _apply_guest_state(self, state: Dict[str, Any]) -> None:
+        self._guest = dict(state or {})
+        active = bool(self._guest.get("active"))
+        url = str(self._guest.get("url") or "")
+        self.btn_guest_toggle.setEnabled(True)
+        self.btn_guest_toggle.setText(T("guest_stop") if active else T("guest_start"))
+        self.lbl_guest_status.setText(T("guest_active") if active else T("guest_off"))
+        self.guest_panel.setVisible(active)
+        self.guest_url.setText(url)
+        self.btn_guest_copy.setEnabled(bool(url))
+        show_qr = bool(url)
+        if show_qr:
+            pixmap = qr_pixmap(url)
+            show_qr = not pixmap.isNull()
+            if show_qr:
+                self.guest_qr.setPixmap(pixmap)
+        if not show_qr:
+            self.guest_qr.clear()
+        self.guest_qr.setVisible(show_qr)
+        self.lbl_guest_qr_hint.setVisible(show_qr)
+        self._render_guest_devices(self._guest.get("devices") or [])
+        error = str(self._guest.get("error") or "")
+        self.lbl_guest_error.setText(self._guest_error_text(error) if error else "")
+        self.lbl_guest_error.setVisible(bool(error))
+        if active:
+            self._guest_timer.start()
+        else:
+            self._guest_timer.stop()
+        self._refresh_guest_clock()
+
+    def _render_guest_devices(self, devices: list) -> None:
+        self.guest_device_list.clear()
+        rows = [row for row in (devices or []) if isinstance(row, dict)]
+        for device in rows:
+            name = str(device.get("name") or "guest_zero")
+            platform = str(device.get("platform") or "")
+            text = T("guest_device_row", name=name, platform=platform) if platform else name
+            item = QListWidgetItem(text)
+            item.setData(Qt.ItemDataRole.UserRole, str(device.get("device_id") or ""))
+            self.guest_device_list.addItem(item)
+        self.guest_device_list.setVisible(bool(rows))
+        if rows:
+            try:
+                limit = int(self._guest.get("max_devices") or 8)
+            except (TypeError, ValueError):
+                limit = 8
+            self.lbl_guest_devices.setText(
+                T("guest_devices_count", count=len(rows), limit=limit)
+            )
+        else:
+            self.lbl_guest_devices.setText(T("guest_no_devices"))
+
+    def _refresh_guest_clock(self) -> None:
+        if not self._guest.get("active"):
+            self.lbl_guest_clock.clear()
+            self.btn_guest_regen.setEnabled(False)
+            return
+        now = time.time()
+        try:
+            expires = float(self._guest.get("expires") or 0.0)
+            regenerate_at = float(self._guest.get("regenerate_at") or 0.0)
+        except (TypeError, ValueError):
+            expires = regenerate_at = 0.0
+        if expires and now >= expires:
+            self.lbl_guest_clock.setText(T("guest_expired"))
+        elif expires:
+            left = max(0, int(expires - now))
+            self.lbl_guest_clock.setText(
+                T("guest_expires", minutes=f"{left // 60:02d}", seconds=f"{left % 60:02d}")
+            )
+        else:
+            self.lbl_guest_clock.clear()
+        self.btn_guest_regen.setEnabled(bool(regenerate_at) and now >= regenerate_at)
+
+    @staticmethod
+    def _guest_error_text(code: str) -> str:
+        key = str(code or "").split(":", 1)[0]
+        return T({
+            "no-lan": "guest_err_no_lan",
+            "no-port": "guest_err_no_port",
+            "no-identity": "guest_err_no_identity",
+        }.get(key, "guest_err_generic"))
 
     # ── network signals ─────────────────────────────────────────────────────
     def _on_shared(self, info: dict) -> None:
@@ -687,3 +904,17 @@ class DropView(QWidget):
         self.btn_open.setText(T("drop_open_folder"))
         self.lbl_text_result.setText(T("drop_text_received"))
         self._refresh_expiry()
+        self.guest_box.setTitle(T("guest_title"))
+        self.lbl_guest_hint.setText(T("guest_hint"))
+        self.btn_guest_toggle.setText(
+            T("guest_stop") if self._guest.get("active") else T("guest_start")
+        )
+        self.btn_guest_regen.setText(T("guest_regenerate"))
+        self.lbl_guest_status.setText(
+            T("guest_active") if self._guest.get("active") else T("guest_off")
+        )
+        self.lbl_guest_link.setText(T("guest_link"))
+        self.btn_guest_copy.setText(T("guest_copy"))
+        self.lbl_guest_qr_hint.setText(T("guest_qr_hint"))
+        self._render_guest_devices(self._guest.get("devices") or [])
+        self._refresh_guest_clock()
