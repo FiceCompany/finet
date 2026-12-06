@@ -219,6 +219,15 @@ if [ "$smoke_status" -ne 0 ]; then
     else
       echo "No crash report found in $reports" >&2
     fi
+    if command -v lldb >/dev/null 2>&1; then
+      echo "--- lldb backtrace" >&2
+      FINET_SMOKE=1 lldb --batch \
+        -o run \
+        -o "thread backtrace all" \
+        -o "process status" \
+        -o quit \
+        -- "$BIN" 2>&1 | tail -n 200 >&2 || true
+    fi
   fi
   exit "$smoke_status"
 fi

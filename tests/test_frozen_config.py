@@ -78,6 +78,20 @@ def _probe(dist: Path) -> int:
     expect("bundle untouched", sorted(p.name for p in (dist / "resources").rglob("*")), bundle_before)
     expect("no stray resources copy", (dist / "resources" / "icons").is_dir(), True)
 
+    # A read-only install (Program Files, /opt, /Applications) must fall back
+    # to the per-user folder instead of failing to save accounts.
+    fallback = dist.parent / "user-data"
+    original_writable = cfg._is_writable
+    original_lookup = cfg._per_user_data_dir
+    cfg._is_writable = lambda path: Path(path) != dist  # type: ignore[assignment]
+    cfg._per_user_data_dir = lambda: fallback  # type: ignore[assignment]
+    try:
+        expect("fallback data root", cfg._data_root(), fallback)
+        expect("fallback flag", cfg.DATA_ROOT_IS_FALLBACK, True)
+    finally:
+        cfg._is_writable = original_writable  # type: ignore[assignment]
+        cfg._per_user_data_dir = original_lookup  # type: ignore[assignment]
+
     # The launcher must not try to pip-install itself when frozen.
     sys.path.insert(0, str(PROJECT_ROOT))
     import main

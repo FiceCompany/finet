@@ -3,11 +3,8 @@ name: Build
 on:
   workflow_dispatch:
   push:
-    branches: [main]
-    paths-ignore:
-      - "**/*.md"
-      - "LICENSE*"
-      - ".gitignore"
+    tags:
+      - "v*"
 
 permissions:
   contents: read

@@ -109,13 +109,30 @@ def _is_writable(path: Path) -> bool:
 DATA_ROOT_IS_FALLBACK = False
 
 
+def _per_user_data_dir() -> Path | None:
+    """Per-user writable data root used when the program folder is read-only."""
+    appdata = os.environ.get("APPDATA") or os.environ.get("LOCALAPPDATA")
+    if appdata:
+        return Path(appdata) / "Fi.Net"
+    try:
+        if sys.platform == "darwin":
+            return Path.home() / "Library" / "Application Support" / "Fi.Net"
+        if os.name == "posix":
+            xdg = os.environ.get("XDG_DATA_HOME", "").strip()
+            base = Path(os.path.expanduser(xdg)) if xdg else Path.home() / ".local" / "share"
+            return base / "finet"
+    except (OSError, RuntimeError):
+        return None
+    return None
+
+
 def _data_root() -> Path:
     """Writable root: the folder holding the executable, or the repo root.
 
     A packaged build is meant to be portable — accounts and downloads live next
-    to the exe.  When that folder is read-only (``Program Files``, a network
-    share, a locked USB stick) the per-user ``%APPDATA%`` location is used
-    instead, so the program still starts and saves state.
+    to the exe.  When that folder is read-only (``Program Files``, ``/opt``,
+    ``/Applications``, a network share, a locked USB stick) the per-user
+    location is used instead, so the program still starts and saves state.
     """
     global DATA_ROOT_IS_FALLBACK
 
@@ -133,12 +150,10 @@ def _data_root() -> Path:
     if _is_writable(exe_dir):
         return exe_dir
 
-    appdata = os.environ.get("APPDATA") or os.environ.get("LOCALAPPDATA")
-    if appdata:
-        fallback = Path(appdata) / "Fi.Net"
-        if _is_writable(fallback):
-            DATA_ROOT_IS_FALLBACK = True
-            return fallback
+    fallback = _per_user_data_dir()
+    if fallback is not None and _is_writable(fallback):
+        DATA_ROOT_IS_FALLBACK = True
+        return fallback
     return exe_dir
 
 

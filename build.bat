@@ -189,6 +189,8 @@ echo Подписываю манифест...
 REM Инструкция и лицензия лежат рядом с exe и входят в подписанный payload.
 if exist "RELEASE_README.txt" copy /Y "RELEASE_README.txt" "%DIST_DIR%\README-RU.txt" >nul
 if exist "LICENSE.md" copy /Y "LICENSE.md" "%DIST_DIR%\LICENSE.md" >nul
+if exist "LICENSE.en.md" copy /Y "LICENSE.en.md" "%DIST_DIR%\LICENSE.en.md" >nul
+if exist "LICENSE.es.md" copy /Y "LICENSE.es.md" "%DIST_DIR%\LICENSE.es.md" >nul
 if not exist "%DIST_DIR%\README-RU.txt" (
     echo [ОШИБКА] Не удалось положить инструкцию в сборку.
     goto :fail
