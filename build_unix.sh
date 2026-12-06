@@ -1,0 +1,213 @@
+#!/usr/bin/env bash
+# Fi.Net 1.3 - native Nuitka build for Linux and macOS.
+#
+#   ./build_unix.sh             Linux: dist-linux/FiNet.dist
+#                               macOS: dist-macos/FiNet.dist
+#   ./build_unix.sh --app       macOS: dist-macos-app/FiNet.app
+#
+# Nuitka does not cross-compile: run this on the target OS and architecture.
+set -euo pipefail
+cd "$(dirname "$0")"
+
+OS="$(uname -s)"
+case "$OS" in
+  Linux|Darwin) ;;
+  *) echo "This script supports Linux and macOS only." >&2; exit 1 ;;
+esac
+
+MODE="standalone"
+if [ "${1:-}" = "--app" ]; then
+  if [ "$OS" != "Darwin" ]; then
+    echo "--app is macOS-only." >&2
+    exit 1
+  fi
+  MODE="app"
+elif [ "${1:-}" != "" ]; then
+  echo "Unknown argument: $1" >&2
+  exit 1
+fi
+
+PYTHON="${PYTHON:-python3}"
+if ! "$PYTHON" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)'; then
+  echo "Python 3.11+ is required (found: $("$PYTHON" -V 2>&1))." >&2
+  exit 1
+fi
+export PYTHONPATH="$PWD/src"
+
+if [ "$OS" = "Linux" ] && ! command -v patchelf >/dev/null 2>&1; then
+  echo "patchelf is required on Linux:" >&2
+  echo "  Fedora: sudo dnf install patchelf" >&2
+  echo "  Ubuntu: sudo apt install patchelf" >&2
+  exit 1
+fi
+
+# --- release signing ---------------------------------------------------------
+# The frozen build refuses to start unless FiNet.manifest is signed with the
+# key whose public half is embedded in src/finet/core/integrity.py.
+KEY="${FINET_MANIFEST_KEY:-$HOME/.finet/manifest_signing.key}"
+if [ ! -f "$KEY" ]; then
+  echo "Signing key not found: $KEY" >&2
+  echo "Copy manifest_signing.key from the Windows machine, or create a new one:" >&2
+  echo "  $PYTHON tools/sign_release.py --generate-key \"$KEY\"" >&2
+  echo "A new key also requires updating PUBLIC_KEY_HEX in src/finet/core/integrity.py BEFORE the build." >&2
+  exit 1
+fi
+
+"$PYTHON" - "$KEY" <<'PY'
+import sys
+from pathlib import Path
+
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+sys.path.insert(0, "src")
+from finet.core.integrity import PUBLIC_KEY_HEX
+
+key = serialization.load_pem_private_key(Path(sys.argv[1]).read_bytes(), password=None)
+if not isinstance(key, Ed25519PrivateKey):
+    raise SystemExit("not an Ed25519 private key: " + sys.argv[1])
+raw = key.public_key().public_bytes(
+    serialization.Encoding.Raw, serialization.PublicFormat.Raw
+)
+if raw.hex() != PUBLIC_KEY_HEX:
+    raise SystemExit(
+        "signing key does not match PUBLIC_KEY_HEX in src/finet/core/integrity.py"
+    )
+print("signing key matches the compiled-in public key")
+PY
+
+# --- tests -------------------------------------------------------------------
+if [ "${FINET_SKIP_TESTS:-0}" != "1" ]; then
+  echo "Running the test suite (set FINET_SKIP_TESTS=1 to skip)..."
+  "$PYTHON" tests/run_all.py
+fi
+
+SP="$("$PYTHON" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
+
+ARGS=(
+  --standalone
+  --remove-output
+  --assume-yes-for-downloads
+  --enable-plugin=pyqt6
+  --include-qt-plugins=platforms,imageformats
+  --no-prefer-source-code
+  --include-package=finet
+  --include-package=cv2
+  --include-package=aiortc
+  --include-package=soundcard
+  --include-package=pylibsrtp
+  --include-package=cffi
+  --include-package=google_crc32c
+  --include-package=pyee
+  --include-package=aioice
+  --include-module=webrtcvad
+  --include-module=PyQt6.QtMultimedia
+  --include-module=PyQt6.QtMultimediaWidgets
+  --include-package-data=google_crc32c
+  --include-package-data=av
+  --include-package-data=numpy
+  --include-package-data=pylibsrtp
+  --include-package-data=soundcard
+  --include-data-dir=resources=resources
+  --python-flag=-OO
+  --nofollow-import-to=tkinter
+  --nofollow-import-to=matplotlib
+  --nofollow-import-to=IPython
+  --nofollow-import-to=pytest
+  --output-folder-name=FiNet
+  --output-filename=FiNet
+)
+
+# Linux wheels keep native libraries in top-level *.libs directories.
+for libs in "$SP"/*.libs; do
+  if [ -d "$libs" ]; then
+    ARGS+=(--include-data-dir="$libs=$(basename "$libs")")
+  fi
+done
+
+# macOS wheels keep them inside packages as <package>/.dylibs.
+for dylibs in "$SP"/*/.dylibs; do
+  if [ -d "$dylibs" ]; then
+    rel="${dylibs#"$SP"/}"
+    ARGS+=(--include-data-dir="$dylibs=$rel")
+  fi
+done
+
+# sounddevice ships PortAudio next to the package on Windows/macOS.
+if [ -d "$SP/_sounddevice_data" ]; then
+  ARGS+=(--include-package=_sounddevice_data)
+  if [ -d "$SP/_sounddevice_data/portaudio-binaries" ]; then
+    ARGS+=(--include-data-dir="$SP/_sounddevice_data/portaudio-binaries=_sounddevice_data/portaudio-binaries")
+  fi
+fi
+
+OUT="dist-linux"
+if [ "$OS" = "Darwin" ]; then
+  OUT="dist-macos"
+  if [ "$MODE" = "app" ]; then
+    OUT="dist-macos-app"
+    ARGS+=(
+      --macos-create-app-bundle
+      --macos-app-name="Fi.Net"
+      --macos-signed-app-name=com.ficecompany.finet
+      --macos-app-version=1.3.0
+      --macos-app-protected-resource="NSMicrophoneUsageDescription:Fi.Net records voice messages and calls."
+      --macos-app-protected-resource="NSCameraUsageDescription:Fi.Net uses the camera for video calls."
+    )
+    if [ -f "build-icons/FiNet.icns" ]; then
+      ARGS+=(--macos-app-icon=build-icons/FiNet.icns)
+    fi
+  fi
+fi
+
+"$PYTHON" -m nuitka "${ARGS[@]}" --output-dir="$OUT" main.py
+
+if [ "$MODE" = "app" ]; then
+  DIST="$OUT/FiNet.app/Contents/MacOS"
+else
+  DIST="$OUT/FiNet.dist"
+fi
+
+BIN="$DIST/FiNet"
+if [ ! -x "$BIN" ]; then
+  for candidate in "$DIST/FiNet.bin" "$DIST/main" "$DIST/main.bin"; do
+    if [ -x "$candidate" ]; then
+      BIN="$candidate"
+      break
+    fi
+  done
+fi
+if [ ! -x "$BIN" ]; then
+  echo "Built executable not found under $DIST" >&2
+  exit 1
+fi
+
+find "$DIST" -name .DS_Store -delete 2>/dev/null || true
+cp -f RELEASE_README.txt "$DIST/README-RU.txt"
+cp -f LICENSE.md "$DIST/LICENSE.md"
+cp -f LICENSE.en.md "$DIST/LICENSE.en.md"
+cp -f LICENSE.es.md "$DIST/LICENSE.es.md"
+
+"$PYTHON" tools/sign_release.py "$DIST" --key "$KEY"
+"$PYTHON" tools/verify_release.py "$DIST"
+
+# Headless machine? Prefix with: QT_QPA_PLATFORM=offscreen
+FINET_SMOKE=1 "$BIN"
+
+# Remove the per-user folders created by the smoke run before packaging.
+rm -rf "$DIST"/{users,files,temp,data,sounds,banwords,icons}
+rm -f "$DIST/finet.log" "$DIST/finet-crash.log" "$DIST/finet-integrity.log" "$DIST/.finet-instance.lock"
+
+if [ "$OS" = "Linux" ]; then
+  tar -C "$OUT" -czf "FiNet-1.3.0-linux-$(uname -m).tar.gz" FiNet.dist
+  echo "DONE: $BIN"
+else
+  ARCH="$(uname -m)"
+  if [ "$MODE" = "app" ]; then
+    ditto -c -k --sequesterRsrc --keepParent "$OUT/FiNet.app" "FiNet-1.3.0-macos-$ARCH.app.zip"
+    echo "DONE: $OUT/FiNet.app"
+  else
+    ditto -c -k --sequesterRsrc --keepParent "$OUT/FiNet.dist" "FiNet-1.3.0-macos-$ARCH.zip"
+    echo "DONE: $BIN"
+  fi
+fi

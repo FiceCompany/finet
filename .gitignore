@@ -11,10 +11,16 @@ env/
 # Build output
 build/
 dist/
+dist-linux/
+dist-macos/
+dist-macos-app/
+build-icons/
 *.build/
 *.dist/
 *.onefile-build/
 *.egg-info/
+FiNet-*.tar.gz
+FiNet-*.zip
 
 # Runtime data (accounts, history, downloads, logs)
 # Anchored to the repository root on purpose: an unanchored "icons/" also
