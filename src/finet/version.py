@@ -15,7 +15,7 @@ When the release line moves, edit ``VERSION`` here and in ``pyproject.toml`` —
 from __future__ import annotations
 
 #: Human-facing release number of this working tree.
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 
 #: Module number used across the folders, builds and product names.
 MODULE = "M3"

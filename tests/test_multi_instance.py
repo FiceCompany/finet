@@ -1,8 +1,9 @@
-"""Two Fi.Net clients on one machine.
+"""Several Fi.Net clients on one machine.
 
 `main.py --profile NAME` must give a launch its own data folder (accounts,
-database, downloads) and its own single-instance lock; a second plain launch
-must fall back to the next free `profiles/devN` instead of being refused.
+database, downloads) and its own instance marker; a second plain launch must
+fall back to the next free `profiles/devN` instead of being refused, in a
+packaged build as well as in a source checkout.
 """
 from __future__ import annotations
 
@@ -112,6 +113,7 @@ def test_auto_profile(launcher) -> None:
         for key in ("FINET_DATA_DIR", "FINET_PROFILE", "FINET_NO_INSTANCE_LOCK", "FINET_SMOKE")
     }
     original = launcher._profile_is_busy
+    original_frozen = launcher._is_frozen
     try:
         for key in saved:
             os.environ.pop(key, None)
@@ -133,8 +135,21 @@ def test_auto_profile(launcher) -> None:
         launcher._profile_is_busy = lambda root: True
         launcher._apply_profile([])
         check("with every slot taken isolation is skipped, not started twice", "FINET_DATA_DIR" not in os.environ)
+
+        # Packaged builds use the same path: a second double-click must open a
+        # second window, not show the old "already running" refusal.
+        os.environ.pop("FINET_DATA_DIR", None)
+        launcher._is_frozen = lambda: True
+        launcher._profile_is_busy = lambda root: Path(root) == launcher.ROOT
+        launcher._apply_profile([])
+        check(
+            "a packaged second launch is isolated, not refused",
+            os.environ.get("FINET_DATA_DIR") == str(launcher._profile_root("dev2")),
+            str(os.environ.get("FINET_DATA_DIR")),
+        )
     finally:
         launcher._profile_is_busy = original
+        launcher._is_frozen = original_frozen
         for key, value in saved.items():
             if value is None:
                 os.environ.pop(key, None)

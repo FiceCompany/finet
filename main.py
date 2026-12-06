@@ -27,9 +27,11 @@ SRC = ROOT / "src"
 if SRC.is_dir() and str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-#: Fully isolated clients for side-by-side testing.  Each profile has its own
-#: accounts, database, downloads and single-instance lock, so two Fi.Net
-#: windows can run on one machine and talk to each other like two computers.
+#: Fully isolated clients for side-by-side use.  Each profile has its own
+#: accounts, database, downloads and instance marker, so several Fi.Net
+#: windows can run on one machine and talk to each other like separate
+#: computers.  A second plain launch is moved here automatically; it is never
+#: refused.
 PROFILES_DIR = ROOT / "profiles"
 _PROFILE_FLAGS = ("--profile", "-p")
 
@@ -40,8 +42,68 @@ def _profile_name(raw: str) -> str:
     return name[:32]
 
 
+def _writable_dir(path: Path) -> bool:
+    """Whether ``path`` can hold state, creating it when necessary."""
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        probe = path / f".write-test-{os.getpid()}"
+        probe.write_text("", encoding="ascii")
+        probe.unlink()
+        return True
+    except OSError:
+        return False
+
+
+def _per_user_data_root() -> Path:
+    """The per-user folder ``finet.core.config`` falls back to."""
+    appdata = os.environ.get("APPDATA") or os.environ.get("LOCALAPPDATA")
+    if appdata:
+        return Path(appdata) / "Fi.Net"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "Fi.Net"
+    xdg = os.environ.get("XDG_DATA_HOME", "").strip()
+    base = Path(os.path.expanduser(xdg)) if xdg else Path.home() / ".local" / "share"
+    return base / "finet"
+
+
+def _default_data_root() -> Path:
+    """Where the first, unflagged window stores accounts and the marker.
+
+    This mirrors :func:`finet.core.config._data_root` without importing it:
+    importing the module here would freeze ``DATA_ROOT`` before a profile had a
+    chance to set ``FINET_DATA_DIR``.  A portable build keeps data next to the
+    executable; an installation in a read-only folder uses the per-user folder,
+    which is also where the first window's instance marker lives.
+    """
+    if not _is_frozen():
+        return ROOT
+    if _writable_dir(ROOT):
+        return ROOT
+    return _per_user_data_root()
+
+
+#: Resolved lazily: a portable build keeps profiles next to the executable,
+#: while an installation in a read-only folder falls back to the per-user data
+#: folder so a second window still gets an isolated profile.
+_PROFILE_BASE: Path | None = None
+
+
+def _profiles_base() -> Path:
+    """The writable folder that holds the ``profiles`` directories."""
+    global _PROFILE_BASE
+    if _PROFILE_BASE is not None:
+        return _PROFILE_BASE
+    candidates = [PROFILES_DIR, _per_user_data_root() / "profiles"]
+    for candidate in candidates:
+        if _writable_dir(candidate):
+            _PROFILE_BASE = candidate
+            return candidate
+    _PROFILE_BASE = candidates[0]
+    return _PROFILE_BASE
+
+
 def _profile_root(name: str) -> Path:
-    return PROFILES_DIR / name
+    return _profiles_base() / name
 
 
 def _take_profile_arg(argv: list[str]) -> tuple[str, bool]:
@@ -97,10 +159,11 @@ def _apply_profile(argv: list[str] | None = None) -> None:
     """Point this process at its own data folder before ``finet`` is imported.
 
     ``FINET_DATA_DIR`` is read once, when ``finet.core.config`` is first
-    imported, so choosing a folder has to happen here.  A second source-mode
-    launch with no arguments gets the next free ``profiles/devN`` instead of
-    the "already running" refusal: the two windows then share no accounts,
-    tables or downloads, and LAN discovery sees them as two separate machines.
+    imported, so choosing a folder has to happen here.  A second launch with
+    no arguments gets the next free ``profiles/devN``: the windows then share
+    no accounts, tables or downloads, and LAN discovery sees them as separate
+    machines.  Multiple instances are always allowed; isolation only keeps
+    them from writing over each other's data.
     """
     args = sys.argv if argv is None else argv
     explicit, present = _take_profile_arg(args)
@@ -122,16 +185,16 @@ def _apply_profile(argv: list[str] | None = None) -> None:
         print(f"[info] Fi.Net profile {name!r}: {root}")
         return
 
-    # Tests, smoke runs and packaged builds keep the ordinary one-instance
-    # behaviour; the automatic second client is a source-checkout convenience.
+    # Explicit folders and test runs choose their own root.  Packaged builds
+    # take the same automatic second-profile path as a source checkout, so
+    # double-clicking Fi.Net again opens another window instead of refusing.
     if (
-        _is_frozen()
-        or os.environ.get("FINET_DATA_DIR", "").strip()
+        os.environ.get("FINET_DATA_DIR", "").strip()
         or os.environ.get("FINET_NO_INSTANCE_LOCK", "").strip()
         or os.environ.get("FINET_SMOKE", "").strip() not in ("", "0")
     ):
         return
-    if not _profile_is_busy(ROOT):
+    if not _profile_is_busy(_default_data_root()):
         return
 
     picked = _pick_test_profile()
@@ -365,9 +428,9 @@ def _smoke_check() -> int:
             lock_ok = lock_status == "ok" and lock is not None
             if lock is not None:
                 lock.unlock()
-            report("single-instance lock", lock_ok, lock_status)
+            report("instance marker", lock_ok, lock_status)
     except Exception as exc:
-        report("single-instance lock", False, f"{type(exc).__name__}: {exc}")
+        report("instance marker", False, f"{type(exc).__name__}: {exc}")
 
     if failures:
         print("SMOKE FAILED: " + ", ".join(failures))

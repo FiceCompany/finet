@@ -3,19 +3,19 @@ setlocal enabledelayedexpansion
 cd /d "%~dp0"
 
 REM ============================================================
-REM   Fi.Net Kennet (M3) 1.3.0 (WSS) - protected release
+REM   Fi.Net Kennet (M3) 1.3.1 (WSS) - protected release
 REM   Native build (Nuitka + Zig/MSVC ABI), no Python source in dist.
 REM ============================================================
 
-set "BUILD_NAME=Fi.Net Kennet (M3) 1.3.0 (WSS)"
+set "BUILD_NAME=Fi.Net Kennet (M3) 1.3.1 (WSS)"
 REM Kept free of parentheses: cmd.exe parses ')' inside variable expansions
 REM unpredictably in some blocks, and the shipped file name need not repeat
 REM the marketing name.
-set "EXE_NAME=FiNet-1.3.0-WSS.exe"
-set "RELEASE_ROOT=%~dp0..\Fi.Net Kennet (Module 3) 1.3.0 (WSS)"
-set "PAYLOAD_DIR=%RELEASE_ROOT%\FiNet-1.3.0-WSS-win64"
+set "EXE_NAME=FiNet-1.3.1-WSS.exe"
+set "RELEASE_ROOT=%~dp0..\Fi.Net Kennet (Module 3) 1.3 (WSS)"
+set "PAYLOAD_DIR=%RELEASE_ROOT%\FiNet-1.3.1-WSS-win64"
 set "PYTHON=C:\Python314\python.exe"
-set "OUTDIR=%~dp0dist_wss_1.3.0"
+set "OUTDIR=%~dp0dist_wss_1.3.1"
 set "DIST=%OUTDIR%\main.dist"
 set "BUILT_EXE=%DIST%\FiNet.exe"
 
@@ -110,8 +110,8 @@ echo.
   --company-name="Fice Company" ^
   --product-name="%BUILD_NAME%" ^
   --file-description="Fi.Net Kennet - decentralized messenger" ^
-  --file-version=1.3.0.0 ^
-  --product-version=1.3.0.0 ^
+  --file-version=1.3.1.0 ^
+  --product-version=1.3.1.0 ^
   --copyright="(c) 2026 Fice Company" ^
   --output-dir="%OUTDIR%" ^
   --output-filename=FiNet ^
@@ -172,7 +172,7 @@ if errorlevel 1 (
 )
 
 REM Self-check: resources, Qt platform, voice stack, QThread signals,
-REM manifest integrity and the single-instance lock.
+REM manifest integrity and the per-profile instance marker.
 echo.
 echo Running packaged smoke test...
 set "FINET_SMOKE=1"

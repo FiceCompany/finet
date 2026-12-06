@@ -80,6 +80,55 @@ def test_round_trip() -> None:
     check(tc.open_envelope(ka[0], "!!!not base64!!!") is None, "garbage is rejected")
 
 
+def test_hello_compatibility() -> None:
+    """A 1.3 hello must satisfy both its own and the 1.2.5 signature form."""
+    print("\n-- transport crypto: 1.2.5 hello compatibility --")
+    private, public = tc.signing_keypair(b"compat-test-secret")
+    check(private is not None and bool(public), "the test identity is usable")
+    if private is None:
+        return
+    payload = {
+        "peer_id": "peer-a",
+        "nid": "A" * 64,
+        "enc": "enc-public",
+        "enc_eph": "eph-public",
+        "port": 9400,
+        "ts": 1.0,
+        "nonce": "n",
+        "sign_pub": public,
+        "profile": {"nid": "A" * 64, "name": "A"},
+    }
+    legacy = tc.sign_hello(private, payload, legacy=True)
+    current = tc.sign_hello(private, payload)
+    check(bool(legacy) and bool(current), "both signatures are produced")
+    check(tc.verify_hello(payload, legacy, public), "a 1.2.5 verifier accepts the legacy form")
+    check(
+        tc.verify_hello(payload, current, public, allow_legacy=False),
+        "the strict verifier accepts the current form",
+    )
+    check(
+        not tc.verify_hello(payload, legacy, public, allow_legacy=False),
+        "the ephemeral-key signature is not accepted from the legacy form",
+    )
+
+    old_payload = {key: value for key, value in payload.items() if key != "enc_eph"}
+    old_sig = tc.sign_hello(private, old_payload, legacy=True)
+    check(
+        tc.verify_hello(old_payload, old_sig, public),
+        "a 1.2.5 hello without an ephemeral key still verifies",
+    )
+
+    swapped = dict(payload, enc_eph="attacker-key")
+    check(
+        tc.verify_hello(swapped, legacy, public),
+        "the legacy signature still verifies when read leniently",
+    )
+    check(
+        not tc.verify_hello(swapped, current, public, allow_legacy=False),
+        "but swapping the ephemeral key breaks the strict signature",
+    )
+
+
 def test_connection_enforcement() -> None:
     """A negotiated link must refuse plaintext, and pass it through otherwise."""
     print("\n-- transport crypto: link enforcement --")
@@ -104,6 +153,7 @@ def test_connection_enforcement() -> None:
 def main() -> int:
     test_key_agreement()
     test_round_trip()
+    test_hello_compatibility()
     test_connection_enforcement()
     print(f"\nTransport crypto checks: {'ALL PASS' if check.failed == 0 else str(check.failed) + ' FAILED'}")
     return 1 if check.failed else 0

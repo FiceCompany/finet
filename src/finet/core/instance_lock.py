@@ -1,14 +1,16 @@
-"""One Fi.Net process per data folder.
+"""Instance marker for a Fi.Net data folder.
 
-Two copies of the client share the same accounts, database, downloads and
-cache.  Running both at once is how a database gets corrupted and how the
-second window silently misses messages, so the second instance is refused.
+Several Fi.Net windows may run at once.  The launcher still needs to know
+whether a folder is already in use, so a second plain launch can be moved to
+its own ``profiles`` folder instead of two windows writing the same accounts,
+database and downloads.  This lock is that occupancy marker, not a refusal:
+the application keeps running even when the folder is busy.
 
 ``QLockFile`` is used instead of a named mutex because it records the owning
-PID: a crashed process does not leave the program permanently refusing to
-start.  A folder that cannot be locked at all (read-only medium, restricted
-ACL) is reported as ``permission`` and the caller continues without a lock
-rather than blocking the application.
+PID: a crashed process does not leave the folder looking busy forever.  A
+folder that cannot be locked at all (read-only medium, restricted ACL) is
+reported as ``permission`` and the caller continues without a marker rather
+than blocking the application.
 """
 from __future__ import annotations
 

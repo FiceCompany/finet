@@ -10,7 +10,7 @@ echo.
 REM ---- Куда класть готовый релиз ----------------------------------------------
 REM Имя папки = версия + канал: W/M/L (Windows/Mac/Linux),
 REM S/B/A/NS (Stable/Beta/Alpha/NotStable), S/NS (Secured/NotSecured).
-set "RELEASE_DIR=%~dp0..\Fi.Net Kennet (Module 3) 1.3.0 (FSS)"
+set "RELEASE_DIR=%~dp0..\Fi.Net Kennet (Module 3) 1.3.1 (FSS)"
 
 REM ---- 1. Найти Python с зависимостями проекта --------------------------------
 REM ``where`` не принимает абсолютный путь (invalid pattern), поэтому проверяем
@@ -149,8 +149,8 @@ echo.
   --company-name="Fice Company" ^
   --product-name="Fi.Net Module 3" ^
   --file-description="Fi.Net - децентрализованный мессенджер" ^
-  --file-version=1.3.0.0 ^
-  --product-version=1.3.0.0 ^
+  --file-version=1.3.1.0 ^
+  --product-version=1.3.1.0 ^
   --copyright="(c) 2026 Fice Company" ^
   --output-dir=dist ^
   --output-filename=FiNet ^
@@ -251,7 +251,7 @@ REM Инструкция и лицензия уже лежат внутри FiNe
 REM отдельная копия в корне релиза не нужна.
 
 if defined MAKEZIP (
-    set "ZIP=%RELEASE_DIR%\FiNet-1.3.0-FSS-win64.zip"
+    set "ZIP=%RELEASE_DIR%\FiNet-1.3.1-FSS-win64.zip"
     echo Упаковываю в zip...
     if exist "!ZIP!" del "!ZIP!"
     powershell -NoProfile -Command "Compress-Archive -Path '%RELEASE_DIR%\FiNet.dist' -DestinationPath '!ZIP!' -Force"

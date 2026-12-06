@@ -87,7 +87,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: FiNet-linux-x86_64
-          path: FiNet-1.3.0-linux-*.tar.gz
+          path: FiNet-1.3.1-linux-*.tar.gz
           if-no-files-found: error
           compression-level: 0
 
@@ -158,6 +158,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: FiNet-macos-${{ matrix.arch }}
-          path: FiNet-1.3.0-macos-*.zip
+          path: FiNet-1.3.1-macos-*.zip
           if-no-files-found: error
           compression-level: 0

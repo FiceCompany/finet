@@ -29,6 +29,32 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 logger = logging.getLogger("finet.firewall")
 
+PROGRAM_RULE = "Fi.Net program"
+
+
+def program_path() -> str:
+    """The packaged executable, or ``""`` when running from source.
+
+    Port rules cover the node (TCP) and LAN discovery (UDP), but the Mainline
+    DHT socket and the NAT-punch sockets bind *random* UDP ports.  Without a
+    rule for the program itself Windows drops every DHT reply, so the node
+    never learns about anybody outside the local network.  Each new build lives
+    at a new path, so the old per-program rule from earlier builds never
+    matches it.
+    """
+    if not (getattr(sys, "frozen", False) or "__compiled__" in globals()):
+        return ""
+    import os
+
+    exe = os.path.abspath(sys.argv[0]) if sys.argv and sys.argv[0] else ""
+    if not exe.lower().endswith(".exe"):
+        exe = os.path.abspath(sys.executable)
+    return exe if exe.lower().endswith(".exe") and os.path.isfile(exe) else ""
+
+
+def _ps_str(value: str) -> str:
+    return "'" + str(value).replace("'", "''") + "'"
+
 #: The ports other devices dial: the node (TCP), LAN discovery and NAT punch
 #: (UDP), and the Drop web handover range (TCP).  Built from the same
 #: constants the sockets bind, so the rules cannot drift from the listeners.
@@ -58,7 +84,7 @@ def _ps_enum(rules: Sequence[Tuple[int, str]]) -> str:
     return f"@({items})"
 
 
-def probe_script(rules: Sequence[Tuple[int, str]]) -> str:
+def probe_script(rules: Sequence[Tuple[int, str]], program: str = "") -> str:
     """PowerShell that exits 0 only when *every* rule is active on every profile.
 
     Localised ``netsh`` output is unreadable across languages, so the proof is
@@ -81,11 +107,22 @@ def probe_script(rules: Sequence[Tuple[int, str]]) -> str:
         " }"
         " if(-not $found){exit 1}"
         "}"
-        "exit 0"
+        + (
+            f"$prog={_ps_str(program)};$ok=$false;"
+            f"foreach($x in (Get-NetFirewallRule -DisplayName '{PROGRAM_RULE}')){{"
+            " $af=Get-NetFirewallApplicationFilter -AssociatedNetFirewallRule $x;"
+            " if($x.Enabled -eq 'True' -and $x.Action -eq 'Allow' -and $x.Direction -eq 'Inbound'"
+            "  -and $af.Program -eq $prog){$ok=$true}"
+            "}"
+            "if(-not $ok){exit 1}"
+            if program
+            else ""
+        )
+        + "exit 0"
     )
 
 
-def repair_script(rules: Sequence[Tuple[int, str]]) -> str:
+def repair_script(rules: Sequence[Tuple[int, str]], program: str = "") -> str:
     """PowerShell that adds missing rules and repairs stale ones — no duplicates.
 
     An existing rule is *set* to the all-profile allow instead of being added
@@ -117,7 +154,16 @@ def repair_script(rules: Sequence[Tuple[int, str]]) -> str:
         " Set-NetFirewallRule -DisplayName $_.Name -Enabled True -Action Allow "
         "  -Direction Inbound -Profile Any -ErrorAction SilentlyContinue"
         "}"
-        "exit 0"
+        + (
+            f"$prog={_ps_str(program)};"
+            f"Get-NetFirewallRule -DisplayName '{PROGRAM_RULE}' -ErrorAction SilentlyContinue "
+            "| Remove-NetFirewallRule -ErrorAction SilentlyContinue;"
+            f"New-NetFirewallRule -DisplayName '{PROGRAM_RULE}' -Direction Inbound "
+            "-Action Allow -Program $prog -Profile Any | Out-Null;"
+            if program
+            else ""
+        )
+        + "exit 0"
     )
 
 
@@ -138,14 +184,14 @@ def rules_active(rules: Optional[Sequence[Tuple[int, str]]] = None) -> bool:
     """True when every listener is reachable from other devices right now."""
     if sys.platform != "win32":
         return False
-    return _run_powershell(probe_script(rules or listen_rules()), 25.0)
+    return _run_powershell(probe_script(rules or listen_rules(), program_path()), 25.0)
 
 
 def repair_rules(rules: Optional[Sequence[Tuple[int, str]]] = None) -> bool:
     """Add/repair the rules in one elevated PowerShell — one UAC prompt."""
     if sys.platform != "win32":
         return False
-    script = repair_script(rules or listen_rules())
+    script = repair_script(rules or listen_rules(), program_path())
     elevated = (
         "$p=[IO.Path]::GetTempFileName()+'.ps1';"
         f"Set-Content -Path $p -Value @'\n{script}\n'@;"
@@ -236,6 +282,21 @@ def _plain_repair(rules: Sequence[Tuple[int, str]]) -> bool:
         ]
         try:
             done = subprocess.run(args, capture_output=True, timeout=8)
+            ok = ok and done.returncode == 0
+        except Exception:  # noqa: BLE001
+            ok = False
+    program = program_path()
+    if program:
+        try:
+            subprocess.run(
+                ["netsh", "advfirewall", "firewall", "delete", "rule", f"name={PROGRAM_RULE}"],
+                capture_output=True, timeout=8,
+            )
+            done = subprocess.run(
+                ["netsh", "advfirewall", "firewall", "add", "rule", f"name={PROGRAM_RULE}",
+                 "dir=in", "action=allow", f"program={program}", "profile=any"],
+                capture_output=True, timeout=8,
+            )
             ok = ok and done.returncode == 0
         except Exception:  # noqa: BLE001
             ok = False

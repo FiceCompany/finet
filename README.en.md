@@ -1,8 +1,8 @@
-# Fi.Net Kennet (Module 3) 1.3.0
+# Fi.Net Kennet (Module 3) 1.3.1
 
 [Русский](README.md) · **English**
 
-[![Version](https://img.shields.io/badge/version-1.3.0-blue.svg)](../../releases/latest)
+[![Version](https://img.shields.io/badge/version-1.3.1-blue.svg)](../../releases/latest)
 [![License](https://img.shields.io/badge/license-Source--Available-orange.svg)](LICENSE.en.md)
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey.svg)](#download-and-run)
 
@@ -17,18 +17,18 @@ and libraries are not required — everything is bundled.
 
 ### Windows
 
-1. Download `FiNet-1.3.0-FSS-win64.zip` and extract the **whole** `FiNet.dist`
+1. Download `FiNet-1.3.1-FSS-win64.zip` and extract the **whole** `FiNet.dist`
    folder.
 2. Run `FiNet.exe` from that folder.
 3. If SmartScreen appears, click “More info” → “Run anyway”.
 
 ### Linux (x86_64)
 
-1. Download `FiNet-1.3.0-linux-x86_64.tar.gz`.
+1. Download `FiNet-1.3.1-linux-x86_64.tar.gz`.
 2. Extract and run:
 
    ```bash
-   tar -xzf FiNet-1.3.0-linux-x86_64.tar.gz
+   tar -xzf FiNet-1.3.1-linux-x86_64.tar.gz
    ./FiNet.dist/FiNet
    ```
 
@@ -53,8 +53,8 @@ sudo apt install -y libportaudio2 libpulse0 libasound2t64 libegl1 libgl1 \
 ### macOS
 
 1. Download the archive for your architecture:
-   - `FiNet-1.3.0-macos-arm64.app.zip` — Apple Silicon (M1–M4), macOS 11+;
-   - `FiNet-1.3.0-macos-x86_64.app.zip` — Intel, macOS 10.13+.
+   - `FiNet-1.3.1-macos-arm64.app.zip` — Apple Silicon (M1–M4), macOS 11+;
+   - `FiNet-1.3.1-macos-x86_64.app.zip` — Intel, macOS 10.13+.
 2. Extract the archive and move `FiNet.app` to Applications (or run it from
    the extracted folder).
 3. First launch: right-click `FiNet.app` → “Open” → “Open”. The build is
@@ -143,6 +143,14 @@ It contains `users` (accounts), `files` (received files), `data` (database and
 history), `temp`, `sounds`, `banwords`, plus `finet.log` and `finet-crash.log`.
 To move everything to another computer, copy the whole data folder.
 
+Several Fi.Net windows may run on one machine. A second plain launch gets its
+own `profiles/devN` folder next to the program (or under the per-user data
+folder when the program is installed in a protected location), with separate
+accounts, database and downloads. A profile name can be chosen explicitly:
+`FiNet.exe --profile work`; `FINET_PROFILE=work` does the same for a shortcut.
+Profiles stay isolated and see the neighbouring windows as separate computers
+on the local network.
+
 ## Chat export
 
 A room history can be saved from the Fi.Servers or Fi.Fields admin panel:
@@ -180,14 +188,17 @@ For voice, calls and system-audio capture:
 pip install ".[voice]"
 ```
 
-Two instances on one machine (different ports):
+Several windows on one machine need no arguments: the second gets its own
+`profiles/dev2` folder and a free TCP port. Explicit profiles and ports:
 
 ```bash
 # Terminal 1
+set FINET_PROFILE=main     # Linux/macOS: export FINET_PROFILE=main
 set FINET_PORT=9400        # Linux/macOS: export FINET_PORT=9400
 python main.py
 
 # Terminal 2
+set FINET_PROFILE=second   # Linux/macOS: export FINET_PROFILE=second
 set FINET_PORT=9401        # Linux/macOS: export FINET_PORT=9401
 python main.py
 ```

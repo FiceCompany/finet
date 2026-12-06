@@ -1,8 +1,10 @@
-"""One running Fi.Net per data folder.
+"""Instance marker for a data folder.
 
-A second process must be refused, a released lock must become available again,
-and a crashed holder must not lock the program out forever.  The cross-process
-case runs in a child interpreter because QLockFile is process-scoped.
+The launcher uses the marker to give a second window its own profile, so a
+busy folder must be detectable, a released lock must become available again,
+and a crashed holder must not leave the folder looking busy forever.  The
+cross-process case runs in a child interpreter because QLockFile is
+process-scoped.
 """
 from __future__ import annotations
 
@@ -37,7 +39,7 @@ def main() -> int:
     sys.path.insert(0, str(SRC))
     from finet.core.instance_lock import acquire
 
-    print("-- single instance --")
+    print("-- instance marker --")
     checks: list[bool] = []
 
     with tempfile.TemporaryDirectory() as tmp:

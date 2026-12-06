@@ -2635,7 +2635,17 @@ class FinetNode:
             self._mark_pins_dirty()
         return True
 
-    def _hello(self, eph_out: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    def _hello(
+        self, eph_out: Optional[Dict[str, Any]] = None, current_sig: bool = False
+    ) -> Dict[str, Any]:
+        """The handshake hello.
+
+        ``sig`` normally covers the pre-1.3 field set so a 1.2.5 peer accepts
+        it; ``sig_eph`` signs the current set for 1.3.1 peers.  ``current_sig``
+        puts the current set in ``sig`` as well, which is the only form a 1.3.0
+        listener understands — used when answering such a peer or retrying a
+        dial that it just rejected.
+        """
         if self._enc_private is None:
             self._enc_private, self._enc_public = tcrypto.generate_keypair()
         # A fresh X25519 pair for this one connection.  The public half rides in
@@ -2676,7 +2686,14 @@ class FinetNode:
         if self._sign_private is not None:
             payload["nid"] = self.account.nid
             payload["sign_pub"] = self._sign_public
-            payload["sig"] = tcrypto.sign_hello(self._sign_private, payload)
+            # ``sig`` covers the 1.2.5 field set so an older client still
+            # accepts the handshake; ``sig_eph`` additionally binds the
+            # per-connection key for 1.3+ peers.  Old clients ignore the extra
+            # field, and 1.3 verifiers prefer it when present.
+            payload["sig"] = tcrypto.sign_hello(
+                self._sign_private, payload, legacy=not current_sig
+            )
+            payload["sig_eph"] = tcrypto.sign_hello(self._sign_private, payload)
         return {"action": "hello", "protocol": "finet/control", "payload": payload}
 
     def _adopt_connection(self, conn: PeerConnection) -> Optional[PeerConnection]:
@@ -2730,13 +2747,14 @@ class FinetNode:
         if not isinstance(profile, dict) or not isinstance(profile.get("nid"), str):
             return None
         signature = payload.get("sig")
+        signature_eph = payload.get("sig_eph")
         sign_pub = payload.get("sign_pub")
-        if not signature or not sign_pub:
+        if not sign_pub or not (signature or signature_eph):
             # Every node signs its hello (see ``__init__``).  An unsigned one is
             # an impostor's or a downgrade, so nothing it carries is believed.
             logger.warning("Rejected unsigned hello from %s", remote_id)
             return None
-        if signature or sign_pub:
+        if signature or signature_eph:
             try:
                 hello_ts = float(payload.get("ts"))
             except (TypeError, ValueError):
@@ -2744,7 +2762,27 @@ class FinetNode:
             if abs(time.time() - hello_ts) > HELLO_MAX_SKEW:
                 logger.warning("Rejected hello from %s: stale or future timestamp", remote_id)
                 return None
-            if not tcrypto.verify_hello(payload, signature, sign_pub):
+            # 1.3.1 sends a second signature over the canonical form that
+            # includes ``enc_eph``; 1.3.0 signed that form under ``sig`` alone,
+            # and a 1.2.5 hello has neither ``enc_eph`` nor ``sig_eph``.
+            # Whenever an ephemeral key is present, demand a signature that
+            # covers it: otherwise an on-path attacker could strip ``sig_eph``
+            # from a 1.3.1 hello, leave the legacy ``sig`` valid, and swap in
+            # their own session key.  Only a hello without ``enc_eph`` may use
+            # the legacy encoding, which is exactly the 1.2.5 shape.
+            if signature_eph:
+                signature_ok = tcrypto.verify_hello(
+                    payload, signature_eph, sign_pub, allow_legacy=False
+                )
+            elif payload.get("enc_eph"):
+                signature_ok = tcrypto.verify_hello(
+                    payload, signature, sign_pub, allow_legacy=False
+                )
+            else:
+                signature_ok = tcrypto.verify_hello(
+                    payload, signature, sign_pub, allow_legacy=True
+                )
+            if not signature_ok:
                 logger.warning("Rejected hello from %s: bad identity signature", remote_id)
                 return None
             nonce_key = f"{remote_id}:{payload.get('nonce')}"
@@ -2819,6 +2857,7 @@ class FinetNode:
         return str(exc) or "no answer"
 
     def _remember_dial_error(self, key: tuple[str, int], reason: str) -> None:
+        logger.info("Dial %s:%s failed: %s", key[0], key[1], reason)
         # Bounded: only endpoints we actually dial end up here, but a long-lived
         # node can still accumulate them across a session.
         if len(self._dial_error) > 256:
@@ -2827,37 +2866,56 @@ class FinetNode:
 
     async def _dial_once(self, host: str, port: int) -> Optional[PeerConnection]:
         key = (host, port)
-        writer = None
-        adopted = False
-        try:
-            reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(host, port, limit=HELLO_MAX_BYTES), timeout=5)
-            eph: Dict[str, Any] = {}
-            await asyncio.wait_for(write_packet(writer, self._hello(eph)), timeout=5)
-            hello = await read_packet(reader, timeout=5)
-            conn = self._connection_from_hello(hello, reader, writer, outbound=True)
-            if conn is None:
-                self._remember_dial_error(key, "not a Fi.Net peer")
+        # 1.2.5 and 1.3.1 accept the legacy signature.  A 1.3.0 listener knows
+        # only the form that covers ``enc_eph`` and closes the socket at once,
+        # so one quick retry switches to that form instead of dropping a whole
+        # version out of the mesh.  Real timeouts are not retried: they already
+        # consumed the five-second hello budget.
+        for current_sig in (False, True):
+            writer = None
+            adopted = False
+            sent_hello = False
+            started = time.monotonic()
+            try:
+                reader, writer = await asyncio.wait_for(
+                    asyncio.open_connection(host, port, limit=HELLO_MAX_BYTES), timeout=5)
+                eph: Dict[str, Any] = {}
+                await asyncio.wait_for(
+                    write_packet(writer, self._hello(eph, current_sig=current_sig)), timeout=5
+                )
+                sent_hello = True
+                hello = await read_packet(reader, timeout=5)
+                if hello is None:
+                    if sent_hello and not current_sig and time.monotonic() - started < 3.0:
+                        continue
+                    self._remember_dial_error(key, "not a Fi.Net peer")
+                    return None
+                conn = self._connection_from_hello(hello, reader, writer, outbound=True)
+                if conn is None:
+                    self._remember_dial_error(key, "not a Fi.Net peer")
+                    return None
+                # Both hellos are plaintext by necessity; encryption starts
+                # after them.  We dialled, so we are the initiator.
+                if not self._admit_transport(
+                    conn, hello, initiator=True, eph_private=eph.get("private")
+                ):
+                    return None
+                lift_read_limit(reader)
+                selected = self._adopt_connection(conn)
+                adopted = selected is conn
+                if adopted:
+                    await self._send_recent_gossip(conn)
+                    self._dial_error.pop(key, None)
+                return selected
+            except (OSError, ValueError, TypeError, asyncio.TimeoutError) as exc:
+                if sent_hello and not current_sig and time.monotonic() - started < 3.0:
+                    continue
+                self._remember_dial_error(key, self._dial_reason(exc))
                 return None
-            # Both hellos are plaintext by necessity; encryption starts after
-            # them.  We dialled, so we are the initiator.
-            if not self._admit_transport(
-                conn, hello, initiator=True, eph_private=eph.get("private")
-            ):
-                return None
-            lift_read_limit(reader)
-            selected = self._adopt_connection(conn)
-            adopted = selected is conn
-            if adopted:
-                await self._send_recent_gossip(conn)
-                self._dial_error.pop(key, None)
-            return selected
-        except (OSError, ValueError, TypeError, asyncio.TimeoutError) as exc:
-            self._remember_dial_error(key, self._dial_reason(exc))
-            return None
-        finally:
-            if writer is not None and not adopted:
-                writer.close()
+            finally:
+                if writer is not None and not adopted:
+                    writer.close()
+        return None
 
     async def _handle_client(self, reader, writer) -> None:
         task = asyncio.current_task()
@@ -2901,7 +2959,16 @@ class FinetNode:
             conn = self._connection_from_hello(hello, reader, writer)
             if conn is None:
                 return
-            await asyncio.wait_for(write_packet(writer, self._hello(eph)), timeout=5)
+            # A 1.3.0 peer signed the enc_eph form under ``sig`` and sends no
+            # ``sig_eph``; it cannot verify our usual pre-1.3 signature.  The
+            # hello we just verified tells us which form it speaks, so answer
+            # in that one.  Ongoing hellos are not signature-checked, so only
+            # the handshake needs this switch.
+            incoming = hello.get("payload") or {}
+            current_sig = bool(incoming.get("enc_eph")) and not incoming.get("sig_eph")
+            await asyncio.wait_for(
+                write_packet(writer, self._hello(eph, current_sig=current_sig)), timeout=5
+            )
             # Our hello went out in the clear, so the exchange is complete and
             # encryption can start.  We answered a dial, so we are the responder.
             if not self._admit_transport(

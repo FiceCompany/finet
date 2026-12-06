@@ -186,36 +186,66 @@ def signing_keypair(secret_material: bytes) -> Tuple[Optional[object], str]:
         return None, ""
 
 
-def hello_canonical(payload: dict) -> bytes:
-    """The exact fields a hello signature covers, in a stable encoding."""
-    fields = {
-        key: payload.get(key)
-        for key in ("peer_id", "nid", "enc", "enc_eph", "port", "ts", "nonce", "sign_pub", "profile")
-    }
+#: Fields the signature covers.  ``enc_eph`` is new in 1.3 and must stay inside
+#: the signature: otherwise an on-path attacker could swap the ephemeral key and
+#: silently remove forward secrecy.  Older 1.2.5 builds sign the same fields
+#: without it, which is why both encodings are accepted on read.
+_HELLO_FIELDS = (
+    "peer_id", "nid", "enc", "enc_eph", "port", "ts", "nonce", "sign_pub", "profile",
+)
+_HELLO_LEGACY_FIELDS = tuple(key for key in _HELLO_FIELDS if key != "enc_eph")
+
+
+def hello_canonical(payload: dict, legacy: bool = False) -> bytes:
+    """The exact fields a hello signature covers, in a stable encoding.
+
+    ``legacy=True`` produces the 1.2.5 encoding (no ``enc_eph``), used for the
+    signature field old clients verify.  A 1.3 node also sends a second
+    signature over the current encoding, so the ephemeral key stays bound
+    between two 1.3 nodes while a 1.2.5 peer still accepts the handshake.
+    """
+    keys = _HELLO_LEGACY_FIELDS if legacy else _HELLO_FIELDS
+    fields = {key: payload.get(key) for key in keys}
     raw = json.dumps(fields, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return b"finet.hello.v1|" + raw.encode("utf-8")
 
 
-def sign_hello(private_key, payload: dict) -> str:
+def sign_hello(private_key, payload: dict, legacy: bool = False) -> str:
     if private_key is None or not AVAILABLE:
         return ""
     try:
-        return base64.b64encode(private_key.sign(hello_canonical(payload))).decode("ascii")
+        return base64.b64encode(
+            private_key.sign(hello_canonical(payload, legacy=legacy))
+        ).decode("ascii")
     except Exception:
         return ""
 
 
-def verify_hello(payload: dict, signature: str, sign_pub: str) -> bool:
+def verify_hello(
+    payload: dict, signature: str, sign_pub: str, allow_legacy: bool = True
+) -> bool:
+    """Check a hello signature, accepting the pre-1.3 canonical form.
+
+    ``allow_legacy`` is disabled for the signature that covers ``enc_eph``:
+    that one has to be verified against the current encoding exactly, or the
+    ephemeral-key binding would be meaningless.
+    """
     if not AVAILABLE or not isinstance(payload, dict):
         return False
     if not isinstance(signature, str) or not signature or not isinstance(sign_pub, str) or not sign_pub:
         return False
     try:
         public = Ed25519PublicKey.from_public_bytes(base64.b64decode(sign_pub))
-        public.verify(base64.b64decode(signature), hello_canonical(payload))
-        return True
+        raw_sig = base64.b64decode(signature)
+        for legacy in ((False, True) if allow_legacy else (False,)):
+            try:
+                public.verify(raw_sig, hello_canonical(payload, legacy=legacy))
+                return True
+            except Exception:
+                continue
     except Exception:
         return False
+    return False
 
 
 def sign_bytes(private_key, data: bytes) -> str:

@@ -1050,8 +1050,6 @@ LANG_DICT: Dict[str, Dict[str, str]] = {
         "state_stopped": "остановлен",
         "state_error": "ошибка",
         "gif_tile_default": "Гиф",
-        "single_instance_title": "Fi.Net уже запущен",
-        "single_instance_text": "Второй экземпляр Fi.Net писал бы в те же аккаунты, базу и загрузки. Закрой уже запущенное окно и попробуй снова.",
     },
     "EN": {
         "app_title": "Fi.Net",
@@ -2099,8 +2097,6 @@ LANG_DICT: Dict[str, Dict[str, str]] = {
         "state_stopped": "stopped",
         "state_error": "error",
         "gif_tile_default": "GIF",
-        "single_instance_title": "Fi.Net is already running",
-        "single_instance_text": "A second Fi.Net instance would write to the same accounts, database and downloads. Close the running window and try again.",
     },
 }
 

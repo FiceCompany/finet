@@ -135,25 +135,27 @@ def main() -> int:
         app.setApplicationName("Fi.Net")
         app.setQuitOnLastWindowClosed(False)  # Don't quit when auth closes
 
-        # Two clients sharing one data folder corrupt the account database and
-        # silently lose messages.  Smoke runs and UI tests opt out explicitly.
+        # The lock is only an occupancy marker for the launcher, which uses it
+        # to give a second window its own profile folder.  It is deliberately
+        # not a refusal: two Fi.Net windows may run at once.  A busy folder
+        # here means the launch explicitly reused another window's profile (or
+        # two launches raced); the window still starts, and the existing
+        # profile picker is what keeps the ordinary case isolated.
         instance_lock = None
         if not os.environ.get("FINET_SMOKE", "").strip() and not os.environ.get(
             "FINET_NO_INSTANCE_LOCK", ""
         ).strip():
             from finet.core.instance_lock import acquire as acquire_instance_lock
-            from finet.ui.i18n import T
 
             instance_lock, lock_status = acquire_instance_lock(DATA_ROOT)
             if lock_status == "busy":
-                logging.info("Another Fi.Net instance holds %s", DATA_ROOT)
-                QMessageBox.information(
-                    None, T("single_instance_title"), T("single_instance_text")
+                logging.info(
+                    "Another Fi.Net instance already uses %s; starting anyway",
+                    DATA_ROOT,
                 )
-                return 0
             if lock_status == "permission":
                 logging.warning(
-                    "Single-instance lock is not writable in %s; continuing without it",
+                    "Instance marker is not writable in %s; continuing without it",
                     DATA_ROOT,
                 )
 

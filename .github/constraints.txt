@@ -1,4 +1,4 @@
-# Versions verified by the Windows 1.3.0 build.  Keeping the CI build on the
+# Versions verified by the Windows 1.3.1 build.  Keeping the CI build on the
 # same set avoids a release that only breaks because a dependency changed.
 PyQt6==6.10.2
 PyQt6-Qt6==6.10.1
