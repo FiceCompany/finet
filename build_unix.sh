@@ -183,16 +183,45 @@ if [ ! -x "$BIN" ]; then
 fi
 
 find "$DIST" -name .DS_Store -delete 2>/dev/null || true
-cp -f RELEASE_README.txt "$DIST/README-RU.txt"
-cp -f LICENSE.md "$DIST/LICENSE.md"
-cp -f LICENSE.en.md "$DIST/LICENSE.en.md"
-cp -f LICENSE.es.md "$DIST/LICENSE.es.md"
+DOCS_DIR="$DIST"
+if [ "$MODE" = "app" ]; then
+  DOCS_DIR="$OUT/FiNet.app/Contents/Resources"
+  mkdir -p "$DOCS_DIR"
+fi
+cp -f RELEASE_README.txt "$DOCS_DIR/README-RU.txt"
+cp -f LICENSE.md "$DOCS_DIR/LICENSE.md"
+cp -f LICENSE.en.md "$DOCS_DIR/LICENSE.en.md"
+cp -f LICENSE.es.md "$DOCS_DIR/LICENSE.es.md"
 
 "$PYTHON" tools/sign_release.py "$DIST" --key "$KEY"
 "$PYTHON" tools/verify_release.py "$DIST"
 
+if [ "$MODE" = "app" ]; then
+  # Nuitka ad-hoc signs the bundle, and adding the manifest and the docs
+  # breaks that seal, so sign the finished bundle again.
+  codesign --force --deep --sign - "$OUT/FiNet.app"
+fi
+
 # Headless machine? Prefix with: QT_QPA_PLATFORM=offscreen
-FINET_SMOKE=1 "$BIN"
+smoke_status=0
+PYTHONUNBUFFERED=1 FINET_SMOKE=1 "$BIN" || smoke_status=$?
+if [ "$smoke_status" -ne 0 ]; then
+  if [ "$OS" = "Darwin" ]; then
+    echo "Smoke test exited with $smoke_status; collecting macOS diagnostics..." >&2
+    reports="$HOME/Library/Logs/DiagnosticReports"
+    newest="$(ls -t "$reports"/FiNet* 2>/dev/null | head -n 1 || true)"
+    if [ -z "$newest" ] && [ -d "$reports" ]; then
+      newest="$(ls -t "$reports"/* 2>/dev/null | head -n 1 || true)"
+    fi
+    if [ -n "$newest" ]; then
+      echo "--- macOS crash report: $newest" >&2
+      cat "$newest" >&2
+    else
+      echo "No crash report found in $reports" >&2
+    fi
+  fi
+  exit "$smoke_status"
+fi
 
 # Remove the per-user folders created by the smoke run before packaging.
 rm -rf "$DIST"/{users,files,temp,data,sounds,banwords,icons}

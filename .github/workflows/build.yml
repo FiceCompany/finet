@@ -20,6 +20,7 @@ env:
   PYTHON_VERSION: "3.13"
   NUITKA_VERSION: "4.4"
   PYTHONIOENCODING: "utf-8"
+  PYTHONUNBUFFERED: "1"
 
 jobs:
   linux:
@@ -154,7 +155,7 @@ jobs:
         env:
           FINET_SKIP_TESTS: "1"
           QT_QPA_PLATFORM: offscreen
-        run: bash build_unix.sh
+        run: bash build_unix.sh --app
 
       - name: Upload the archive
         uses: actions/upload-artifact@v4
