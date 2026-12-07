@@ -26,7 +26,7 @@ jobs:
           python-version: "3.13"
 
       - name: Install the networking dependencies
-        run: python -m pip install "cryptography>=42"
+        run: python -m pip install "cryptography>=42" "aiosqlite>=0.20" "aiohttp>=3.9"
 
       - name: Stay online on the public DHT
         run: python tools/wan_probe.py --seconds "${{ github.event.inputs.seconds }}" --label runner
