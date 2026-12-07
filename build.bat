@@ -30,7 +30,7 @@ echo Python: %PYTHON%
 if errorlevel 1 (
     echo [ОШИБКА] Не хватает зависимостей. Выполните:
     echo     "%PYTHON%" -m pip install -r requirements.txt
-    echo     "%PYTHON%" -m pip install sounddevice aiortc av webrtcvad soundcard
+    echo     "%PYTHON%" -m pip install sounddevice aiortc av webrtcvad-wheels soundcard
     goto :fail
 )
 
