@@ -99,6 +99,27 @@ def main() -> int:
         )
         (root / "evil.dll").unlink()
 
+        # macOS: codesign rewrites the launcher while sealing the bundle, so
+        # the build signs a manifest that deliberately excludes it.  Changes
+        # to that file must not fail verification; everything else still must.
+        (root / "FiNet").write_bytes(b"launcher")
+        mac_manifest = build_manifest(root, exclude=["FiNet"])
+        (root / MANIFEST_NAME).write_bytes(mac_manifest)
+        (root / SIGNATURE_NAME).write_bytes(key.sign(mac_manifest))
+        problems = verify_release(root, public)
+        checks.append(_check("excluded launcher verifies", problems == [], str(problems)))
+
+        (root / "FiNet").write_bytes(b"launcher rewritten by codesign")
+        problems = verify_release(root, public)
+        checks.append(_check("excluded launcher may change", problems == [], str(problems)))
+
+        (root / "lib" / "thing.dll").write_bytes(b"tampered")
+        problems = verify_release(root, public)
+        checks.append(
+            _check("other files still checked", _has(problems, "lib/thing.dll"), str(problems))
+        )
+        (root / "lib" / "thing.dll").write_bytes(b"dll")
+
         (root / MANIFEST_NAME).unlink()
         problems = verify_release(root, public)
         checks.append(

@@ -193,7 +193,15 @@ cp -f LICENSE.md "$DOCS_DIR/LICENSE.md"
 cp -f LICENSE.en.md "$DOCS_DIR/LICENSE.en.md"
 cp -f LICENSE.es.md "$DOCS_DIR/LICENSE.es.md"
 
-"$PYTHON" tools/sign_release.py "$DIST" --key "$KEY"
+# codesign rewrites the main executable while sealing the bundle, so a hash
+# taken before signing can never match it.  Leave FiNet out of the manifest on
+# macOS; the platform code signature protects that file, the manifest covers
+# every other shipped binary and data file.
+if [ "$MODE" = "app" ]; then
+  "$PYTHON" tools/sign_release.py "$DIST" --key "$KEY" --exclude FiNet
+else
+  "$PYTHON" tools/sign_release.py "$DIST" --key "$KEY"
+fi
 "$PYTHON" tools/verify_release.py "$DIST"
 
 if [ "$MODE" = "app" ]; then

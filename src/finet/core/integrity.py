@@ -72,12 +72,21 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def build_manifest(root: Path) -> bytes:
-    """Deterministic manifest bytes for every immutable file under ``root``."""
+def build_manifest(root: Path, exclude: Iterable[str] = ()) -> bytes:
+    """Deterministic manifest bytes for every immutable file under ``root``.
+
+    ``exclude`` lists paths relative to ``root`` that the manifest must not
+    cover.  macOS uses it for the main executable: ``codesign`` rewrites that
+    file while sealing the bundle, so a hash taken before signing can never
+    match.  The platform code signature protects the executable instead.
+    """
     root = Path(root)
+    skipped = {Path(item).as_posix() for item in exclude}
     files: dict[str, dict[str, object]] = {}
     for path in _iter_manifest_files(root):
         rel = path.relative_to(root).as_posix()
+        if rel in skipped:
+            continue
         files[rel] = {"sha256": sha256_file(path), "size": path.stat().st_size}
     doc = {"schema": SCHEMA, "product": PRODUCT, "files": files}
     text = json.dumps(doc, ensure_ascii=False, sort_keys=True, separators=(",", ":"))

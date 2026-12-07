@@ -74,7 +74,7 @@ def _generate(path: Path, force: bool) -> int:
     return 0
 
 
-def _sign(dist: Path, key_path: Path) -> int:
+def _sign(dist: Path, key_path: Path, exclude: list[str] | None = None) -> int:
     dist = dist.resolve()
     if not dist.is_dir():
         print(f"not a directory: {dist}", file=sys.stderr)
@@ -83,7 +83,7 @@ def _sign(dist: Path, key_path: Path) -> int:
         print("refusing to sign with a key that lives inside the distribution", file=sys.stderr)
         return 1
     key = _load_key(key_path)
-    manifest = build_manifest(dist)
+    manifest = build_manifest(dist, exclude or ())
     (dist / MANIFEST_NAME).write_bytes(manifest)
     (dist / SIGNATURE_NAME).write_bytes(key.sign(manifest))
     raw = _raw_public(key)
@@ -123,13 +123,20 @@ def main() -> int:
     )
     parser.add_argument("--generate-key", metavar="PATH", help="create a new private key")
     parser.add_argument("--force", action="store_true", help="overwrite an existing key")
+    parser.add_argument(
+        "--exclude",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="file relative to the distribution that the manifest must skip",
+    )
     args = parser.parse_args()
 
     if args.generate_key:
         return _generate(Path(args.generate_key), args.force)
     if not args.dist:
         parser.error("a distribution directory is required unless --generate-key is used")
-    return _sign(Path(args.dist), Path(args.key))
+    return _sign(Path(args.dist), Path(args.key), args.exclude)
 
 
 if __name__ == "__main__":
