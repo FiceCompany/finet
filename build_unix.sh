@@ -201,6 +201,19 @@ cp -f LICENSE.md "$DOCS_DIR/LICENSE.md"
 cp -f LICENSE.en.md "$DOCS_DIR/LICENSE.en.md"
 cp -f LICENSE.es.md "$DOCS_DIR/LICENSE.es.md"
 
+if [ "$MODE" = "app" ]; then
+  # The PyQt6 wheel is a framework build: QtCore's QLibraryInfo looks for
+  # QtCore.framework, but Nuitka ships the framework binary as a plain dylib
+  # next to the executable.  Without qt.conf Qt dereferences the resulting
+  # NULL CFBundleRef and segfaults on the first Qt import.  A qt.conf in
+  # Resources supplies the paths directly and avoids that lookup.
+  cat > "$DOCS_DIR/qt.conf" <<'EOF'
+[Paths]
+Prefix = MacOS
+Plugins = PyQt6/Qt6/plugins
+EOF
+fi
+
 # codesign rewrites the main executable while sealing the bundle, so a hash
 # taken before signing can never match it.  Leave FiNet out of the manifest on
 # macOS; the platform code signature protects that file, the manifest covers
