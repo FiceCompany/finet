@@ -91,8 +91,8 @@ Fi.Net — децентрализованный P2P-мессенджер. Цен
 Вариант 1 — готовая сборка (Python и библиотеки устанавливать НЕ нужно):
 
   Windows:
-    1. Распакуйте FiNet-1.3.1-FSS-win64.zip целиком.
-    2. Запустите FiNet.dist\FiNet.exe.
+    1. Распакуйте FiNet-1.3.1-WSS-win64.zip целиком.
+    2. Запустите FiNet.dist\FiNet-1.3.1-WSS.exe.
 
   Linux (x86_64):
     1. tar -xzf FiNet-1.3.1-linux-x86_64.tar.gz
@@ -162,7 +162,7 @@ macOS может заблокировать сборку через Gatekeeper: 
 
 ГДЕ ХРАНЯТСЯ ДАННЫЕ
 -------------------
-Рядом с программой (Windows: FiNet.dist\FiNet.exe, Linux: FiNet.dist/FiNet,
+Рядом с программой (Windows: FiNet.dist\FiNet-1.3.1-WSS.exe, Linux: FiNet.dist/FiNet,
 macOS: FiNet.app/Contents/MacOS/FiNet) или с main.py при запуске из исходников:
 
   users\    — аккаунты (зашифрованные файлы .fdbt)
