@@ -182,6 +182,14 @@ if [ ! -x "$BIN" ]; then
   exit 1
 fi
 
+# CFBundleGetMainBundle() only locates FiNet.app when argv[0] is an absolute
+# path; with a relative one it returns NULL and Qt's QLibraryInfo dereferences
+# it inside CoreFoundation (SIGSEGV in __CFCheckCFInfoPACSignature).
+case "$BIN" in
+  /*) ;;
+  *) BIN="$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")" ;;
+esac
+
 find "$DIST" -name .DS_Store -delete 2>/dev/null || true
 DOCS_DIR="$DIST"
 if [ "$MODE" = "app" ]; then

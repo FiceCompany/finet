@@ -272,6 +272,33 @@ def _smoke_check() -> int:
     report("users dir", cfg.USERS_DIR.is_dir(), str(cfg.USERS_DIR))
     report("downloads dir", cfg.DOWNLOADS_DIR.is_dir(), str(cfg.DOWNLOADS_DIR))
 
+    # Qt's QLibraryInfo calls CFBundleCopyBundleURL(CFBundleGetMainBundle()).
+    # CoreFoundation returns NULL when argv[0] is not an absolute path, and Qt
+    # then crashes inside CoreFoundation instead of raising a Python error.
+    # Fail cleanly here so the packaging log names the real problem.
+    if sys.platform == "darwin" and cfg._is_frozen():
+        try:
+            import ctypes
+            import ctypes.util
+
+            cf = ctypes.CDLL(
+                ctypes.util.find_library("CoreFoundation")
+                or "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
+            )
+            cf.CFBundleGetMainBundle.restype = ctypes.c_void_p
+            if cf.CFBundleGetMainBundle():
+                print("[ok] main bundle")
+            else:
+                print("[FAIL] main bundle :: CFBundleGetMainBundle returned NULL")
+                print(
+                    "[hint] launch the executable by its absolute path inside FiNet.app",
+                    file=sys.stderr,
+                )
+                return 1
+        except Exception as exc:
+            # The check is diagnostic only; never fail the build over ctypes.
+            print(f"[info] main bundle check skipped :: {type(exc).__name__}: {exc}")
+
     for module in (
         "PyQt6.QtWidgets",
         "PyQt6.QtMultimedia",
