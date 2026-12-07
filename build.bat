@@ -26,7 +26,7 @@ if not exist "%PYTHON%" (
 )
 echo Python: %PYTHON%
 
-"%PYTHON%" -c "import PyQt6, aiortc, av, sounddevice, webrtcvad, numpy, cryptography, soundcard, cv2" 2>nul
+"%PYTHON%" -c "import PyQt6, aiortc, av, sounddevice, webrtcvad, numpy, cryptography, soundcard, cv2"
 if errorlevel 1 (
     echo [ОШИБКА] Не хватает зависимостей. Выполните:
     echo     "%PYTHON%" -m pip install -r requirements.txt

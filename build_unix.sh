@@ -203,8 +203,15 @@ if [ "$MODE" = "app" ]; then
   # loading PyQt6 segfaults (__CFCheckCFInfoPACSignature).  Verify the whole
   # tree afterwards, so a broken nested signature fails here instead of in the
   # smoke run.
+  #
+  # codesign treats every file in Contents/MacOS as code, and it cannot sign
+  # the JSON manifest.  Move the manifest and its signature to Resources
+  # first; integrity.verify_release() looks there as a fallback.
+  mkdir -p "$OUT/FiNet.app/Contents/Resources"
+  mv -f "$DIST/FiNet.manifest" "$DIST/FiNet.manifest.sig" "$OUT/FiNet.app/Contents/Resources/"
   codesign --force --sign - "$OUT/FiNet.app"
   codesign --verify --deep --strict --verbose=2 "$OUT/FiNet.app"
+  "$PYTHON" tools/verify_release.py "$DIST"
 fi
 
 # Headless machine? Prefix with: QT_QPA_PLATFORM=offscreen

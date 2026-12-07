@@ -38,7 +38,7 @@ if not exist "%SIGN_KEY%" (
     exit /b 1
 )
 
-"%PYTHON%" -c "import PyQt6, aiortc, av, sounddevice, webrtcvad, numpy, cryptography, soundcard, cv2" 2>nul
+"%PYTHON%" -c "import PyQt6, aiortc, av, sounddevice, webrtcvad, numpy, cryptography, soundcard, cv2"
 if errorlevel 1 (
     echo [ERROR] Build dependencies are missing for %PYTHON%
     exit /b 1

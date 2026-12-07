@@ -90,11 +90,28 @@ def _public_key_bytes(public_key: bytes | None) -> bytes:
     return bytes.fromhex(PUBLIC_KEY_HEX)
 
 
+def _manifest_dir(root: Path) -> Path:
+    """Directory holding the signed manifest for ``root``.
+
+    macOS app bundles keep the executable in ``Contents/MacOS``.  Code signing
+    treats every file in that directory as executable code, so the build moves
+    the manifest and its signature to ``Contents/Resources`` before signing
+    the bundle.  Keep looking next to the executable first so Linux, Windows
+    and plain standalone builds are unchanged.
+    """
+    candidates = (root, root.parent / "Resources", root / "Contents" / "Resources")
+    for candidate in candidates:
+        if (candidate / MANIFEST_NAME).is_file():
+            return candidate
+    return root
+
+
 def verify_release(root: Path | None = None, public_key: bytes | None = None) -> list[str]:
     """Return a list of integrity problems; an empty list means the build is intact."""
     root = Path(root) if root is not None else _exe_dir()
-    manifest_path = root / MANIFEST_NAME
-    signature_path = root / SIGNATURE_NAME
+    manifest_dir = _manifest_dir(root)
+    manifest_path = manifest_dir / MANIFEST_NAME
+    signature_path = manifest_dir / SIGNATURE_NAME
     if not manifest_path.is_file():
         return [f"missing {MANIFEST_NAME}"]
     if not signature_path.is_file():

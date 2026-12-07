@@ -17,10 +17,10 @@ websockets>=12.0
 sounddevice>=0.4.6      # захват/вывод микрофона (PortAudio) — VAD, mute, deafen
 aiortc>=1.9.0           # WebRTC (Opus/RTP) для звонков t2t и peer-mesh ГЧ
 av>=12.0.0              # PyAV: аудиокадры для aiortc
-# webrtcvad 2.0.10 has no wheels for Python 3.12+; the maintained fork ships
-# the same module as a binary wheel for Linux and macOS.
-webrtcvad>=2.0.10; platform_system == "Windows"       # Voice Activity Detection — зелёный индикатор речи
-webrtcvad-wheels>=2.0.14; platform_system != "Windows"  # тот же webrtcvad, готовые wheels
+# The original webrtcvad 2.0.10 has no wheels for Python 3.12+ and imports the
+# removed pkg_resources API.  The maintained fork ships binary wheels for
+# Windows, Linux and macOS, so the same package works on every platform.
+webrtcvad-wheels>=2.0.14  # Voice Activity Detection — зелёный индикатор речи
 # Захват СИСТЕМНОГО звука (loopback WASAPI).  Именно soundcard, а не
 # sounddevice: PortAudio не умеет loopback на Windows.  Без него галочка
 # «системный звук» в демонстрации экрана недоступна.
