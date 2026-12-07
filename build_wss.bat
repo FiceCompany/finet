@@ -20,8 +20,12 @@ set "DIST=%OUTDIR%\main.dist"
 set "BUILT_EXE=%DIST%\FiNet.exe"
 
 if not exist "%PYTHON%" (
-    echo [ERROR] Python not found: %PYTHON%
-    exit /b 1
+    where python >nul 2>&1
+    if errorlevel 1 (
+        echo [ERROR] Python not found: %PYTHON%
+        exit /b 1
+    )
+    set "PYTHON=python"
 )
 
 set "SIGN_KEY=keys\manifest_signing.key"
@@ -64,6 +68,8 @@ REM 3.13+, so use Nuitka's bundled Zig compiler (MSVC ABI).  It is downloaded
 REM once into the Nuitka cache and keeps the build reproducible without
 REM modifying the user's Visual Studio installation.
 set "CC_BACKEND=--zig"
+REM CI runners have a full MSVC toolchain; use it instead of downloading Zig.
+if /I "%FINET_CC%"=="msvc" set "CC_BACKEND="
 
 echo Building %BUILD_NAME%
 echo   Python:  %PYTHON%

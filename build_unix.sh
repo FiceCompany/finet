@@ -150,7 +150,7 @@ if [ "$OS" = "Darwin" ]; then
       --macos-create-app-bundle
       --macos-app-name="Fi.Net"
       --macos-signed-app-name=com.ficecompany.finet
-      --macos-app-version=1.3.0
+      --macos-app-version=1.3.1
       --macos-app-protected-resource="NSMicrophoneUsageDescription:Fi.Net records voice messages and calls."
       --macos-app-protected-resource="NSCameraUsageDescription:Fi.Net uses the camera for video calls."
     )
@@ -197,9 +197,14 @@ cp -f LICENSE.es.md "$DOCS_DIR/LICENSE.es.md"
 "$PYTHON" tools/verify_release.py "$DIST"
 
 if [ "$MODE" = "app" ]; then
-  # Nuitka ad-hoc signs the bundle, and adding the manifest and the docs
-  # breaks that seal, so sign the finished bundle again.
-  codesign --force --deep --sign - "$OUT/FiNet.app"
+  # Nuitka ad-hoc signs every nested binary itself.  Adding the manifest and
+  # the docs breaks the outer bundle seal, so re-sign the outer bundle only:
+  # ``--deep`` re-signs the Qt frameworks too and leaves them in a state where
+  # loading PyQt6 segfaults (__CFCheckCFInfoPACSignature).  Verify the whole
+  # tree afterwards, so a broken nested signature fails here instead of in the
+  # smoke run.
+  codesign --force --sign - "$OUT/FiNet.app"
+  codesign --verify --deep --strict --verbose=2 "$OUT/FiNet.app"
 fi
 
 # Headless machine? Prefix with: QT_QPA_PLATFORM=offscreen
@@ -237,15 +242,15 @@ rm -rf "$DIST"/{users,files,temp,data,sounds,banwords,icons}
 rm -f "$DIST/finet.log" "$DIST/finet-crash.log" "$DIST/finet-integrity.log" "$DIST/.finet-instance.lock"
 
 if [ "$OS" = "Linux" ]; then
-  tar -C "$OUT" -czf "FiNet-1.3.0-linux-$(uname -m).tar.gz" FiNet.dist
+  tar -C "$OUT" -czf "FiNet-1.3.1-linux-$(uname -m).tar.gz" FiNet.dist
   echo "DONE: $BIN"
 else
   ARCH="$(uname -m)"
   if [ "$MODE" = "app" ]; then
-    ditto -c -k --sequesterRsrc --keepParent "$OUT/FiNet.app" "FiNet-1.3.0-macos-$ARCH.app.zip"
+    ditto -c -k --sequesterRsrc --keepParent "$OUT/FiNet.app" "FiNet-1.3.1-macos-$ARCH.app.zip"
     echo "DONE: $OUT/FiNet.app"
   else
-    ditto -c -k --sequesterRsrc --keepParent "$OUT/FiNet.dist" "FiNet-1.3.0-macos-$ARCH.zip"
+    ditto -c -k --sequesterRsrc --keepParent "$OUT/FiNet.dist" "FiNet-1.3.1-macos-$ARCH.zip"
     echo "DONE: $BIN"
   fi
 fi
