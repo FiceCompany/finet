@@ -1,6 +1,8 @@
 Licencia de código disponible de Fi.Net 1.0
 Licencia del código fuente de Fi.Net, versión 1.0
 
+[Русский](LICENSE.md) · [English](LICENSE.en.md) · **Español**
+
 Copyright © 2026 Felix Baroyan (Fice Company).
 Todos los derechos reservados.
 
