@@ -51,6 +51,7 @@ from finet.core.config import (
     TRANSPORT_CONNECTIONS,
     TRANSPORT_DHT,
     TRANSPORT_SERVER,
+    set_custom_ice_servers,
 )
 from finet.network.relay import ROLE_DIRECT, ROLE_RELAYED
 from finet.ui.i18n import T
@@ -578,6 +579,12 @@ class NetworkSettingsTab(QWidget):
         self.own_server.setPlaceholderText(T("net_server_placeholder"))
         self.own_server_caption = QLabel(T("net_server_address"))
         server_form.addRow(self.own_server_caption, self.own_server)
+        self.turn_servers = QLineEdit(
+            ", ".join(str(x) for x in (getattr(self.account, "turn_servers", []) or []) if x)
+        )
+        self.turn_servers.setPlaceholderText(T("net_turn_placeholder"))
+        self.turn_servers_caption = QLabel(T("net_turn_servers"))
+        server_form.addRow(self.turn_servers_caption, self.turn_servers)
         self.btn_server_apply = QPushButton(T("net_server_apply"))
         self.btn_server_apply.clicked.connect(self._on_server_apply)
         server_form.addRow("", self.btn_server_apply)
@@ -587,7 +594,7 @@ class NetworkSettingsTab(QWidget):
         # The close prompt's Save must apply the address, not silently do
         # nothing because this bar has no button of its own.
         self.unsaved = UnsavedBar(self._on_server_apply, show_button=False)
-        self.unsaved.watch(self.own_server)
+        self.unsaved.watch(self.own_server, self.turn_servers)
         server_form.addRow(self.unsaved)
         self.own_server_state_label = QLabel("—")
         self.own_server_state_label.setWordWrap(True)
@@ -865,7 +872,13 @@ class NetworkSettingsTab(QWidget):
                     T("net_server_invalid", reason=str(exc))
                 )
                 return False
-        self._persist_network(own_server=address)
+        turns = [
+            s.strip()
+            for s in self.turn_servers.text().replace("\n", ",").split(",")
+            if s.strip()
+        ]
+        self._persist_network(own_server=address, turn_servers=turns)
+        set_custom_ice_servers(turns, address)
         self.unsaved.set_saved()
         self.own_server_state_label.setText(T("net_server_saved"))
         self._render_quick()
@@ -1245,6 +1258,8 @@ class NetworkSettingsTab(QWidget):
         self.bootstrap.setPlaceholderText(T("bootstrap_placeholder"))
         self.applies_note.setText(T("conn_applies_now"))
         self.own_server_caption.setText(T("net_server_address"))
+        self.turn_servers_caption.setText(T("net_turn_servers"))
+        self.turn_servers.setPlaceholderText(T("net_turn_placeholder"))
         self.btn_server_apply.setText(T("net_server_apply"))
         self.unsaved.retranslate()
         self.own_server_state_caption.setText(T("net_server_state"))

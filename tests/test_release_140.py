@@ -733,6 +733,182 @@ def test_call_detach_outbox_sort_and_no_comparisons() -> None:
         check("hamachi" not in txt and "radmin" not in txt, f"i18n[{lang}] contains no product comparisons")
 
 
+def test_six_approved_140_features() -> None:
+    print("\n-- 1.4.0: TURN/ICE, device sync, file pre-announce, Field sync, adaptive screen, tray --")
+    from finet.core.config import PROTOCOL_SERVER, PROTOCOL_SYNC, set_custom_ice_servers, webrtc_ice_servers
+    from finet.network.thread import NetworkThread
+    from finet.services.server_service import ServerService
+    from finet.ui.hub import SettingsTab
+    from finet.ui.i18n import set_lang
+    from finet.ui.network_settings import NetworkSettingsTab
+    from finet.ui.screen_share import ScreenViewerWindow
+
+    # #5 Custom TURN/ICE relays
+    set_custom_ice_servers(["turn:u1:p1@relay.example.org:3478"], own_server="10.20.30.40:9400")
+    try:
+        ice = webrtc_ice_servers()
+        check(
+            any(
+                s.get("urls") == "turn:relay.example.org:3478"
+                and s.get("username") == "u1"
+                and s.get("credential") == "p1"
+                for s in ice
+            ),
+            "set_custom_ice_servers parses TURN credentials into webrtc_ice_servers()",
+            str(ice),
+        )
+        check(
+            any(s.get("urls") == "stun:10.20.30.40:9400" for s in ice),
+            "own_server is added as fallback STUN endpoint",
+            str(ice),
+        )
+    finally:
+        set_custom_ice_servers([], "")
+
+    # #2 + #6 ServerService file_uploading + field_sync_resp
+    acc = account_mod.register_account("feat_user", "pw", "#22d3ee", "Verdana", "Verdana")
+    acc_priv = account_mod.unlock_peer_private(acc, "pw")
+    with tempfile.TemporaryDirectory() as td:
+        async def run_sync() -> None:
+            db = Database(Path(td) / "sync.db", secret=b"sync-secret")
+            await db.open()
+            try:
+                fake_net = SimpleNamespace(
+                    db=db,
+                    node=None,
+                    chat_unread_changed=SimpleNamespace(emit=lambda *a: None),
+                    device_sync=SimpleNamespace(emit=lambda *a: sync_events.append(a[0])),
+                )
+                sync_events: list[dict] = []
+                # #4 Device sync apply
+                await NetworkThread._apply_device_sync(
+                    fake_net,
+                    {
+                        "protocol": PROTOCOL_SYNC,
+                        "action": "save_contact",
+                        "payload": {
+                            "contact": {
+                                "id": "t2t:PEER_SYNC",
+                                "mode": "t2t",
+                                "display_name": "SyncedPeer",
+                                "nid": "PEER_SYNC",
+                            }
+                        },
+                    },
+                )
+                await NetworkThread._apply_device_sync(
+                    fake_net,
+                    {
+                        "protocol": PROTOCOL_SYNC,
+                        "action": "save_t2t_msg",
+                        "payload": {
+                            "msg_id": "m-sync-1",
+                            "contact_id": "t2t:PEER_SYNC",
+                            "direction": "out",
+                            "body": "hello synced",
+                            "kind": "text",
+                            "ts": 1234.5,
+                        },
+                    },
+                )
+                contacts = await db.list_contacts("t2t")
+                msgs = await db.get_messages("t2t:PEER_SYNC")
+                check(
+                    any(c.get("nid") == "PEER_SYNC" for c in contacts)
+                    and any(m.get("id") == "m-sync-1" and m.get("body") == "hello synced" for m in msgs)
+                    and len(sync_events) == 2,
+                    "PROTOCOL_SYNC saves contacts & messages idempotently and emits device_sync",
+                )
+            finally:
+                await db.close()
+
+        asyncio.run(run_sync())
+
+    svc = ServerService(acc, lambda cmd: None)
+    sid = "fld_sync_room"
+    svc.active[sid] = {
+        "field": True,
+        "is_host": False,
+        "host_peer": "peer1",
+        "config": {},
+        "members": {},
+        "boards": {},
+        "history": [{"id": "m1", "sender": "Alice", "body": "old"}],
+    }
+    res_up = svc.handle_packet(
+        "peer1",
+        {"protocol": PROTOCOL_SERVER, "action": "file_uploading", "payload": {"server_id": sid, "sender": "Alice", "name": "clip.mp4", "size": 4096, "done": False}},
+    )
+    check(res_up and res_up.get("kind") == "file_uploading", "ServerService surfaces file_uploading pre-announcement")
+    res_fs = svc.handle_packet(
+        "peer1",
+        {
+            "protocol": PROTOCOL_SERVER,
+            "action": "field_sync_resp",
+            "payload": {
+                "server_id": sid,
+                "messages": [
+                    {"id": "m1", "sender": "Alice", "body": "old"},
+                    {"id": "m2", "sender": "Bob", "body": "missed during caretaker switch"},
+                ],
+            },
+        },
+    )
+    check(
+        res_fs and len(res_fs["payload"]["messages"]) == 1 and len(svc.active[sid]["history"]) == 2,
+        "field_sync_resp merges missing Field history without duplicating m1",
+    )
+
+    # #7 Adaptive screen-share quality + ScreenViewerWindow banner
+    from finet.network.webrtc import screen as webrtc_screen
+
+    if webrtc_screen.screen_capture_available():
+        events: list[bool] = []
+        track = webrtc_screen.ScreenVideoTrack(
+            webrtc_screen.ScreenCaptureSource(),
+            fps=20,
+            on_quality_changed=lambda deg: events.append(bool(deg)),
+        )
+        t = 100.0
+        track._update_adaptive_quality(t)
+        for _ in range(6):
+            t += 0.25  # >> 1.8 / 20s
+            track._update_adaptive_quality(t)
+        check(track._degraded and events == [True], "ScreenVideoTrack degrades under sustained frame lag")
+        for _ in range(15):
+            t += 0.04  # smooth cadence
+            track._update_adaptive_quality(t)
+        check(not track._degraded and events == [True, False], "ScreenVideoTrack recovers when cadence stabilizes")
+
+    qt_app()
+    prev_lang = acc.lang
+    set_lang("RU")
+    viewer = ScreenViewerWindow("Broadcaster")
+    try:
+        check(not viewer.quality_banner.isVisible(), "ScreenViewerWindow hides quality banner initially")
+        viewer.set_quality_degraded(True)
+        check(
+            "Качество связи ухудшилось" in viewer.quality_banner.text() and not viewer.quality_banner.isHidden(),
+            "ScreenViewerWindow displays Russian quality degradation banner",
+            viewer.quality_banner.text(),
+        )
+    finally:
+        set_lang(prev_lang)
+        viewer.close()
+
+    # #5 + #8 Settings UI & Account defaults
+    check(bool(acc.minimize_to_tray) is True, "Account.minimize_to_tray defaults to True")
+    net_tab = NetworkSettingsTab(acc, "pw")
+    check(hasattr(net_tab, "turn_servers") and hasattr(net_tab, "turn_servers_caption"),
+          "NetworkSettingsTab exposes TURN/ICE input")
+    net_tab.deleteLater()
+
+    st_tab = SettingsTab(acc, "pw")
+    check(hasattr(st_tab, "chk_minimize_to_tray") and st_tab.chk_minimize_to_tray.isChecked(),
+          "SettingsTab exposes checked minimize-to-tray option")
+    st_tab.deleteLater()
+
+
 def main() -> int:
     test_drop_code_relay_hints()
     test_relay_two_hops()
@@ -745,6 +921,7 @@ def main() -> int:
     test_t2t_video_and_drop_qr_and_bay_leave()
     test_fields_caretaker_and_devices_revocation()
     test_call_detach_outbox_sort_and_no_comparisons()
+    test_six_approved_140_features()
     print(f"\n{checks - failed}/{checks} checks passed")
     print("RESULT: " + ("FAIL" if failed else "PASS"))
     return 1 if failed else 0

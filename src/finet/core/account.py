@@ -237,6 +237,10 @@ class Account:
     #: Whether the Fi.Connections tab is shown.  Off by default: it is an
     #: advanced tool, enabled in Settings (or by choosing it as the network).
     connections_tab: bool = False
+    #: Hide window to system tray instead of exiting when closing MainHub.
+    minimize_to_tray: bool = True
+    #: Optional user-configured TURN/STUN relays (`turn:user:pass@host:port`).
+    turn_servers: List[str] = field(default_factory=list)
     #: Set once the user has picked a connection method in Network settings, so
     #: the method chooser is shown first only until then.
     network_setup_done: bool = False
@@ -350,6 +354,7 @@ class Account:
         filtered.setdefault("dht_servers", [])
         filtered.setdefault("favorite_games", [])
         filtered.setdefault("devices", [])
+        filtered.setdefault("turn_servers", [])
         return cls(**filtered)
 
 
@@ -853,6 +858,8 @@ def update_mutable_profile(
     gif_provider: Optional[str] = None,
     own_server: Optional[str] = None,
     connections_tab: Optional[bool] = None,
+    minimize_to_tray: Optional[bool] = None,
+    turn_servers: Optional[List[str]] = None,
     network_setup_done: Optional[bool] = None,
     input_device: Any = _UNSET,
     output_device: Any = _UNSET,
@@ -939,6 +946,10 @@ def update_mutable_profile(
         account.own_server = own_server
     if connections_tab is not None:
         account.connections_tab = bool(connections_tab)
+    if minimize_to_tray is not None:
+        account.minimize_to_tray = bool(minimize_to_tray)
+    if turn_servers is not None:
+        account.turn_servers = [str(s).strip() for s in turn_servers if str(s).strip()]
     if network_setup_done is not None:
         account.network_setup_done = bool(network_setup_done)
     # Devices use a sentinel rather than ``None``: ``None`` is itself a

@@ -54,6 +54,8 @@ OP_DENIED = "denied"
 OP_ANNOTATE = "annotate"
 #: The broadcaster forbids (or re-allows) drawing by named participants.
 OP_BLOCK = "annotate_block"
+#: Broadcaster reports adaptive stream quality degradation/recovery to viewers.
+OP_QUALITY = "quality"
 
 # ── WebRTC plane ─────────────────────────────────────────────────────────────
 KIND_OFFER = "screen_offer"
@@ -406,6 +408,19 @@ class ScreenRelayHost:
             return True
         if op == OP_BLOCK:
             await self._on_block(server_id, payload, nid)
+            return True
+        if op == OP_QUALITY:
+            share = self.share_for(server_id, nid)
+            if share is not None:
+                await self._relay_server(
+                    server_id,
+                    make_screen_control(
+                        server_id,
+                        OP_QUALITY,
+                        nid=nid,
+                        degraded=bool(payload.get("degraded")),
+                    ),
+                )
             return True
         return True
 
@@ -1154,6 +1169,7 @@ class ScreenShareClient:
         audio_factory: Optional[Callable[[], Any]] = None,
         mic_device: Optional[int] = None,
         mic_loop: Optional[Any] = None,
+        on_quality_changed: Optional[Callable[[bool], None]] = None,
     ) -> Dict[str, Any]:
         """Create the capture stack without opening any connection.
 
@@ -1174,7 +1190,9 @@ class ScreenShareClient:
             return {"ok": False, "reason": "no-capture-stack"}
         source = screen_mod.ScreenCaptureSource()
         try:
-            video_track = screen_mod.ScreenVideoTrack(source, fps=fps)
+            video_track = screen_mod.ScreenVideoTrack(
+                source, fps=fps, on_quality_changed=on_quality_changed
+            )
         except Exception as exc:
             source.close()
             return {"ok": False, "reason": f"track:{exc}"}

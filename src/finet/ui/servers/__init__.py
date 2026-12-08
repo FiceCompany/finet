@@ -1589,6 +1589,18 @@ class ServerWindow(QDialog):
         self.upload_bar.setFormat("%p%")
         self.upload_bar.setVisible(False)
         self.upload_bar.setFixedHeight(16)
+        self.incoming_upload_label = QLabel("")
+        self.incoming_upload_label.setWordWrap(True)
+        self.incoming_upload_label.setStyleSheet(
+            "background: rgba(34, 211, 238, 0.12); color: #7dd3fc; "
+            "border-radius: 6px; padding: 4px 10px; font-size: 12px;"
+        )
+        self.incoming_upload_label.setVisible(False)
+        self._incoming_upload_timer = QTimer(self)
+        self._incoming_upload_timer.setSingleShot(True)
+        self._incoming_upload_timer.setInterval(60_000)
+        self._incoming_upload_timer.timeout.connect(lambda: self.incoming_upload_label.setVisible(False))
+        layout.addWidget(self.incoming_upload_label)
         layout.addWidget(self.upload_bar)
         self._upload_connected = False
         try:
@@ -2592,6 +2604,7 @@ class ServerWindow(QDialog):
             # Capture happens on this GUI thread; the track must queue frames
             # onto the network loop, the one that actually runs.
             mic_loop=getattr(self.network, "_loop", None),
+            on_quality_changed=self._on_screen_quality_changed,
         )
         if not result.get("ok"):
             # ``reason`` says what actually failed (missing codec, track build,
@@ -3137,8 +3150,16 @@ class ServerWindow(QDialog):
                 pass
 
     # ── share state from the host ────────────────────────────────────────────
+    def _on_screen_quality_changed(self, degraded: bool) -> None:
+        self._screen_send_control(screen_svc.OP_QUALITY, degraded=bool(degraded))
+
     def _apply_screen_payload(self, payload: Dict) -> None:
         op = payload.get("op")
+        if op == screen_svc.OP_QUALITY:
+            nid = str(payload.get("nid") or "")
+            if self._viewer is not None and self._viewer_nid == nid:
+                self._viewer.set_quality_degraded(bool(payload.get("degraded")))
+            return
         if op == screen_svc.OP_ANNOTATE:
             # Somebody is marking on a broadcast.  Show it on whichever window
             # has that stream open — the viewer, or the broadcaster's own view.
@@ -3907,7 +3928,30 @@ class ServerWindow(QDialog):
         kind = handled["kind"]
         payload = handled.get("payload") or {}
         if kind == "msg":
+            if self.incoming_upload_label.isVisible() and payload.get("attachment"):
+                self.incoming_upload_label.setVisible(False)
+                self._incoming_upload_timer.stop()
             self._render_msg(payload)
+        elif kind == "file_uploading":
+            if payload.get("done"):
+                self.incoming_upload_label.setVisible(False)
+                self._incoming_upload_timer.stop()
+            else:
+                size = int(payload.get("size") or 0)
+                size_str = f"{size / (1024 * 1024):.1f} MB" if size >= 1024 * 1024 else f"{max(1, size // 1024)} KB"
+                self.incoming_upload_label.setText(
+                    T(
+                        "room_uploading_file",
+                        sender=str(payload.get("sender") or T("member_unknown")),
+                        name=str(payload.get("name") or T("attach_kind_file")),
+                        size=size_str,
+                    )
+                )
+                self.incoming_upload_label.setVisible(True)
+                self._incoming_upload_timer.start()
+        elif kind == "field_sync_resp":
+            for m in payload.get("messages") or []:
+                self._render_msg(m)
         elif kind == "joined":
             self.server_data["config"] = payload.get("config") or self.server_data.get("config", {})
             self.server_data["name"] = payload.get("name") or self.server_data.get("name", "")

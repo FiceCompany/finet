@@ -40,6 +40,7 @@ from finet.core.config import (
     PROTOCOL_BOARD,
     PROTOCOL_SERVER,
     PROTOCOL_SIGNALING,
+    PROTOCOL_SYNC,
     PROTOCOL_T2T,
     SERVER_CHUNK_BYTES,
     SERVER_CHUNK_LIMIT_BYTES,
@@ -2481,6 +2482,26 @@ class FinetNode:
             self._forget_dead_peer(conn)
         return True
 
+    async def broadcast_own_devices(self, pkt: Dict[str, Any]) -> int:
+        """Send an encrypted sync packet to other live devices of this account."""
+        own_dev = str(getattr(self.account, "device_id", "") or "").strip()
+        targets = []
+        for conn in list(self.peers.values()):
+            if not getattr(conn, "alive", True) or not getattr(conn, "encrypted", False):
+                continue
+            if str(getattr(conn, "nid", "") or "") != str(self.account.nid):
+                continue
+            cdev = str(getattr(conn, "device_id", "") or "").strip()
+            if not cdev or cdev == own_dev:
+                continue
+            if self._is_device_revoked(self.account.nid, cdev, self._sign_public):
+                continue
+            targets.append(conn)
+        if not targets:
+            return 0
+        results = await asyncio.gather(*(c.send(pkt) for c in targets), return_exceptions=True)
+        return sum(1 for r in results if r is True)
+
     def network_status(self) -> Dict[str, Any]:
         """A snapshot of how this node is currently reaching the world."""
         # Report only peers we can still talk to, and do not keep a stalled
@@ -4400,6 +4421,20 @@ class FinetNode:
                 self.on_packet(conn.peer_id, pkt)
             return
 
+        if protocol == PROTOCOL_SYNC:
+            remote_dev = str(getattr(conn, "device_id", "") or "")
+            if (
+                not conn.encrypted
+                or str(conn.nid or "") != str(self.account.nid)
+                or not remote_dev
+                or remote_dev == str(getattr(self.account, "device_id", "") or "")
+                or self._is_device_revoked(self.account.nid, remote_dev, self._sign_public)
+            ):
+                return
+            if self.on_packet:
+                self.on_packet(conn.peer_id, pkt)
+            return
+
         if protocol in (PROTOCOL_BOARD, PROTOCOL_SIGNALING) or action:
             if self.on_packet:
                 self.on_packet(conn.peer_id, pkt)
@@ -4603,7 +4638,7 @@ class FinetNode:
                 await self._announce_room(server_id, notice)
             return
 
-        if action in ("msg", "file", "admin", "board_op", "voice", "signal", "file_chunk", "channel") and server_id in self.hosted_servers:
+        if action in ("msg", "file", "admin", "board_op", "voice", "signal", "file_chunk", "channel", "field_sync_req") and server_id in self.hosted_servers:
             # The host is the authority: only a successfully joined connection
             # may submit room events.  Never trust client-provided permission
             # fields or an arbitrary sender_nid.
@@ -4649,6 +4684,34 @@ class FinetNode:
                 if self.on_packet:
                     self.on_packet(self.peer_id, admin_pkt)
                 await self._announce_room(server_id, notice)
+                return True
+            if action == "field_sync_req":
+                try:
+                    since_ts = float(payload.get("since_ts") or 0.0)
+                except (TypeError, ValueError):
+                    since_ts = 0.0
+                known = {str(x) for x in (payload.get("known_ids") or []) if x}
+                missing = []
+                for item in srv.get("history", []) or []:
+                    if not isinstance(item, dict):
+                        continue
+                    mid = str(item.get("id") or "")
+                    mts = float(item.get("ts") or 0.0)
+                    if mid and mid in known:
+                        continue
+                    if since_ts and mts and mts < since_ts:
+                        continue
+                    missing.append(srv_proto.strip_attachment_data(item))
+                missing = missing[-200:]
+                await conn.send(
+                    self._seal_server_packet(
+                        server_id,
+                        srv_proto.make_server_packet(
+                            "field_sync_resp",
+                            {"server_id": server_id, "messages": missing},
+                        ),
+                    )
+                )
                 return True
             if action == "msg":
                 body = payload.get("body", "")
@@ -4752,6 +4815,34 @@ class FinetNode:
                 elif payload.get("sub") == "leave":
                     srv.setdefault("voice_members", {}).pop(profile.get("nid", ""), None)
             # Persist short history
+            if action == "field_sync_req":
+                try:
+                    since_ts = float(payload.get("since_ts") or 0.0)
+                except (TypeError, ValueError):
+                    since_ts = 0.0
+                known = {str(x) for x in (payload.get("known_ids") or []) if x}
+                missing = []
+                for item in srv.get("history", []) or []:
+                    if not isinstance(item, dict):
+                        continue
+                    mid = str(item.get("id") or "")
+                    mts = float(item.get("ts") or 0.0)
+                    if mid and mid in known:
+                        continue
+                    if since_ts and mts and mts < since_ts:
+                        continue
+                    missing.append(srv_proto.strip_attachment_data(item))
+                missing = missing[-200:]
+                await conn.send(
+                    self._seal_server_packet(
+                        server_id,
+                        srv_proto.make_server_packet(
+                            "field_sync_resp",
+                            {"server_id": server_id, "messages": missing},
+                        ),
+                    )
+                )
+                return True
             if action == "msg":
                 srv_proto.append_history(srv, payload)
             if action == "file_chunk":
@@ -4994,6 +5085,7 @@ class FinetNode:
             return
         if buf["path"] is not None and not self._write_chunk(buf["path"], index * chunk_size, chunk):
             self._discard_staging(buf)
+        is_first_chunk = len(buf["seen"]) == 0
         buf["seen"].add(index)
         buf["received"] += 1
         buf["bytes"] += len(chunk)
@@ -5001,6 +5093,21 @@ class FinetNode:
         # Solicited traffic: a chunk of a transfer the room already accepted
         # must not count against the flood budget, or the sender is kicked.
         self._rate_credit(conn, 1.0)
+        if is_first_chunk and total > 1:
+            await self.relay_server(
+                server_id,
+                srv_proto.make_server_packet(
+                    "file_uploading",
+                    {
+                        "server_id": server_id,
+                        "file_id": buf["relay_id"],
+                        "sender": str(buf["meta"].get("sender") or ""),
+                        "name": str(buf["meta"].get("name") or "file"),
+                        "size": int(buf["meta"].get("size") or 0),
+                        "done": False,
+                    },
+                ),
+            )
 
         relayed = dict(buf["meta"])
         relayed.update(
@@ -5020,6 +5127,14 @@ class FinetNode:
         )
         if buf["received"] < total:
             return
+        if total > 1:
+            await self.relay_server(
+                server_id,
+                srv_proto.make_server_packet(
+                    "file_uploading",
+                    {"server_id": server_id, "file_id": buf["relay_id"], "done": True},
+                ),
+            )
         self._chunk_buffers.pop(key, None)
         path = buf.get("path")
         if path is not None:

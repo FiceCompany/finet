@@ -29,7 +29,10 @@ logger = logging.getLogger("finet.servers")
 #: Actions whose payload updates authoritative room state.  These are honoured
 #: only when they arrive from the host named in the join code.
 _HOST_AUTHORITATIVE = frozenset(
-    {"join_ok", "join_denied", "admin", "members", "msg", "board_op", "voice", "signal"}
+    {
+        "join_ok", "join_denied", "admin", "members", "msg",
+        "board_op", "voice", "signal", "file_uploading", "field_sync_resp",
+    }
 )
 
 
@@ -382,6 +385,7 @@ class ServerService:
                 if host and port:
                     self.submit({"op": "dial", "host": host, "port": port})
                 self._send_join(field_id)
+                self.request_field_sync(field_id)
                 self._persist_server(field_id)
 
 
@@ -627,6 +631,23 @@ class ServerService:
         # copy): every inline attachment used to stay in memory for good.
         srv_proto.append_history(self.active[server_id], payload)
         self._persist_message(server_id, payload)
+
+    def request_field_sync(self, server_id: str) -> None:
+        """Ask the Field host for any messages missed during caretaker transition."""
+        srv = self.active.get(server_id)
+        if not srv or not srv.get("field") or srv.get("is_host"):
+            return
+        hist = srv.get("history") or []
+        known_ids = [str(m.get("id") or "") for m in hist[-100:] if isinstance(m, dict) and m.get("id")]
+        latest_ts = max((float(m.get("ts") or 0.0) for m in hist if isinstance(m, dict)), default=0.0)
+        since_ts = max(0.0, latest_ts - 60.0) if latest_ts else 0.0
+        pkt = srv_proto.make_server_packet(
+            "field_sync_req",
+            {"server_id": server_id, "since_ts": since_ts, "known_ids": known_ids},
+        )
+        host_peer = str(srv.get("host_peer") or "")
+        if host_peer:
+            self.submit({"op": "send_peer", "peer_id": host_peer, "packet": pkt})
 
     def _note_incoming(self, server_id: str, payload: Dict[str, Any]) -> None:
         """Badge and ping a room the user is not looking at.
@@ -1241,9 +1262,29 @@ class ServerService:
                     if isinstance(entry, dict):
                         self._persist_message(sid, entry)
                 self._persist_server(sid)
+                if self.active[sid].get("field") and not self.active[sid].get("is_host"):
+                    self.request_field_sync(sid)
             return {"kind": "joined", "payload": payload}
         if action == "join_denied":
             return {"kind": "denied", "payload": payload}
+        if action == "file_uploading":
+            return {"kind": "file_uploading", "payload": payload}
+        if action == "field_sync_resp":
+            added: List[Dict[str, Any]] = []
+            if sid and sid in self.active:
+                hist = self.active[sid].setdefault("history", [])
+                seen = {str(m.get("id") or "") for m in hist if isinstance(m, dict) and m.get("id")}
+                for item in payload.get("messages") or []:
+                    if not isinstance(item, dict):
+                        continue
+                    mid = str(item.get("id") or "")
+                    if mid and mid in seen:
+                        continue
+                    if mid:
+                        seen.add(mid)
+                    self._append_history_once(sid, item)
+                    added.append(item)
+            return {"kind": "field_sync_resp", "payload": {"server_id": sid, "messages": added}}
         if action == "msg":
             if sid and sid in self.active:
                 self._append_history_once(sid, payload)

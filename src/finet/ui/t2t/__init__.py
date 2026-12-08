@@ -725,6 +725,13 @@ class T2TView(QWidget):
         self.reply_bar = QWidget()
         self.reply_bar.setLayout(reply_row)
         self.reply_bar.setVisible(False)
+        self.transfer_banner = QLabel("")
+        self.transfer_banner.setWordWrap(True)
+        self.transfer_banner.setStyleSheet(
+            "background: rgba(34, 211, 238, 0.12); color: #7dd3fc; "
+            "border-radius: 6px; padding: 4px 10px; font-size: 12px;"
+        )
+        self.transfer_banner.setVisible(False)
         # History/pin controls.  The conversation is already persisted per
         # message; these give the user a way to keep a chat at hand and to take
         # a copy of it out of the app.
@@ -748,6 +755,7 @@ class T2TView(QWidget):
         right_l.addLayout(hist_row_q)
         right_l.addWidget(self.hist_results)
         right_l.addWidget(self.chat, 1)
+        right_l.addWidget(self.transfer_banner)
         right_l.addWidget(self.reply_bar)
         right_l.addWidget(self.composer)
         right_l.addLayout(hist_row)
@@ -2422,13 +2430,21 @@ class T2TView(QWidget):
             if sender:
                 mode, _target = self._resolve_mode_and_target(sender, handled.get("transport", ""))
                 cid = self.svc.contact_id(mode, sender.get("nid", ""), sender.get("linklocal", ""))
+                got = int(handled.get("got") or 0)
+                total = max(1, int(handled.get("total") or 1))
+                pct = min(99, got * 100 // total)
+                fname = str(handled.get("name") or T("attach_kind_file"))
+                who = str(sender.get("name") or T("member_unknown"))
+                size_str = f"{total / (1024 * 1024):.1f} MB" if total >= 1024 * 1024 else f"{max(1, total // 1024)} KB"
                 if cid and cid == self.current_contact_id:
-                    got = int(handled.get("got") or 0)
-                    total = max(1, int(handled.get("total") or 1))
-                    pct = min(99, got * 100 // total)
-                    fname = str(handled.get("name") or T("attach_kind_file"))
                     self.delivery_status.setText(f"↓ {fname}: {pct}%")
+                    self.transfer_banner.setText(
+                        T("t2t_incoming_file", sender=who, name=fname, size=size_str, pct=pct)
+                    )
+                    self.transfer_banner.setVisible(True)
         elif kind == "file_done":
+            if self.transfer_banner.isVisible():
+                self.transfer_banner.setVisible(False)
             sender = handled.get("sender") or {}
             mode, target = self._resolve_mode_and_target(sender, handled.get("transport", ""))
             cid = ""
@@ -2719,13 +2735,21 @@ class T2TView(QWidget):
             if cid == self.current_contact_id:
                 got = int(ev.get("got") or 0)
                 total = max(1, int(ev.get("total") or 1))
-                self.delivery_status.setText(f"↑ {name}: {min(99, got * 100 // total)}%")
+                pct = min(99, got * 100 // total)
+                size_str = f"{total / (1024 * 1024):.1f} MB" if total >= 1024 * 1024 else f"{max(1, total // 1024)} KB"
+                self.delivery_status.setText(f"↑ {name}: {pct}%")
+                self.transfer_banner.setText(
+                    T("t2t_outgoing_file", name=name, size=size_str, pct=pct)
+                )
+                self.transfer_banner.setVisible(True)
         elif state == "done":
             if cid == self.current_contact_id:
+                self.transfer_banner.setVisible(False)
                 self._refresh_delivery_status()
         elif state == "failed":
             reason = str(ev.get("error") or "failed")
             if cid == self.current_contact_id:
+                self.transfer_banner.setVisible(False)
                 self.chat.append(system_html(T("t2t_file_failed", reason=reason)))
                 self._refresh_delivery_status()
 
@@ -2986,3 +3010,24 @@ class T2TView(QWidget):
         """
         self._draft_timer.stop()
         self._save_draft()
+
+    def on_device_sync(self, event: dict) -> None:
+        """Apply a live state sync event coming from another device of our account."""
+        action = str((event or {}).get("action") or "")
+        payload = (event or {}).get("payload") or {}
+        if not isinstance(payload, dict):
+            return
+        if action == "mark_read":
+            cid = str(payload.get("chat_id") or "")
+            if cid:
+                self._unread[cid] = 0
+                self._apply_pin_markers()
+        elif action == "save_contact":
+            c = payload.get("contact")
+            if isinstance(c, dict) and c.get("nid"):
+                self._add_contact_ui(str(c.get("mode") or "enet"), c.get("profile_json") or c, str(c.get("peer_id") or ""), persist=False)
+        elif action == "save_t2t_msg":
+            cid = str(payload.get("contact_id") or "")
+            mid = str(payload.get("msg_id") or "")
+            if cid and cid == self.current_contact_id and mid and mid not in self._rendered_ids.get(cid, set()):
+                self._load_history()

@@ -64,6 +64,7 @@ from finet.core.config import (
     TRANSPORT_CONNECTIONS,
     TRANSPORT_DHT,
     TRANSPORT_SERVER,
+    set_custom_ice_servers,
 )
 from finet.network.thread import NetworkThread
 from finet.services.bayevery_service import BayEveryService
@@ -173,6 +174,8 @@ class SettingsTab(QWidget):
         self.connections_tab.setChecked(bool(getattr(account, "connections_tab", False)))
         self.connections_tab.setToolTip(T("connections_tab_hint"))
         self.connections_tab.toggled.connect(self._on_connections_tab_toggled)
+        self.chk_minimize_to_tray = QCheckBox(T("minimize_to_tray_toggle"))
+        self.chk_minimize_to_tray.setChecked(bool(getattr(account, "minimize_to_tray", True)))
         self.app_icon = QComboBox()
         self.app_icon.setIconSize(QSize(20, 20))
         self.btn_icon = QPushButton(T("app_icon_add"))
@@ -235,6 +238,7 @@ class SettingsTab(QWidget):
         self._add_row("interface_font", self.interface_font)
         self._add_row("app_icon", icon_row)
         self._layout.addRow(self.connections_tab)
+        self._layout.addRow(self.chk_minimize_to_tray)
         self._add_row("notify_sound", notify_row)
         self._add_row("call_sound", call_row)
         self._layout.addRow(self.notify_box)
@@ -248,6 +252,7 @@ class SettingsTab(QWidget):
 
         self.unsaved.watch(
             self.theme, self.lang, self.interface_font, self.app_icon,
+            self.chk_minimize_to_tray,
             self.notify, self.call_sound,
             self.chk_notify_enabled, self.chk_notify_t2t, self.chk_notify_calls,
             self.chk_notify_servers, self.chk_notify_fields,
@@ -547,6 +552,7 @@ class SettingsTab(QWidget):
         self.btn_about.setText(T("about_us"))
         self.connections_tab.setText(T("connections_tab_toggle"))
         self.connections_tab.setToolTip(T("connections_tab_hint"))
+        self.chk_minimize_to_tray.setText(T("minimize_to_tray_toggle"))
         self.notify_box.setTitle(T("notify_group"))
         self.chk_notify_enabled.setText(T("notify_enable_all"))
         self.chk_notify_t2t.setText(T("notify_src_t2t"))
@@ -741,6 +747,7 @@ class SettingsTab(QWidget):
                 notify_calls=self.chk_notify_calls.isChecked(),
                 notify_servers=self.chk_notify_servers.isChecked(),
                 notify_fields=self.chk_notify_fields.isChecked(),
+                minimize_to_tray=self.chk_minimize_to_tray.isChecked(),
                 downloads_dir=self.downloads_dir.text().strip(),
                 connections_tab=self.connections_tab.isChecked(),
                 gif_api_key=self.gif_key.text().strip(),
@@ -1219,6 +1226,10 @@ class MainHub(QWidget):
         self.network.finished.connect(self._on_network_finished)
 
         # Services (submit bound after thread starts; use network.submit)
+        set_custom_ice_servers(
+            getattr(account, "turn_servers", []) or [],
+            getattr(account, "own_server", "") or "",
+        )
         self.t2t_svc = T2TService(
             account, self.network.submit, None,  # db set on ready
             private_material=private_material,
@@ -1284,6 +1295,7 @@ class MainHub(QWidget):
         self.network.network_status.connect(self.network_tab.apply_status)
         self.network.network_status.connect(self._on_network_status)
         self.network.device_revoked_self.connect(self._on_self_device_revoked)
+        self.network.device_sync.connect(self.t2t_view.on_device_sync)
         # A dropped peer link has to reach the rooms that peer hosted, or a
         # member sits in a window that will never receive anything again.
         self.network.peer_lost.connect(self._on_peer_lost)
@@ -1340,17 +1352,90 @@ class MainHub(QWidget):
         tray.setToolTip(f"Fi.Net — {self.account.name}")
         # QMenu wants a QWidget parent and a QSystemTrayIcon is only a QObject.
         menu = QMenu(self)
-        act_open = menu.addAction(T("tray_open"), self._show_from_tray)
+        self._tray_status_action = menu.addAction(
+            T("tray_status", name=self.account.name, state=T("connecting"))
+        )
+        self._tray_status_action.setEnabled(False)
+        self._tray_state_text = T("connecting")
         menu.addSeparator()
-        act_quit = menu.addAction(T("tray_quit"), self.close)
+        act_open = menu.addAction(T("tray_open"), self._show_from_tray)
+        act_hide = menu.addAction(T("tray_hide"), self.hide)
+        menu.addSeparator()
+        act_t2t = menu.addAction(T("tab_t2t"), lambda: self._open_tray_tab(self.t2t_view))
+        act_servers = menu.addAction(
+            T("tab_servers"), lambda: self._open_tray_tab(self.servers_view)
+        )
+        act_fields = menu.addAction(
+            T("tab_fields"), lambda: self._open_tray_tab(self.fields_view)
+        )
+        act_drop = menu.addAction(T("tab_drop"), lambda: self._open_tray_tab(self.drop_view))
+        act_net = menu.addAction(
+            T("tab_network"), lambda: self._open_tray_tab(self.network_tab)
+        )
+        menu.addSeparator()
+        act_copy_nid = menu.addAction(T("tray_copy_nid"), self._copy_nid_from_tray)
+        act_notify = menu.addAction(T("tray_notifications"))
+        act_notify.setCheckable(True)
+        act_notify.setChecked(bool(getattr(self.account, "notify_enabled", True)))
+        act_notify.toggled.connect(self._toggle_notifications_from_tray)
+        self._tray_notify_action = act_notify
+        menu.addSeparator()
+        act_quit = menu.addAction(T("tray_quit"), self._quit_from_tray)
         # The menu is built once, at sign-in, so without this its entries keep
         # whichever language was active then.
         self._tray_menu = menu
-        self._tray_actions = ((act_open, "tray_open"), (act_quit, "tray_quit"))
+        self._tray_actions = (
+            (act_open, "tray_open"),
+            (act_hide, "tray_hide"),
+            (act_t2t, "tab_t2t"),
+            (act_servers, "tab_servers"),
+            (act_fields, "tab_fields"),
+            (act_drop, "tab_drop"),
+            (act_net, "tab_network"),
+            (act_copy_nid, "tray_copy_nid"),
+            (act_notify, "tray_notifications"),
+            (act_quit, "tray_quit"),
+        )
         tray.setContextMenu(menu)
         tray.activated.connect(self._on_tray_activated)
         tray.show()
         return tray
+
+    def _open_tray_tab(self, widget: QWidget) -> None:
+        self._show_from_tray()
+        idx = self.tabs.indexOf(widget)
+        if idx >= 0:
+            self.tabs.setCurrentIndex(idx)
+
+    def _copy_nid_from_tray(self) -> None:
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(self.account.nid)
+        if getattr(self, "_tray", None) is not None:
+            self._tray.showMessage(
+                "Fi.Net",
+                T("tray_nid_copied"),
+                QSystemTrayIcon.MessageIcon.Information,
+                2500,
+            )
+
+    def _toggle_notifications_from_tray(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        self.account.notify_enabled = enabled
+        chk = getattr(self.settings, "chk_notify_enabled", None)
+        if chk is not None and chk.isChecked() != enabled:
+            chk.blockSignals(True)
+            chk.setChecked(enabled)
+            chk.blockSignals(False)
+            self.settings._sync_notify_checkboxes()
+        try:
+            update_mutable_profile(self.account, self.password, notify_enabled=enabled)
+        except Exception:
+            logger.debug("saving tray notify toggle failed", exc_info=True)
+
+    def _quit_from_tray(self) -> None:
+        self._force_quit = True
+        self.close()
 
     def _refresh_app_icon(self) -> None:
         """Follow a newly saved icon in the title bar and the tray."""
@@ -1363,7 +1448,10 @@ class MainHub(QWidget):
             tray.setIcon(icon)
 
     def _on_tray_activated(self, reason) -> None:
-        if reason == QSystemTrayIcon.ActivationReason.Trigger:
+        if reason in (
+            QSystemTrayIcon.ActivationReason.Trigger,
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+        ):
             self._show_from_tray()
 
     def _show_from_tray(self) -> None:
@@ -1723,6 +1811,15 @@ class MainHub(QWidget):
             label += " · " + T("net_multi_suffix")
         self.net_status.setText(f"{T('connected')} :{port} · {label}")
         self._net_state("online")
+        self._tray_state_text = f"{T('connected')} :{port}"
+        if getattr(self, "_tray_status_action", None) is not None:
+            self._tray_status_action.setText(
+                T("tray_status", name=self.account.name, state=self._tray_state_text)
+            )
+        if getattr(self, "_tray_notify_action", None) is not None:
+            self._tray_notify_action.blockSignals(True)
+            self._tray_notify_action.setChecked(bool(getattr(self.account, "notify_enabled", True)))
+            self._tray_notify_action.blockSignals(False)
 
     def _refresh_language(self) -> None:
         """Update the shell immediately; views use the saved language at open."""
@@ -1744,6 +1841,11 @@ class MainHub(QWidget):
                 retranslate()
         for action, key in getattr(self, "_tray_actions", ()):
             action.setText(T(key))
+        if getattr(self, "_tray_status_action", None) is not None:
+            state_txt = getattr(self, "_tray_state_text", T("connecting"))
+            self._tray_status_action.setText(
+                T("tray_status", name=self.account.name, state=state_txt)
+            )
         self._refresh_active_bar()
         self.net_status.setText(T("connected") if self.network.node else T("connecting"))
         self._net_state("online" if self.network.node else "pending")
@@ -1830,6 +1932,23 @@ class MainHub(QWidget):
         # check comes before anything is flushed or stopped.  Once the prompt
         # was answered, a second close request must not ask again.
         if not self._closing:
+            if (
+                event.spontaneous()
+                and not getattr(self, "_force_quit", False)
+                and getattr(self, "_tray", None) is not None
+                and bool(getattr(self.account, "minimize_to_tray", True))
+            ):
+                self.hide()
+                event.ignore()
+                if not getattr(self, "_tray_hint_shown", False):
+                    self._tray_hint_shown = True
+                    self._tray.showMessage(
+                        "Fi.Net",
+                        T("tray_minimized_hint"),
+                        QSystemTrayIcon.MessageIcon.Information,
+                        3000,
+                    )
+                return
             if not confirm_unsaved(
                 getattr(self.settings, "unsaved", None),
                 getattr(self.profile_settings, "unsaved", None),

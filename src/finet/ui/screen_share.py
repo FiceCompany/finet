@@ -1381,6 +1381,15 @@ class ScreenViewerWindow(QDialog):
         self.blocked_notice.setWordWrap(True)
         self.blocked_notice.setVisible(False)
         layout.addWidget(self.blocked_notice)
+        self.quality_banner = QLabel(T("screen_quality_degraded"))
+        self.quality_banner.setStyleSheet(
+            "background: rgba(245, 158, 11, 0.16); color: #fbbf24; "
+            "border: 1px solid rgba(245, 158, 11, 0.4); border-radius: 6px; "
+            "padding: 5px 10px; font-weight: 600;"
+        )
+        self.quality_banner.setWordWrap(True)
+        self.quality_banner.setVisible(False)
+        layout.addWidget(self.quality_banner)
         # The picture and the marker live in one stage.  The overlay is resized
         # to the *letterboxed image*, not to the whole widget: otherwise a mark
         # would land beside the picture rather than on the thing being pointed
@@ -1577,6 +1586,9 @@ class ScreenViewerWindow(QDialog):
     def set_status(self, text: str) -> None:
         self.status.setText(text)
 
+    def set_quality_degraded(self, degraded: bool) -> None:
+        self.quality_banner.setVisible(bool(degraded))
+
     def set_viewers(self, count: int, names: Optional[List[str]] = None) -> None:
         """Show how many people are watching, and who.
 
@@ -1612,6 +1624,7 @@ class ScreenViewerWindow(QDialog):
         self.btn_clear.setToolTip(T("screen_clear_mine_hint"))
         self.btn_repick.setText(T("screen_change_source"))
         self.btn_repick.setToolTip(T("screen_change_source_hint"))
+        self.quality_banner.setText(T("screen_quality_degraded"))
         self.set_annotators(self._members, self._blocked)
         self.set_blocked_self(self._blocked_self)
         if self._viewer_count > 0:

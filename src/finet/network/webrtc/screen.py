@@ -157,6 +157,7 @@ class ScreenVideoTrack(VideoStreamTrack):  # type: ignore[misc]
         source: ScreenCaptureSource,
         fps: int = DEFAULT_CAPTURE_FPS,
         on_first_frame: Optional[Callable[[int, int], None]] = None,
+        on_quality_changed: Optional[Callable[[bool], None]] = None,
     ) -> None:
         super().__init__()
         if not screen_capture_available():
@@ -167,7 +168,45 @@ class ScreenVideoTrack(VideoStreamTrack):  # type: ignore[misc]
         self._started_at: Optional[float] = None
         self._blank = None
         self._on_first_frame = on_first_frame
+        self._on_quality_changed = on_quality_changed
         self._announced = False
+        self._degraded = False
+        self._scale = 1.0
+        self._slow_streak = 0
+        self._good_streak = 0
+        self._last_frame_at: Optional[float] = None
+
+    def _update_adaptive_quality(self, now: float) -> None:
+        if self._last_frame_at is None:
+            self._last_frame_at = now
+            return
+        dt = now - self._last_frame_at
+        self._last_frame_at = now
+        target = 1.0 / max(1, self._fps)
+        if dt > target * 1.8:
+            self._slow_streak += 1
+            self._good_streak = 0
+            if self._slow_streak >= 6 and not self._degraded:
+                self._degraded = True
+                self._scale = 0.5
+                if self._on_quality_changed:
+                    try:
+                        self._on_quality_changed(True)
+                    except Exception:
+                        pass
+        else:
+            self._good_streak += 1
+            if dt <= target * 1.3:
+                self._slow_streak = max(0, self._slow_streak - 1)
+            if self._degraded and self._good_streak >= 15:
+                self._degraded = False
+                self._scale = 1.0
+                self._slow_streak = 0
+                if self._on_quality_changed:
+                    try:
+                        self._on_quality_changed(False)
+                    except Exception:
+                        pass
 
     async def recv(self):
         if np is None or VideoFrame is None:
@@ -178,29 +217,29 @@ class ScreenVideoTrack(VideoStreamTrack):  # type: ignore[misc]
             self._started_at = time.monotonic()
             self._pts = 0
         self._pts += 1
-        # Absolute schedule: frame N belongs at t0 + N/fps.  Sleeping the
-        # remainder of that interval keeps the clock honest when a grab takes
-        # longer than one frame, which a relative sleep cannot do.
-        delay = self._started_at + self._pts / self._fps - time.monotonic()
+        # Adaptive cadence drops effective rate when links or CPU fall behind.
+        step_fps = max(4, self._fps // 2) if self._degraded and self._fps > 6 else self._fps
+        delay = self._started_at + self._pts / step_fps - time.monotonic()
         if delay > 0:
             await asyncio.sleep(delay)
+        self._update_adaptive_quality(time.monotonic())
         frame = self._source.latest()
         if frame is None:
-            # Nothing captured yet (or the window went away).  Sending black
-            # keeps the track alive and the receiver's player warm, so the
-            # picture appears the moment capture resumes.
             if self._blank is None:
                 self._blank = np.zeros((360, 640, 3), dtype=np.uint8)
             frame = self._blank
-        elif not self._announced and self._on_first_frame:
-            self._announced = True
-            try:
-                self._on_first_frame(int(frame.shape[1]), int(frame.shape[0]))
-            except Exception:
-                pass
+        else:
+            if not self._announced and self._on_first_frame:
+                self._announced = True
+                try:
+                    self._on_first_frame(int(frame.shape[1]), int(frame.shape[0]))
+                except Exception:
+                    pass
+            if self._scale < 0.99 and frame.shape[0] >= 120 and frame.shape[1] >= 120:
+                frame = frame[::2, ::2]
         video = VideoFrame.from_ndarray(np.ascontiguousarray(frame), format="rgb24")
         video.pts = self._pts
-        video.time_base = Fraction(1, self._fps)
+        video.time_base = Fraction(1, step_fps)
         return video
 
     def stop(self) -> None:

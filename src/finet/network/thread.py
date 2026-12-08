@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional
 from PyQt6.QtCore import QThread, pyqtSignal
 
 from finet.core.account import Account
-from finet.core.config import DEFAULT_TCP_PORT, MESH_TOPIC_BAYEVERY, PROTOCOL_SERVER, PROTOCOL_T2T, env_port
+from finet.core.config import DEFAULT_TCP_PORT, MESH_TOPIC_BAYEVERY, PROTOCOL_SERVER, PROTOCOL_SYNC, PROTOCOL_T2T, env_port
 from finet.network.drop_manager import DropManager
 from finet.network.node import FinetNode
 from finet.network.protocols.drop import PROTOCOL_DROP
@@ -103,6 +103,8 @@ class NetworkThread(QThread):
     drop_error = pyqtSignal(dict)
     #: Current device was revoked remotely by the account owner.
     device_revoked_self = pyqtSignal(str)
+    #: Multi-device sync update received from another online device of this account.
+    device_sync = pyqtSignal(dict)
 
     def __init__(self, account: Account, parent=None, identity_secret: bytes | None = None):
         super().__init__(parent)
@@ -281,7 +283,40 @@ class NetworkThread(QThread):
             if self.drop is not None:
                 self.drop.handle_packet(peer_id, packet)
             return
+        if packet.get("protocol") == PROTOCOL_SYNC:
+            self._post(lambda p=dict(packet): asyncio.create_task(self._apply_device_sync(p)))
+            return
         self.packet_received.emit(peer_id, packet)
+
+    async def _apply_device_sync(self, packet: Dict[str, Any]) -> None:
+        action = str(packet.get("action") or "")
+        payload = packet.get("payload") or {}
+        if not isinstance(payload, dict):
+            return
+        try:
+            if action == "mark_read":
+                cid = str(payload.get("chat_id") or "")
+                if cid:
+                    await self.db.mark_read(cid)
+                    self.chat_unread_changed.emit(cid, 0)
+            elif action == "save_contact":
+                contact = payload.get("contact")
+                if isinstance(contact, dict) and contact.get("id"):
+                    await self.db.upsert_contact(contact)
+            elif action == "save_t2t_msg":
+                await self.db.add_message(
+                    str(payload.get("msg_id") or ""),
+                    str(payload.get("contact_id") or ""),
+                    str(payload.get("direction") or "out"),
+                    str(payload.get("body") or ""),
+                    str(payload.get("kind") or "text"),
+                    payload.get("meta"),
+                    payload.get("ts"),
+                )
+        except Exception:
+            logger.debug("device sync apply failed for %s", action, exc_info=True)
+            return
+        self.device_sync.emit({"action": action, "payload": payload})
 
     def stop_network(self) -> None:
         if self._loop and self._queue:
@@ -989,11 +1024,26 @@ class NetworkThread(QThread):
         elif op == "mark_read":
             await self.db.mark_read(cmd["chat_id"])
             self.chat_unread_changed.emit(str(cmd["chat_id"]), 0)
+            if not cmd.get("_from_sync") and self.node:
+                self._spawn(
+                    lambda cid=str(cmd["chat_id"]): self.node.broadcast_own_devices(
+                        {"protocol": PROTOCOL_SYNC, "action": "mark_read", "payload": {"chat_id": cid}}
+                    ),
+                    key=("sync",),
+                )
         elif op == "bump_unread":
             count = await self.db.bump_unread(cmd["chat_id"])
             self.chat_unread_changed.emit(str(cmd["chat_id"]), int(count))
         elif op == "save_contact":
             await self.db.upsert_contact(cmd["contact"])
+            if not cmd.get("_from_sync") and self.node:
+                c = dict(cmd["contact"])
+                self._spawn(
+                    lambda row=c: self.node.broadcast_own_devices(
+                        {"protocol": PROTOCOL_SYNC, "action": "save_contact", "payload": {"contact": row}}
+                    ),
+                    key=("sync",),
+                )
         elif op == "delete_contact":
             # The row, its thread and its unread counter all go together.
             if await self.db.delete_contact(str(cmd.get("contact_id") or "")):
@@ -1008,6 +1058,22 @@ class NetworkThread(QThread):
                 cmd.get("meta"),
                 cmd.get("ts"),
             )
+            if not cmd.get("_from_sync") and self.node:
+                msg_copy = {
+                    "msg_id": cmd["msg_id"],
+                    "contact_id": cmd["contact_id"],
+                    "direction": cmd["direction"],
+                    "body": cmd["body"],
+                    "kind": cmd.get("kind", "text"),
+                    "meta": cmd.get("meta"),
+                    "ts": cmd.get("ts"),
+                }
+                self._spawn(
+                    lambda m=msg_copy: self.node.broadcast_own_devices(
+                        {"protocol": PROTOCOL_SYNC, "action": "save_t2t_msg", "payload": m}
+                    ),
+                    key=("sync",),
+                )
         elif op == "load_contacts":
             self.contacts_loaded.emit(await self.db.list_contacts())
         elif op == "load_history":

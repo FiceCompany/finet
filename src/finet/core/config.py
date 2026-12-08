@@ -217,6 +217,7 @@ PROTOCOL_T2T = "/finet/t2t/1.0.0"
 PROTOCOL_SERVER = "/finet/server/1.0.0"
 PROTOCOL_BOARD = "/finet/board/1.0.0"
 PROTOCOL_SIGNALING = "/finet/signaling/1.0.0"
+PROTOCOL_SYNC = "/finet/sync/1.0.0"
 
 # Limits
 BAYEVERY_MAX_CHARS = 250
@@ -358,19 +359,53 @@ STUN_SERVERS = [
 ]
 
 
-def webrtc_ice_servers() -> list[dict[str, str]]:
-    """Return STUN plus an administrator-configured TURN relay.
+_CUSTOM_ICE_SERVERS: list[dict[str, str]] = []
 
-    TURN is required for reliable global calls behind symmetric NAT/firewalls.
-    Credentials deliberately come from the environment and are never stored in
-    an account file or sent through gossip.
-    """
+
+def _parse_ice_entry(raw: str) -> Optional[dict[str, str]]:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    if not text.startswith(("stun:", "turn:", "turns:")):
+        text = "turn:" + text
+    scheme, rest = text.split(":", 1)
+    if "@" in rest:
+        creds, hostport = rest.split("@", 1)
+        if ":" in creds:
+            user, cred = creds.split(":", 1)
+        else:
+            user, cred = creds, ""
+        entry: dict[str, str] = {"urls": f"{scheme}:{hostport}"}
+        if user:
+            entry["username"] = user
+        if cred:
+            entry["credential"] = cred
+        return entry
+    return {"urls": text}
+
+
+def set_custom_ice_servers(urls: Optional[list[str]], own_server: str = "") -> None:
+    """Configure user-supplied TURN/STUN relays for WebRTC calls & voice rooms."""
+    parsed: list[dict[str, str]] = []
+    for item in urls or []:
+        entry = _parse_ice_entry(item)
+        if entry is not None:
+            parsed.append(entry)
+    own = str(own_server or "").strip()
+    if own and not any(own in s.get("urls", "") for s in parsed):
+        parsed.append({"urls": f"stun:{own}"})
+    _CUSTOM_ICE_SERVERS[:] = parsed
+
+
+def webrtc_ice_servers() -> list[dict[str, str]]:
+    """Return STUN plus configured/environment TURN relays."""
     servers = list(STUN_SERVERS)
     turn_url = os.environ.get("FINET_TURN_URL", "").strip()
     turn_user = os.environ.get("FINET_TURN_USERNAME", "").strip()
     turn_password = os.environ.get("FINET_TURN_PASSWORD", "")
     if turn_url and turn_user and turn_password:
         servers.append({"urls": turn_url, "username": turn_user, "credential": turn_password})
+    servers.extend(_CUSTOM_ICE_SERVERS)
     return servers
 
 
