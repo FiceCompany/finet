@@ -28,6 +28,8 @@ from __future__ import annotations
 import ctypes
 import ipaddress
 import logging
+
+from finet.version import VERSION
 import re
 import socket
 import struct
@@ -226,9 +228,9 @@ def _natpmp_request(sock: socket.socket, gateway: str, payload: bytes, expect_op
             data, _addr = sock.recvfrom(512)
         except (socket.timeout, OSError):
             return None
-        # Response: version, opcode, result code, seconds since epoch, then body.
+        # Response: version, opcode, result code (uint16), seconds since epoch, then body.
         if len(data) >= 8 and data[0] == 0 and data[1] == expect_opcode:
-            if data[2] != 0:
+            if int.from_bytes(data[2:4], "big") != 0:
                 return None
             return data
 
@@ -240,15 +242,15 @@ def _natpmp_map_one(gateway: str, port: int, protocol: str, lifetime: int) -> Po
         # Step 1: external address request (opcode 0) — also proves the gateway
         # speaks NAT-PMP before we ask it to open anything.
         external = _natpmp_request(sock, gateway, b"\x00\x00", 128)
-        if external is None:
+        if external is None or len(external) < 12:
             return PortMapping(error="gateway does not speak NAT-PMP")
-        external_ip = socket.inet_ntoa(external[8:12]) if len(external) >= 12 else ""
+        external_ip = socket.inet_ntoa(external[8:12])
         response = _natpmp_request(
             sock, gateway, _natpmp_map_payload(opcode, port, lifetime), opcode + 128
         )
-        if response is None:
+        if response is None or len(response) < 16:
             return PortMapping(error="port mapping was refused")
-        mapped_port = struct.unpack("!H", response[10:12])[0] if len(response) >= 12 else port
+        mapped_port = struct.unpack("!H", response[10:12])[0]
         return PortMapping(
             ok=True,
             method="natpmp",
@@ -321,7 +323,7 @@ def _ssdp_discover(timeout: float = 2.5) -> List[str]:
 
 
 def _http_get(url: str, timeout: float = 3.0) -> str:
-    request = urllib.request.Request(url, headers={"User-Agent": "FiNet/1.2"})
+    request = urllib.request.Request(url, headers={"User-Agent": f"FiNet/{VERSION}"})
     with urllib.request.urlopen(request, timeout=timeout) as response:
         return response.read(_MAX_XML_BYTES).decode("utf-8", "replace")
 
@@ -384,7 +386,7 @@ def _soap_call(control_url: str, service: str, action: str, args: str, timeout: 
         headers={
             "Content-Type": 'text/xml; charset="utf-8"',
             "SOAPAction": f'"{service}#{action}"',
-            "User-Agent": "FiNet/1.2",
+            "User-Agent": f"FiNet/{VERSION}",
             "Connection": "close",
         },
         method="POST",

@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional
 from urllib.parse import unquote
 
+from PyQt6 import sip
 from PyQt6.QtCore import QEvent, Qt, QSize, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QIcon, QKeyEvent
 from PyQt6.QtWidgets import (
@@ -566,7 +567,7 @@ class VoiceDialog(QDialog):
             share = share or {}
             label = "%s — %s" % (
                 str(share.get("name") or T("member_unknown")),
-                T("screen_camera_title")
+                T("screen_pick_kind_camera")
                 if str(share.get("kind") or "") == screen_svc.SHARE_CAMERA
                 else T("screen_share"),
             )
@@ -691,7 +692,14 @@ class VoiceDialog(QDialog):
         self._set_info("device_saved", device=label)
         for button in (self.btn_default_in, self.btn_default_out, self.btn_default_cam):
             button.setEnabled(False)
-            QTimer.singleShot(1200, lambda b=button: b.setEnabled(True))
+            QTimer.singleShot(
+                1200,
+                lambda b=button, is_cam=(button is self.btn_default_cam): (
+                    b.setEnabled(True)
+                    if (not sip.isdeleted(b) and (not is_cam or self._cameras_ready))
+                    else None
+                ),
+            )
         return True
 
     def _save_all_devices(self) -> bool:
@@ -922,7 +930,7 @@ class VoiceDialog(QDialog):
             }
         )
         self._refresh_participants()
-        if nid != self.account.nid and sub == "state" and not payload.get("muted"):
+        if nid != self.account.nid and sub == "state":
             self._connect_peer(nid)
 
     def _refresh_participants(self) -> None:
@@ -1309,6 +1317,7 @@ class ServerWindow(QDialog):
     #: thread, so the payloads hop through these signals instead.
     screen_state_ready = pyqtSignal(str)
     screen_pump_closed = pyqtSignal()
+    media_activity_changed = pyqtSignal()
 
     #: Rejoin attempts (one every 10 s of silence) before the host is declared
     #: gone.  A process that dies drops the TCP link at once and is reported
@@ -1344,7 +1353,6 @@ class ServerWindow(QDialog):
         #: nid -> last known full profile.  Room snapshots are point-in-time;
         #: this keeps the card current when someone edits their status mid-room.
         self._member_profiles: Dict[str, dict] = {}
-        self.is_admin = bool(server_data.get("is_host", False))
         #: A Field is a list of chats and voice channels its creator shapes; a
         #: plain Fi.Server stays one room.
         self._is_field = bool(server_data.get("field"))
@@ -1582,10 +1590,12 @@ class ServerWindow(QDialog):
         self.upload_bar.setVisible(False)
         self.upload_bar.setFixedHeight(16)
         layout.addWidget(self.upload_bar)
+        self._upload_connected = False
         try:
             # Progress now arrives as a queued signal from the network thread
             # (the upload loop no longer runs on the GUI thread).
             self.network.server_upload_progress.connect(self._on_upload_progress)
+            self._upload_connected = True
         except Exception:  # noqa: BLE001 - progress is cosmetic, never fatal
             logger.debug("upload progress signal unavailable")
 
@@ -1680,6 +1690,14 @@ class ServerWindow(QDialog):
             tile.retranslate()
 
     @property
+    def is_admin(self) -> bool:
+        return bool(self.server_data.get("is_host", False))
+
+    @is_admin.setter
+    def is_admin(self, value: bool) -> None:
+        self.server_data["is_host"] = bool(value)
+
+    @property
     def sid(self) -> str:
         return str(self.server_data.get("id") or "")
 
@@ -1721,6 +1739,16 @@ class ServerWindow(QDialog):
 
     def showEvent(self, a0) -> None:
         super().showEvent(a0)
+        if not self._upload_connected:
+            try:
+                self.network.server_upload_progress.connect(self._on_upload_progress)
+                self._upload_connected = True
+            except Exception:
+                pass
+        if not self._conn_timer.isActive():
+            self._conn_timer.start()
+        if not self._info_timer.isActive():
+            self._info_timer.start()
         self._report_foreground()
 
     def changeEvent(self, a0) -> None:
@@ -1750,13 +1778,29 @@ class ServerWindow(QDialog):
         except Exception:
             logger.debug("Screen teardown on close failed", exc_info=True)
         try:
-            self.network.server_upload_progress.disconnect(self._on_upload_progress)
-        except Exception:  # noqa: BLE001 - never block closing the window
-            logger.debug("progress signal disconnect failed", exc_info=True)
-        try:
-            self._conn_timer.stop()
+            if self._voice_dialog is not None and not sip.isdeleted(self._voice_dialog):
+                self._voice_dialog.close()
         except Exception:
-            pass
+            logger.debug("Voice dialog teardown on close failed", exc_info=True)
+        self.media_activity_changed.emit()
+        for dlg_attr in ("_boards_hub", "_gif_picker"):
+            dlg = getattr(self, dlg_attr, None)
+            if dlg is not None and not sip.isdeleted(dlg):
+                try:
+                    dlg.close()
+                except Exception:
+                    pass
+        if self._upload_connected:
+            try:
+                self.network.server_upload_progress.disconnect(self._on_upload_progress)
+            except Exception:  # noqa: BLE001 - never block closing the window
+                logger.debug("progress signal disconnect failed", exc_info=True)
+            self._upload_connected = False
+        for tmr_attr in ("_conn_timer", "_info_timer"):
+            try:
+                getattr(self, tmr_attr).stop()
+            except Exception:
+                pass
         # Stop every animated GIF movie this window started; a QMovie left
         # running after the window closed kept decoding and repainting into a
         # destroyed viewport.
@@ -1951,6 +1995,8 @@ class ServerWindow(QDialog):
 
     def _rerender_chat(self) -> None:
         """Draw the current channel's transcript from the room history."""
+        if self._gif_handler is not None:
+            self._gif_handler.clear()
         self.chat.clear()
         self._rendered_msg_ids.clear()
         self._attachments.clear()
@@ -2033,21 +2079,20 @@ class ServerWindow(QDialog):
             self._delete_channel(kind, cid)
 
     def _update_channel_buttons(self) -> None:
-        for name in ("chats", "voice_chans"):
+        for name, btn_name, dele_name in (
+            ("chats", "btn_ren_chat", "btn_del_chat"),
+            ("voice_chans", "btn_ren_voice", "btn_del_voice"),
+        ):
             lst = getattr(self, name, None)
             if lst is None:
                 continue
             sel = lst.currentItem() is not None
-            for btn_name, dele_name in (
-                ("btn_ren_chat", "btn_del_chat"),
-                ("btn_ren_voice", "btn_del_voice"),
-            ):
-                ren = getattr(self, btn_name, None)
-                dele = getattr(self, dele_name, None)
-                if ren is not None:
-                    ren.setEnabled(sel)
-                if dele is not None:
-                    dele.setEnabled(sel)
+            ren = getattr(self, btn_name, None)
+            dele = getattr(self, dele_name, None)
+            if ren is not None:
+                ren.setEnabled(sel)
+            if dele is not None:
+                dele.setEnabled(sel)
 
     def _add_channel(self, kind: str) -> None:
         if not self._is_creator():
@@ -2190,6 +2235,9 @@ class ServerWindow(QDialog):
             parts.append(f"FMS: {code}")
         self.server_info.setText("  |  ".join(parts))
         self.server_info.setVisible(bool(parts))
+        self.btn_admin.setVisible(self.is_admin or self._is_creator())
+        if self._boards_hub is not None:
+            self._boards_hub.set_admin(self.is_admin)
         brand = T("tab_fields") if is_field else "Fi.Server"
         self.setWindowTitle(f"{brand} — {self.server_data.get('name') or T('server_unnamed')}")
 
@@ -2237,6 +2285,9 @@ class ServerWindow(QDialog):
             # The hub shares the live boards dict, so re-showing it is enough.
             # Building a second one would orphan the first: it stayed visible
             # but stopped receiving board updates and retranslations.
+            self._boards_hub.set_admin(self.is_admin)
+            self._boards_hub.set_server_config(self.server_data.get("config", {}))
+            self._boards_hub.show()
             self._boards_hub.raise_()
             self._boards_hub.activateWindow()
             return
@@ -2299,6 +2350,7 @@ class ServerWindow(QDialog):
         self._voice_joined = bool(joined)
         self.btn_voice.setText(T("voice_leave") if joined else T("voice_join"))
         self._update_voice_bar()
+        self.media_activity_changed.emit()
 
     def _on_voice_closed(self, *_args) -> None:
         self._voice_dialog = None
@@ -2306,6 +2358,51 @@ class ServerWindow(QDialog):
         self.btn_voice.setText(T("voice_join"))
         self._update_voice_bar()
         self.chat.append(system_html(T("sys_voice_closed")))
+        self.media_activity_changed.emit()
+
+    def media_state(self) -> Dict[str, Any]:
+        dlg = self._voice_dialog
+        muted = False
+        if dlg is not None and not sip.isdeleted(dlg):
+            muted = bool(getattr(dlg, "_muted", False))
+        sharing = bool(self._grabber is not None or getattr(self._screen, "broadcasting", False))
+        return {
+            "server_id": str(self.server_data.get("id") or ""),
+            "room_name": str(self.server_data.get("name") or ""),
+            "in_voice": bool(self._voice_joined),
+            "sharing": sharing,
+            "share_kind": str(self._share_kind),
+            "muted": muted,
+        }
+
+    def focus_media(self) -> None:
+        if not sip.isdeleted(self):
+            self.show()
+            self.raise_()
+            self.activateWindow()
+        dlg = self._voice_dialog
+        if dlg is not None and not sip.isdeleted(dlg) and dlg.isVisible():
+            dlg.raise_()
+
+    def toggle_voice_mute(self) -> None:
+        dlg = self._voice_dialog
+        if dlg is not None and not sip.isdeleted(dlg):
+            btn = getattr(dlg, "btn_mute", None)
+            if btn is not None:
+                btn.toggle()
+                self.media_activity_changed.emit()
+
+    def stop_media_share(self) -> None:
+        if self._grabber is not None or getattr(self._screen, "broadcasting", False):
+            self._stop_screen_share()
+
+    def leave_voice_room(self) -> None:
+        self.stop_media_share()
+        dlg = self._voice_dialog
+        if dlg is not None and not sip.isdeleted(dlg):
+            dlg._leave_voice()
+        self._voice_joined = False
+        self.media_activity_changed.emit()
 
     def _update_voice_bar(self) -> None:
         """Show the Field's voice surface: channel name and the join/leave button.
@@ -2511,6 +2608,7 @@ class ServerWindow(QDialog):
             # Everybody else gets a window; the broadcaster must see their own
             # stream too, otherwise "am I sharing?" has no visible answer.
             self._open_self_view(self.account.name)
+            self.media_activity_changed.emit()
             return
         started = self._screen.start_broadcast(
             server_id=self.server_data["id"],
@@ -2527,6 +2625,7 @@ class ServerWindow(QDialog):
         self.btn_screen.setText(T("screen_stop"))
         self.chat.append(system_html(T("screen_started_by", name=self.account.name)))
         self._open_self_view(self.account.name)
+        self.media_activity_changed.emit()
 
     def _build_grabber(self, source, choice: Dict[str, Any], fps: int):
         """The grabber matching the picker's source kind.
@@ -2575,11 +2674,12 @@ class ServerWindow(QDialog):
         self._share_kind = screen_svc.SHARE_SCREEN
         if camera:
             dialog = self._voice_dialog
-            if dialog is not None and dialog.camera_running:
+            if dialog is not None and not sip.isdeleted(dialog) and dialog.camera_running:
                 # The host may have refused the stream or the user may have
                 # pressed the demonstration button; either way the voice window
                 # has to stop claiming it is broadcasting a face.
                 dialog.camera_stopped()
+        self.media_activity_changed.emit()
 
     # ── room camera ─────────────────────────────────────────────────────────
     #: Webcams do not need a demonstration's frame rate; ten frames a second is
@@ -2955,8 +3055,9 @@ class ServerWindow(QDialog):
     def _on_pump_frame(self, rgb) -> None:
         # Called from the asyncio thread; the viewer marshals it onto the GUI
         # thread itself, which is the only place Qt may be touched.
-        if self._viewer is not None:
-            self._viewer.show_frame(rgb)
+        viewer = self._viewer
+        if viewer is not None:
+            viewer.show_frame(rgb)
 
     def _on_pump_closed(self) -> None:
         """Pump callback: runs on the asyncio thread, so only emit."""
@@ -3421,7 +3522,6 @@ class ServerWindow(QDialog):
         )
         picker.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         picker.gif_chosen.connect(self._send_gif)
-        picker.key_submitted.connect(self._apply_gif_key_live)
         # ``destroyed`` is emitted while the C++ object is being torn down, so
         # the reference must be dropped here rather than left dangling.
         picker.destroyed.connect(lambda *_args: self._forget_gif_picker(picker))
@@ -4003,6 +4103,7 @@ class FieldAdminPanel(QDialog):
                 label = "ГЧ  " + name
             item = QListWidgetItem(label)
             item.setData(Qt.ItemDataRole.UserRole, str(chan.get("id") or ""))
+            item.setData(Qt.ItemDataRole.UserRole + 1, name)
             self.channels.addItem(item)
         self._sync_buttons()
 
@@ -4040,7 +4141,7 @@ class FieldAdminPanel(QDialog):
         if item is None:
             return
         cid = str(item.data(Qt.ItemDataRole.UserRole) or "")
-        current = item.text().split("  ", 1)[-1]
+        current = str(item.data(Qt.ItemDataRole.UserRole + 1) or "") or item.text().split(" ", 1)[-1].lstrip()
         name, ok = QInputDialog.getText(
             self, T("chan_rename_title"), T("chan_name_label"), text=current
         )
@@ -4200,6 +4301,8 @@ class AdminPanel(QDialog):
 
 
 class ServersView(QWidget):
+    media_activity_changed = pyqtSignal()
+
     def __init__(self, account, network, server_service, board_service, parent=None, password: str = ""):
         super().__init__(parent)
         self.account = account
@@ -4501,9 +4604,19 @@ class ServersView(QWidget):
             )
             window.host_gone.connect(self._kick_room)
             window.foreground_changed.connect(self._on_room_foreground)
+            window.media_activity_changed.connect(self.media_activity_changed.emit)
             window.load_draft(self._drafts.get(sid, ""))
             self._windows[sid] = window
         return window
+
+    def active_media_window(self) -> Optional[ServerWindow]:
+        for window in list(self._windows.values()):
+            if window is None or sip.isdeleted(window):
+                continue
+            state = window.media_state()
+            if state.get("in_voice") or state.get("sharing"):
+                return window
+        return None
 
     def open_room(self, sid: str) -> Optional[ServerWindow]:
         """Show the window of a room, creating it if needed.

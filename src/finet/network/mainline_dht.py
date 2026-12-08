@@ -700,8 +700,8 @@ class MainlineRendezvous:
         preferred = self._preferred_seed
         if preferred and preferred in seeds:
             seeds = [preferred] + [endpoint for endpoint in seeds if endpoint != preferred]
-        self._seeds = seeds
         with self._lock:
+            self._seeds = seeds
             self._stats["seeds"] = len(seeds)
 
     def _rpc(self, sock: socket.socket, ip: str, port: int, method: str, args: Dict[bytes, object]) -> Optional[Dict]:
@@ -986,12 +986,16 @@ class MainlineRendezvous:
                 )
                 if self._stats["state"] == "connecting":
                     self._stats["state"] = "searching"
-            body = resp.get(b"r") or {}
+            body = resp.get(b"r")
+            if not isinstance(body, dict):
+                continue
             rid = body.get(b"id")
-            if rid:
+            if isinstance(rid, bytes) and len(rid) == 20:
                 candidates.setdefault(rid, (ip, port))
-            for node_id, node_ip, node_port in _decode_nodes(body.get(b"nodes") or b""):
-                candidates.setdefault(node_id, (node_ip, node_port))
+            nodes_raw = body.get(b"nodes")
+            if isinstance(nodes_raw, bytes):
+                for node_id, node_ip, node_port in _decode_nodes(nodes_raw):
+                    candidates.setdefault(node_id, (node_ip, node_port))
 
         queried: Set[bytes] = set()
         peers: Set[Tuple[str, int]] = set()
@@ -1015,18 +1019,25 @@ class MainlineRendezvous:
                 if not resp:
                     continue
                 responded += 1
-                body = resp.get(b"r") or {}
-                rid = body.get(b"id") or node_id
+                body = resp.get(b"r")
+                if not isinstance(body, dict):
+                    continue
+                rid_raw = body.get(b"id")
+                rid = rid_raw if isinstance(rid_raw, bytes) and len(rid_raw) == 20 else node_id
                 candidates.setdefault(rid, (ip, port))
-                for value in body.get(b"values") or []:
-                    peer = _decode_peer(value)
-                    if peer:
-                        peers.add(peer)
+                values = body.get(b"values")
+                if isinstance(values, list):
+                    for value in values:
+                        peer = _decode_peer(value)
+                        if peer:
+                            peers.add(peer)
                 token = body.get(b"token")
-                if token:
+                if isinstance(token, bytes) and token:
                     tokens[rid] = token
-                for node_id2, ip2, port2 in _decode_nodes(body.get(b"nodes") or b""):
-                    candidates.setdefault(node_id2, (ip2, port2))
+                nodes_raw = body.get(b"nodes")
+                if isinstance(nodes_raw, bytes):
+                    for node_id2, ip2, port2 in _decode_nodes(nodes_raw):
+                        candidates.setdefault(node_id2, (ip2, port2))
 
         if announce_port and tokens:
             ranked = sorted(tokens.keys(), key=lambda nid: _xor_distance(nid, target))
@@ -1098,9 +1109,23 @@ class MainlineRendezvous:
             target=self._presence_loop, args=(sock,), name="finet-presence", daemon=True
         )
         self._presence_thread.start()
+        last_seed_attempt = time.monotonic()
         try:
             while self._running:
                 now = time.monotonic()
+                with self._lock:
+                    has_seeds = bool(self._seeds)
+                if not has_seeds and now - last_seed_attempt >= 15.0:
+                    last_seed_attempt = now
+                    try:
+                        self._resolve_seeds()
+                    except Exception:
+                        logger.debug("DHT seed re-resolve failed", exc_info=True)
+                    with self._lock:
+                        has_seeds = bool(self._seeds)
+                        if has_seeds and self._stats["state"] == "no-routers":
+                            self._stats["state"] = "connecting"
+                            self._stats["last_error"] = ""
                 with self._lock:
                     registered = dict(self._registered)
                     due = [key for key in registered if self._due.get(key, 0.0) <= now]

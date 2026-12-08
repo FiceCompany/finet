@@ -192,6 +192,13 @@ class Account:
     #: Ringtone for incoming calls.  Separate from notifications because a
     #: call sound is allowed to be longer and should be recognisable.
     call_sound: str = "reg-call-sound.ogg"
+    #: Per-source notification preferences (master switch + individual modules).
+    notify_enabled: bool = True
+    notify_t2t: bool = True
+    notify_calls: bool = True
+    notify_servers: bool = True
+    notify_fields: bool = True
+    notify_drop: bool = True
     #: Window/taskbar/tray icon: a catalogue token, ``custom:<file>`` or empty
     #: for the shipped default.
     app_icon: str = ""
@@ -531,17 +538,18 @@ def _write_account(
     path: Path,
     version: int,
 ) -> Path:
-    payload = json.dumps(account.to_dict(), ensure_ascii=False).encode("utf-8")
     salt = bytes.fromhex(account.password_salt)
     if version >= 3:
         n, r, p = parse_account_kdf_parameters(account.kdf_params)
         account.kdf_version = 3
         account.kdf_params = account_kdf_parameters(n, r, p)
+        payload = json.dumps(account.to_dict(), ensure_ascii=False).encode("utf-8")
         file_key, _ = derive_account_keys_v3(password, salt, n=n, r=r, p=p)
         header = b"FDBT3" + bytes([len(salt)]) + salt + struct.pack(">IBB", n, r, p)
         blob = aes_encrypt(file_key, payload, aad=b"finet.fdbt.v3|" + header)
         packed = header + blob
     else:
+        payload = json.dumps(account.to_dict(), ensure_ascii=False).encode("utf-8")
         key = derive_key(password, salt)
         blob = aes_encrypt(key, payload, aad=b"finet.fdbt.v1")
         # Format: magic + salt length + salt + ciphertext.
@@ -688,6 +696,13 @@ def _migrate_account_to_v3(account: Account, password: str, path: Path) -> None:
         return
     n, r, p = SCRYPT_N, SCRYPT_R, SCRYPT_P
     file_key, verifier = derive_account_keys_v3(password, salt, n=n, r=r, p=p)
+    if account.device_priv_enc and account.device_id:
+        try:
+            dev_aad = _device_seed_aad(account.nid, account.device_id)
+            dev_seed = aes_decrypt(legacy_key, bytes.fromhex(account.device_priv_enc), aad=dev_aad)
+            account.device_priv_enc = aes_encrypt(file_key, dev_seed, aad=dev_aad).hex()
+        except Exception:
+            pass
     account.peer_priv_enc = aes_encrypt(
         file_key, peer_priv, aad=_peer_priv_aad(account.nid)
     ).hex()
@@ -698,7 +713,7 @@ def _migrate_account_to_v3(account: Account, password: str, path: Path) -> None:
     _write_account(account, password, path, 3)
 
 
-def login_account(path: Path, password: str) -> Account:
+def login_account(path: Path, password: str, *, persist: bool = True) -> Account:
     version, data = _read_container(path, password)
     if version >= 3:
         if not verify_password_v3(
@@ -760,13 +775,17 @@ def login_account(path: Path, password: str) -> Account:
     # right here in the account file, no second device is needed.
     devices_mesh.ensure_own_certificate(account, password)
     own_after = dict(devices_mesh.find_device(account, str(account.device_id or "")) or {})
-    if (
-        account.device_id,
-        account.device_name,
-        account.device_platform,
-        account.device_pub,
-        account.device_priv_enc,
-    ) != before or own_after != own_before:
+    if persist and (
+        (
+            account.device_id,
+            account.device_name,
+            account.device_platform,
+            account.device_pub,
+            account.device_priv_enc,
+        )
+        != before
+        or own_after != own_before
+    ):
         try:
             save_account(account, password)
         except Exception:
@@ -805,6 +824,12 @@ def update_mutable_profile(
     interface_font: Optional[str] = None,
     notify_sound: Optional[str] = None,
     call_sound: Optional[str] = None,
+    notify_enabled: Optional[bool] = None,
+    notify_t2t: Optional[bool] = None,
+    notify_calls: Optional[bool] = None,
+    notify_servers: Optional[bool] = None,
+    notify_fields: Optional[bool] = None,
+    notify_drop: Optional[bool] = None,
     app_icon: Optional[str] = None,
     my_servers: Optional[List[Dict[str, Any]]] = None,
     bootstrap_peers: Optional[List[str]] = None,
@@ -860,6 +885,18 @@ def update_mutable_profile(
         cleaned = clean_sound_name(call_sound)
         if cleaned:
             account.call_sound = cleaned
+    if notify_enabled is not None:
+        account.notify_enabled = bool(notify_enabled)
+    if notify_t2t is not None:
+        account.notify_t2t = bool(notify_t2t)
+    if notify_calls is not None:
+        account.notify_calls = bool(notify_calls)
+    if notify_servers is not None:
+        account.notify_servers = bool(notify_servers)
+    if notify_fields is not None:
+        account.notify_fields = bool(notify_fields)
+    if notify_drop is not None:
+        account.notify_drop = bool(notify_drop)
     if app_icon is not None:
         account.app_icon = clean_app_icon(app_icon)
     if my_servers is not None:
@@ -921,6 +958,27 @@ def update_mutable_profile(
         except (TypeError, ValueError):
             pass
     save_account(account, password)
+
+
+_NOTIFY_SOURCE_ATTRS = {
+    "t2t": "notify_t2t",
+    "calls": "notify_calls",
+    "servers": "notify_servers",
+    "fields": "notify_fields",
+    "drop": "notify_drop",
+}
+
+
+def notification_allowed(account: Any, source: str = "t2t") -> bool:
+    """Whether notifications are enabled globally and for ``source``."""
+    if account is None:
+        return True
+    if not bool(getattr(account, "notify_enabled", True)):
+        return False
+    attr = _NOTIFY_SOURCE_ATTRS.get(str(source or "t2t").strip().lower(), "")
+    if not attr:
+        return True
+    return bool(getattr(account, attr, True))
 
 
 def account_downloads_dir(account: Optional[Account]) -> Path:

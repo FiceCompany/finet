@@ -18,6 +18,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from PyQt6 import sip
 from PyQt6.QtCore import QPoint, QRect, Qt, QObject, QTimer, pyqtSignal
 from PyQt6.QtGui import (
     QColor,
@@ -717,7 +718,7 @@ class ScreenOverlay(QWidget):
             sid = None
         book = self._strokes.setdefault(nid, [])
         if sid is not None:
-            if self._open.get(nid) != sid:
+            if self._open.get(nid) != sid or not book:
                 # A new stroke id means a new line, even if the old one is still
                 # on screen.  This is the bug where every fresh line started at
                 # the end of the previous one.
@@ -774,6 +775,7 @@ class ScreenOverlay(QWidget):
                 self._strokes.pop(nid, None)
                 self._cursors.pop(nid, None)
                 self._seen.pop(nid, None)
+                self._open.pop(nid, None)
             self.update()
 
     # -- painting ----------------------------------------------------------
@@ -1420,13 +1422,17 @@ class ScreenViewerWindow(QDialog):
         affinity, and touching a ``QTimer`` from the asyncio thread is
         undefined behaviour (typically a silent no-op).
         """
-        if rgb is None:
+        if rgb is None or sip.isdeleted(self):
             return
         with self._mail_lock:
             idle = self._mail is None
             self._mail = rgb
         if idle:
-            self.frame_ready.emit(rgb)
+            try:
+                if not sip.isdeleted(self):
+                    self.frame_ready.emit(rgb)
+            except RuntimeError:
+                pass
 
     def _on_frame(self, _rgb) -> None:
         """GUI thread: take the newest frame and make sure a paint is pending.

@@ -92,7 +92,7 @@ DEFAULTS: dict[str, list[str]] = {
     ],
     "uz": [
         "qo'toq", "ahmoq", "harom", "jinni", "ko't", "sikish", "sikin",
-        "onangni", "otangni", "bloody", "axmoq", "telba", "it", "cho'chqa",
+        "onangni", "otangni", "bloody", "axmoq", "telba", "cho'chqa",
         "fahisha", "fohisha", "nazi", "terrorizm",
     ],
     "hy": [
@@ -137,7 +137,7 @@ DEFAULTS: dict[str, list[str]] = {
     "tr": [
         "amk", "amına", "siktir", "sikeyim", "orospu", "piç", "göt",
         "götveren", "yarrak", "taşak", "amcık", "kahpe", "sürtük",
-        "salak", "aptal", "gerizekalı", "mal", "ibne", "top",
+        "salak", "aptal", "gerizekalı", "ibne",
         "ananı", "babanı", "nazi", "öldür", "intihar",
     ],
 }

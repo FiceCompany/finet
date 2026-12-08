@@ -17,12 +17,14 @@ from PyQt6.QtWidgets import (
     QAbstractButton,
     QAbstractSlider,
     QComboBox,
+    QDoubleSpinBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QSpinBox,
     QWidget,
     QTextEdit,
 )
@@ -42,7 +44,7 @@ def _value(widget: Any) -> Any:
     # data would otherwise look unchanged however much the user moves it.
     if isinstance(widget, QComboBox):
         return (widget.currentIndex(), widget.currentData())
-    if isinstance(widget, QAbstractSlider):
+    if isinstance(widget, (QAbstractSlider, QSpinBox, QDoubleSpinBox)):
         return widget.value()
     if isinstance(widget, QAbstractButton):
         return widget.isChecked() if widget.isCheckable() else None
@@ -127,7 +129,7 @@ class UnsavedBar(QWidget):
             return [widget.currentIndexChanged]
         if isinstance(widget, (QLineEdit, QTextEdit, QPlainTextEdit)):
             return [widget.textChanged]
-        if isinstance(widget, QAbstractSlider):
+        if isinstance(widget, (QAbstractSlider, QSpinBox, QDoubleSpinBox)):
             return [widget.valueChanged]
         return []
 

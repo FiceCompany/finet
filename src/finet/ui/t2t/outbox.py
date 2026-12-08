@@ -142,8 +142,10 @@ class OutboxDialog(QDialog):
         has_rows = bool(self._rows)
         has_retry = any(str(r.get("status") or "") in RETRYABLE for r in self._rows)
         self.btn_retry_all.setEnabled(has_retry)
-        self.btn_retry.setEnabled(has_retry and self._selected_index() is not None)
-        self.btn_drop.setEnabled(has_rows and self._selected_index() is not None)
+        idx = self._selected_index()
+        can_retry = idx is not None and str(self._rows[idx].get("status") or "") in RETRYABLE
+        self.btn_retry.setEnabled(can_retry)
+        self.btn_drop.setEnabled(has_rows and idx is not None)
 
     def _selected_index(self) -> int | None:
         items = self.table.selectedItems()

@@ -35,6 +35,7 @@ _MAX_VALID = 4_102_444_800.0
 
 _cached_offset: Optional[float] = None
 _cached_at = 0.0
+_cached_net_time: Optional[float] = None
 _failed_at: Optional[float] = None
 
 
@@ -64,9 +65,10 @@ def _query(server: str, timeout: float) -> Optional[float]:
 
 def reset_cache() -> None:
     """Forget the cached offset (tests, or a deliberate re-check)."""
-    global _cached_offset, _cached_at, _failed_at
+    global _cached_offset, _cached_at, _cached_net_time, _failed_at
     _cached_offset = None
     _cached_at = 0.0
+    _cached_net_time = None
     _failed_at = None
 
 
@@ -82,11 +84,12 @@ def internet_time(
     without a network.  A cached offset is re-applied to the monotonic-ish
     local clock, so the returned value keeps advancing between queries.
     """
-    global _cached_offset, _cached_at, _failed_at
+    global _cached_offset, _cached_at, _cached_net_time, _failed_at
     now = time.time()
-    if _cached_offset is not None and 0 <= now - _cached_at < CACHE_SECONDS:
-        return now + _cached_offset
-    if _failed_at is not None and 0 <= now - _failed_at < FAILURE_SECONDS:
+    mono = time.monotonic()
+    if _cached_net_time is not None and 0 <= mono - _cached_at < CACHE_SECONDS:
+        return _cached_net_time + (mono - _cached_at)
+    if _failed_at is not None and 0 <= mono - _failed_at < FAILURE_SECONDS:
         return None
 
     def attempt(server: str) -> Optional[float]:
@@ -103,13 +106,14 @@ def internet_time(
     samples = [
         value for value in answers
         if value is not None and _MIN_VALID <= value <= _MAX_VALID
-    ][:2]
+    ]
     if not samples:
-        _failed_at = now
+        _failed_at = mono
         return None
     samples.sort()
     value = samples[len(samples) // 2]
     _cached_offset = value - now
-    _cached_at = now
+    _cached_net_time = value
+    _cached_at = mono
     _failed_at = None
     return value

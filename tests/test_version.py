@@ -92,7 +92,10 @@ def test_release_documents() -> None:
 
 def test_no_stale_literals() -> None:
     print("\n-- version: no stale numbers left in the tree --")
-    stale = {f"1.2.{n}" for n in range(0, 10)} - {version.VERSION}
+    stale = (
+        {f"1.2.{n}" for n in range(0, 10)}
+        | {f"1.3.{n}" for n in range(0, 10)}
+    ) - {version.VERSION}
     stale |= {"3.0.0", "3.1.0"}
     offenders: list[str] = []
     for path in sorted((ROOT / "src").rglob("*.py")):

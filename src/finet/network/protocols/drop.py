@@ -229,6 +229,8 @@ def build_code(
     web_port: Optional[int] = None,
     cert_fp: str = "",
     digest: str = "",
+    relay_nid: str = "",
+    relay_addrs: Optional[List[Any]] = None,
 ) -> str:
     """Compress a drop description into the body of a link.
 
@@ -261,6 +263,12 @@ def build_code(
         "f": str(cert_fp or "")[:64],
         "g": str(digest or "")[:64],
     }
+    cleaned_relay_nid = str(relay_nid or "")[:MAX_NID_CHARS]
+    if cleaned_relay_nid:
+        payload["rn"] = cleaned_relay_nid
+    cleaned_relay_addrs = normalise_hosts(relay_addrs or [])[:4]
+    if cleaned_relay_addrs:
+        payload["ra"] = cleaned_relay_addrs
     raw = zlib.compress(
         json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), 9
     )
@@ -353,6 +361,8 @@ def parse_code(text: str) -> Dict[str, Any]:
         "web_port": web_port,
         "cert_fp": cert_fp if _HEX64_RE.match(cert_fp) else "",
         "digest": digest if _HEX64_RE.match(digest) else "",
+        "relay_nid": str(record.get("rn") or "")[:MAX_NID_CHARS],
+        "relay_addrs": normalise_hosts(record.get("ra") or [])[:4],
     }
 
 

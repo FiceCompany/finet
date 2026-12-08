@@ -96,7 +96,7 @@ def _is_writable(path: Path) -> bool:
     """True when ``path`` accepts writes (creating it first if necessary)."""
     try:
         path.mkdir(parents=True, exist_ok=True)
-        probe = path / ".finet_write_test"
+        probe = path / f".finet_write_test.{os.getpid()}.{os.urandom(4).hex()}"
         probe.write_text("", encoding="utf-8")
         probe.unlink()
         return True

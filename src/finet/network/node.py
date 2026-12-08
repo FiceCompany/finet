@@ -147,7 +147,7 @@ _LAN_V6 = ipaddress.ip_network("fc00::/7")
 _CHUNK_META_FIELDS = (
     "name", "is_photo", "is_video", "is_gif", "sender", "sender_nid",
     "sender_snpid", "body", "color", "n_font", "m_font",
-    "duration", "width", "height", "id", "ts", "size",
+    "duration", "width", "height", "id", "ts", "size", "chan",
 )
 
 
@@ -205,7 +205,7 @@ class _UDPProtocol(asyncio.DatagramProtocol):
         except Exception:
             return
         if self.node._loop:
-            self.node._loop.create_task(self.node._dispatch_udp(addr, pkt))
+            self.node._spawn_bg(self.node._dispatch_udp(addr, pkt))
 
 
 class PeerConnection:
@@ -499,6 +499,7 @@ class FinetNode:
         #: This is the only relay list a node with no working connection can
         #: obtain, because a gossiped record needs a peer to arrive over.
         self._relay_hints: List[Tuple[str, int]] = []
+        self._relay_hints_lock = threading.Lock()
         #: When each relay hint was last dialled, so a dead one is not retried
         #: on every heartbeat.
         self._relay_hint_attempts: Dict[Tuple[str, int], float] = {}
@@ -545,8 +546,10 @@ class FinetNode:
         self._udp_transport = None
         self._lan: Optional[LANDiscovery] = None
         self._running = False
+        self.inbound_allowed = True
         self._tasks: List[asyncio.Task] = []
         self._conn_tasks: List[asyncio.Task] = []
+        self._bg_tasks: Set[asyncio.Task] = set()
         self._seen_packet_ids: Deque[str] = deque(maxlen=10000)
         self._seen_packet_set: Set[str] = set()
         self._recent_gossip: Deque[Dict[str, Any]] = deque(maxlen=300)
@@ -768,11 +771,9 @@ class FinetNode:
     @staticmethod
     def _local_ipv4() -> str:
         try:
-            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            s.connect(("8.8.8.8", 80))
-            ip = s.getsockname()[0]
-            s.close()
-            return ip
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.connect(("8.8.8.8", 80))
+                return s.getsockname()[0]
         except Exception:
             return "127.0.0.1"
 
@@ -1049,17 +1050,33 @@ class FinetNode:
             self.nat_status.get("state"),
         )
 
+    def _spawn_bg(self, coro) -> Optional[asyncio.Task]:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = self._loop
+        if loop is None or loop.is_closed():
+            close = getattr(coro, "close", None)
+            if close is not None:
+                close()
+            return None
+        task = loop.create_task(coro)
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+        return task
+
     async def stop(self) -> None:
         self._running = False
         for p in list(self.peers.values()):
             p.close()
-        for t in self._tasks + self._conn_tasks:
+        pending = self._tasks + self._conn_tasks + list(self._bg_tasks)
+        for t in pending:
             t.cancel()
-        pending = self._tasks + self._conn_tasks
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
         self._tasks.clear()
         self._conn_tasks.clear()
+        self._bg_tasks.clear()
         self.peers.clear()
         if self._udp_transport:
             try:
@@ -1152,13 +1169,12 @@ class FinetNode:
         exchanged through the gossiped DHT records once the dial succeeds.
         """
         loop = self._loop
-        if not loop or not self._running or not peers:
+        if not peers:
             return
-        # Peers found under the relay key are relays, and we remember them
-        # before dialling: they are the one relay source that does not depend
-        # on gossip, so they must survive even if the dial below fails.
         if infohash and infohash == relay_infohash():
             self._note_relay_hints(peers)
+        if not loop or not self._running:
+            return
         own: Set[Tuple[str, int]] = set(self._own_tcp_endpoints())
         targets: List[Tuple[str, int]] = []
         for host, port in peers:
@@ -1169,24 +1185,18 @@ class FinetNode:
             targets.append((host, port))
         if not targets:
             return
-        # Remember every endpoint the DHT showed us.  A direct dial is only
-        # the first attempt: the punch and connectivity loops keep working on
-        # this list until a real link (TCP or an open UDP hole) exists.
-        now = time.monotonic()
-        for host, port in targets:
-            self._recent_dht_peers[(host, port)] = now
-        # Attribute the sighting to the overlay whose infohash produced it, so
-        # the member list can show a person before their membership record has
-        # gossiped all the way here.
-        if infohash:
-            for net_id in list(self.networks.keys()):
-                if network_infohash(net_id) == infohash:
-                    seen = self._net_seen.setdefault(net_id, {})
-                    for addr in targets:
-                        seen[addr] = now
-                    break
 
         async def dial_batch() -> None:
+            now = time.monotonic()
+            for host, port in targets:
+                self._recent_dht_peers[(host, port)] = now
+            if infohash:
+                for net_id in list(self.networks.keys()):
+                    if network_infohash(net_id) == infohash:
+                        seen = self._net_seen.setdefault(net_id, {})
+                        for addr in targets:
+                            seen[addr] = now
+                        break
             # Concurrent, because a dial to a dead address costs the full 5 s
             # connect timeout.  Sequentially, a handful of stale DHT records
             # would keep every live peer waiting behind them for half a minute —
@@ -1364,15 +1374,16 @@ class FinetNode:
         """
         public_ip = str(self.stun_mapping.get("address") or "")
         own_port = self.announced_port()
-        for host, port in peers:
-            if not host or not port or host in ("0.0.0.0", "::", "127.0.0.1"):
-                continue
-            if host == public_ip and int(port) == own_port:
-                continue
-            key = (host, int(port))
-            if key not in self._relay_hints:
-                self._relay_hints.append(key)
-        del self._relay_hints[8:]
+        with self._relay_hints_lock:
+            for host, port in peers:
+                if not host or not port or host in ("0.0.0.0", "::", "127.0.0.1"):
+                    continue
+                if host == public_ip and int(port) == own_port:
+                    continue
+                key = (host, int(port))
+                if key not in self._relay_hints:
+                    self._relay_hints.append(key)
+            del self._relay_hints[8:]
 
     async def _dial_relay_hints(self) -> bool:
         """Dial the relays the DHT advertised, most promising first.
@@ -1385,9 +1396,11 @@ class FinetNode:
         if self.is_reachable():
             return False
         now = time.time()
+        with self._relay_hints_lock:
+            hints = list(self._relay_hints)
         fresh = [
             (host, port)
-            for host, port in list(self._relay_hints)
+            for host, port in hints
             if now - self._relay_hint_attempts.get((host, port), 0.0) >= 60.0
         ][:3]
         if not fresh:
@@ -1500,12 +1513,11 @@ class FinetNode:
         record = self.dht.get_nid(nid)
         if record and await self._deliver_via_record(record, packet):
             return True
-        for peer in self.peers.values():
+        for peer in list(self.peers.values()):
+            if isinstance(peer, RelayPeer):
+                continue
             if (peer.profile or {}).get("nid") == nid:
                 return await peer.send(packet)
-        relayed = self._relay_peers.get(nid)
-        if relayed is not None and relayed.alive:
-            return await relayed.send(packet)
         return False
 
     async def _dial_relay(self, nid: str) -> Optional[PeerConnection]:
@@ -2406,7 +2418,7 @@ class FinetNode:
         """Reconnect to bootstrap peers when disconnected."""
         while self._running:
             try:
-                if len(self.peers) == 0:
+                if len(self.peers) == 0 and TRANSPORT_BOOTSTRAP in self._active_scopes():
                     for addr in list(self.bootstrap):
                         try:
                             host, port = self._parse_tcp_addr(addr)
@@ -2631,8 +2643,9 @@ class FinetNode:
             logger.warning("Rejecting %s: encrypted peer reconnected in plaintext", conn.peer_id)
             return False
         if encrypted and conn.peer_id not in self._enc_peers:
-            self._enc_peers.add(conn.peer_id)
-            self._mark_pins_dirty()
+            if len(self._enc_peers) < self.MAX_SIGN_PINS:
+                self._enc_peers.add(conn.peer_id)
+                self._mark_pins_dirty()
         return True
 
     def _hello(
@@ -2803,13 +2816,15 @@ class FinetNode:
             if pinned and pinned != sign_pub:
                 logger.warning("Rejected hello from %s: signing key changed", remote_id)
                 return None
-            if not pinned:
-                self._peer_sign_keys[remote_id] = sign_pub
-                self._mark_pins_dirty()
             if not self._pin_sign_key(
                 str(claimed_nid or profile.get("nid") or ""), str(sign_pub or "")
             ):
                 return None
+            if not pinned:
+                if len(self._peer_sign_keys) >= self.MAX_SIGN_PINS:
+                    self._peer_sign_keys.pop(next(iter(self._peer_sign_keys)))
+                self._peer_sign_keys[remote_id] = sign_pub
+                self._mark_pins_dirty()
         conn = PeerConnection(remote_id, reader, writer, profile)
         conn.outbound = outbound
         conn.listen_port = int(payload.get("port", 0))
@@ -3265,6 +3280,15 @@ class FinetNode:
             return False
         if key.startswith("/finet/pub-srv/") and str(value.get("host_nid") or "") != nid:
             return False
+        if key.startswith(field_proto.FIELD_PREFIX) and "/m/" not in key:
+            if not self._field_creator_trusted(value):
+                return False
+            existing = self.dht.get(key)
+            if isinstance(existing, dict) and field_proto.verify_field(existing):
+                existing_pub = str((existing.get("creator") or {}).get("sign_pub") or "")
+                incoming_pub = str((value.get("creator") or {}).get("sign_pub") or "")
+                if existing_pub and incoming_pub and existing_pub != incoming_pub:
+                    return False
         if (
             owner
             and existing_auth
@@ -3703,7 +3727,7 @@ class FinetNode:
                     ):
                         state["tcp_retries"] = int(state.get("tcp_retries", 0) or 0) + 1
                         state["last_tcp_retry"] = now
-                        asyncio.create_task(self._safe_dial(*key))
+                        self._spawn_bg(self._safe_dial(*key))
                 if knocked:
                     logger.debug("Punched %d DHT endpoint(s)", knocked)
             except asyncio.CancelledError:
@@ -3736,7 +3760,7 @@ class FinetNode:
                         pass
                 # 2. Re-dial recently discovered endpoints.
                 for host, port in list(self._recent_dht_peers.keys())[:8]:
-                    asyncio.create_task(self._safe_dial(host, port))
+                    self._spawn_bg(self._safe_dial(host, port))
                 # 3. A relay is the guarantee when NAT refuses direct links:
                 #    keep trying until some reachable node accepts us.
                 if not self.is_reachable() and self._relay_conn is None:
@@ -3923,11 +3947,11 @@ class FinetNode:
         # stopped reaching anyone).
         if self.peers.get(conn.peer_id) is not conn:
             return
-        await self._remove_peer_from_servers(conn)
+        self.peers.pop(conn.peer_id, None)
         self.relay_service.forget(conn)
         self._drop_relay_peers(conn)
-        self.peers.pop(conn.peer_id, None)
-        if self.on_peer_lost:
+        await self._remove_peer_from_servers(conn)
+        if self.on_peer_lost and conn.peer_id not in self.peers:
             self.on_peer_lost(conn.peer_id)
 
     async def _handle_relay(self, conn: PeerConnection, payload: Dict[str, Any]) -> None:
@@ -5103,7 +5127,7 @@ class FinetNode:
         plain_pkt = pkt
         pkt = self._seal_server_packet(server_id, pkt)
         if pkt.get("action") == "voice" and server_id in self.hosted_servers:
-            payload = pkt.get("payload") or {}
+            payload = original
             roster = self.hosted_servers[server_id].setdefault("voice_members", {})
             if payload.get("sub") == "state" and payload.get("nid"):
                 roster[payload["nid"]] = dict(payload)
@@ -5629,7 +5653,7 @@ class FinetNode:
             server.get("room_key", ""),
             server.get("ipv6", ""),
             server.get("ipv4", ""),
-            self.port,
+            self.announced_port(),
         )
         if self._rendezvous:
             try:
@@ -5783,10 +5807,9 @@ class FinetNode:
         """Генерировать invite code для текущего узла"""
         import socket
         try:
-            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            s.connect(("8.8.8.8", 80))
-            local_ip = s.getsockname()[0]
-            s.close()
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.connect(("8.8.8.8", 80))
+                local_ip = s.getsockname()[0]
         except Exception:
             local_ip = "127.0.0.1"
         
@@ -5899,7 +5922,7 @@ class FinetNode:
         # Connect to the members we can already see instead of waiting for the
         # periodic mesh pass; joining an overlay should show people promptly.
         try:
-            asyncio.get_running_loop().create_task(self._dial_network_members(limit=8))
+            self._spawn_bg(self._dial_network_members(limit=8))
         except RuntimeError:
             pass
         logger.info("Joined Fi.Connections network %s", net_id)
@@ -6149,7 +6172,7 @@ class FinetNode:
                         continue
                     candidates[(host, port)] = now
             overlay = self._net_seen.get(net_id) or {}
-            for endpoint, ts in overlay.items():
+            for endpoint, ts in list(overlay.items()):
                 if now - ts <= self.NET_SEEN_TTL:
                     candidates[endpoint] = max(candidates.get(endpoint, 0.0), ts)
         tried = 0
@@ -6159,7 +6182,7 @@ class FinetNode:
             if self._endpoint_connected(host, port):
                 continue
             tried += 1
-            asyncio.create_task(self._safe_dial(host, port))
+            self._spawn_bg(self._safe_dial(host, port))
         return tried
 
     async def refresh_discovery(self) -> Dict[str, Any]:
@@ -6220,7 +6243,7 @@ class FinetNode:
         member_dials = await self._dial_network_members(limit=16)
         mesh_dials = 0
         for host, port in list(self._recent_dht_peers.keys())[:8]:
-            asyncio.create_task(self._safe_dial(host, port))
+            self._spawn_bg(self._safe_dial(host, port))
             mesh_dials += 1
         logger.info(
             "Manual discovery refresh: %d overlay(s), rendezvous=%s, %d member dial(s), %d mesh dial(s)",
@@ -6366,7 +6389,7 @@ class FinetNode:
                 # says the room exists; the owner hands out the code directly.
                 "invite_required": True,
                 "host": server.get("ipv4", ""),
-                "port": server.get("port", self.port),
+                "port": self.announced_port() if server.get("ipv4") == server.get("public_ip") and server.get("public_ip") else server.get("port", self.announced_port()),
                 "bootstrap": self._bootstrap_fingerprint(),
                 # Which discovery method(s) this room is reachable through,
                 # so the client list can name the network instead of guessing.
@@ -6596,8 +6619,8 @@ class FinetNode:
         if caretaker_nid != self.account.nid:
             return
         entry = self.joined_fields.get(field_id) or {}
-        head = dict(self.dht.get(field_proto.field_key(field_id)) or entry.get("record") or {})
-        if not field_proto.verify_field(head):
+        head = dict(entry.get("record") or {})
+        if not head or not self._field_creator_trusted(head):
             return
         claim = field_proto.sign_claim(
             self._sign_private,
@@ -6741,7 +6764,7 @@ class FinetNode:
                 async with aiohttp.ClientSession(timeout=timeout) as session:
                     async with session.get("https://api.ipify.org") as resp:
                         if resp.status == 200:
-                            return await resp.text()
+                            return (await resp.text()).strip()
             except Exception:
                 pass
                 
@@ -6749,10 +6772,9 @@ class FinetNode:
             import socket
             try:
                 # Create a socket connection to a public DNS server
-                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                s.connect(("8.8.8.8", 80))
-                public_ip = s.getsockname()[0]
-                s.close()
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                    s.connect(("8.8.8.8", 80))
+                    public_ip = s.getsockname()[0]
                 
                 # This might still be local, but it's our best effort
                 if public_ip and not public_ip.startswith("127.") and not public_ip.startswith("192.168."):

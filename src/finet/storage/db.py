@@ -12,6 +12,9 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import os
+import shutil
+import sqlite3
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -330,6 +333,7 @@ class Database:
         # here every write, read and one-off purge can recognise one.
         self._owner_nid = str(getattr(owner, "nid", "") or "")
         self._owner_linklocal = str(getattr(owner, "linklocal", "") or "")
+        self.recovered_backup: Optional[Path] = None
 
     def is_own_contact(self, contact: Dict[str, Any]) -> bool:
         """Whether ``contact`` describes this account itself."""
@@ -437,10 +441,43 @@ class Database:
                     exc_info=True,
                 )
 
-    async def open(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+    def _backup_corrupt_files(self) -> Optional[Path]:
+        stamp = int(time.time())
+        backup = self.path.with_name(f"{self.path.name}.corrupt.{stamp}.bak")
+        counter = 1
+        while backup.exists():
+            backup = self.path.with_name(f"{self.path.name}.corrupt.{stamp}.{counter}.bak")
+            counter += 1
+        try:
+            if self.path.exists():
+                shutil.move(str(self.path), str(backup))
+            for suffix in ("-wal", "-shm"):
+                sidecar = Path(f"{self.path}{suffix}")
+                if sidecar.exists():
+                    shutil.move(str(sidecar), f"{backup}{suffix}")
+            logger.error(
+                "Database %s is corrupt; moved backup to %s and recreating fresh database",
+                self.path,
+                backup,
+            )
+            return backup
+        except OSError:
+            logger.exception("Database %s: could not back up corrupt file", self.path)
+            return None
+
+    async def _verify_integrity(self) -> bool:
+        try:
+            cur = await self._db.execute("PRAGMA quick_check(1)")
+            row = await cur.fetchone()
+            return row is not None and str(row[0]).strip().lower() == "ok"
+        except sqlite3.DatabaseError:
+            return False
+
+    async def _open_once(self, check_integrity: bool) -> None:
         self._db = await aiosqlite.connect(self.path)
         self._db.row_factory = aiosqlite.Row
+        if check_integrity and not await self._verify_integrity():
+            raise sqlite3.DatabaseError("PRAGMA quick_check failed")
         # Write-ahead logging: the GUI thread reads the history while the
         # network thread writes it, and under the default rollback journal
         # every commit waited for a full fsync while a reader blocked a writer.
@@ -456,6 +493,8 @@ class Database:
         ):
             try:
                 await self._db.execute(pragma)
+            except sqlite3.DatabaseError:
+                raise
             except Exception:  # noqa: BLE001 - an exotic filesystem may refuse it
                 logger.warning(
                     "Database %s: %s failed", self.path, pragma, exc_info=True
@@ -480,6 +519,24 @@ class Database:
                 )
         await self._db.commit()
 
+    async def open(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.recovered_backup = None
+        existed = self.path.exists() and self.path.stat().st_size > 0
+        try:
+            await self._open_once(check_integrity=existed)
+        except sqlite3.DatabaseError:
+            if not existed:
+                raise
+            if self._db is not None:
+                try:
+                    await self._db.close()
+                except Exception:
+                    pass
+                self._db = None
+            self.recovered_backup = self._backup_corrupt_files()
+            await self._open_once(check_integrity=False)
+
     async def close(self) -> None:
         if self._db:
             await self._db.close()
@@ -500,15 +557,11 @@ class Database:
         text = str(value or "")
         if not text:
             return text
-        if text.startswith(_AT_REST_ESCAPE) or (
-            text.startswith(AT_REST_PREFIX) and not _is_sealed_blob(text)
-        ):
-            # User prose that happens to start with a storage marker must survive
-            # a round trip; escape it instead of treating it as ciphertext.
-            return _AT_REST_ESCAPE + base64.b64encode(text.encode("utf-8")).decode("ascii")
-        if text.startswith(AT_REST_PREFIX):
-            return text
         if not self._at_rest_key:
+            if text.startswith((_AT_REST_ESCAPE, AT_REST_PREFIX)):
+                # Unkeyed DBs still escape values starting with storage markers so
+                # _open() returns the original text verbatim.
+                return _AT_REST_ESCAPE + base64.b64encode(text.encode("utf-8")).decode("ascii")
             return text
         blob = aes_encrypt(self._at_rest_key, text.encode("utf-8"), aad)
         return AT_REST_PREFIX + base64.b64encode(blob).decode("ascii")
@@ -625,7 +678,8 @@ class Database:
                 n_font=excluded.n_font,
                 m_font=excluded.m_font,
                 peer_id=excluded.peer_id,
-                profile_json=CASE WHEN ?=0 THEN contacts.profile_json
+                profile_json=CASE WHEN ?=0 AND contacts.profile_json LIKE 'enc1:%'
+                                  THEN contacts.profile_json
                                   ELSE excluded.profile_json END
             """,
             (
@@ -640,7 +694,7 @@ class Database:
                 contact.get("peer_id", ""),
                 contact.get("last_message_ts", 0),
                 self._seal(contact.get("last_message", ""), _PREVIEW_AAD),
-                self._seal(json.dumps(contact.get("profile_json", {})), _PROFILE_AAD),
+                self._seal(json.dumps(_json_dict(contact.get("profile_json", {}))), _PROFILE_AAD),
                 float(contact["created_ts"])
                 if contact.get("created_ts") is not None
                 else time.time(),
@@ -739,9 +793,12 @@ class Database:
         if status not in ranks or not msg_id:
             return False
         current = await self._outbox_message_status(msg_id)
-        if current and ranks.get(current, 4) < ranks[status]:
-            return False
         if not current:
+            return False
+        if status == "failed":
+            if current in ("read", "delivered"):
+                return False
+        elif ranks.get(current, 4) < ranks[status]:
             return False
         await self.db.execute(
             "UPDATE outbox SET status=?, updated_ts=?, next_try_ts=0 WHERE id=?",
@@ -821,11 +878,28 @@ class Database:
         """
         now = time.time()
         cutoff = now - max(0.0, float(ttl))
+        expiring_cur = await self.db.execute(
+            "SELECT id FROM outbox WHERE status IN ('queued','sent') AND created_ts<?",
+            (cutoff,),
+        )
+        expiring_ids = [str(row["id"]) for row in await expiring_cur.fetchall()]
         cur = await self.db.execute(
             "UPDATE outbox SET status='failed', updated_ts=? "
             "WHERE status IN ('queued','sent') AND created_ts<?",
             (now, cutoff),
         )
+        for msg_id in expiring_ids:
+            mcur = await self.db.execute(
+                "SELECT meta_json FROM messages WHERE id=?", (msg_id,)
+            )
+            mrow = await mcur.fetchone()
+            if mrow is not None:
+                meta = _json_dict(self._open(mrow["meta_json"], _META_AAD))
+                meta["status"] = "failed"
+                await self.db.execute(
+                    "UPDATE messages SET meta_json=? WHERE id=?",
+                    (self._seal(json.dumps(meta), _META_AAD), msg_id),
+                )
         # Read/delivered facts are no longer needed by the queue window after
         # a day; failed rows stay long enough to be noticed and retried.
         await self.db.execute(
@@ -862,7 +936,7 @@ class Database:
             row = await cur.fetchone()
             if row is not None and row["status"]:
                 meta["status"] = str(row["status"])
-        await self.db.execute(
+        cur = await self.db.execute(
             """
             INSERT OR IGNORE INTO messages (id, contact_id, direction, kind, body, ts, meta_json)
             VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -873,13 +947,15 @@ class Database:
                 self._seal(json.dumps(meta or {}), _META_AAD),
             ),
         )
-        preview = body[:80] if kind == "text" else f"[{kind}]"
-        await self.db.execute(
-            """
-            UPDATE contacts SET last_message_ts=?, last_message=? WHERE id=?
-            """,
-            (ts, self._seal(preview, _PREVIEW_AAD), contact_id),
-        )
+        if cur.rowcount and cur.rowcount > 0:
+            preview = body[:80] if kind == "text" else f"[{kind}]"
+            await self.db.execute(
+                """
+                UPDATE contacts SET last_message_ts=?, last_message=?
+                WHERE id=? AND last_message_ts<=?
+                """,
+                (ts, self._seal(preview, _PREVIEW_AAD), contact_id, ts),
+            )
         await self.db.commit()
 
     async def get_messages(
@@ -992,6 +1068,8 @@ class Database:
     async def delete_server(self, server_id: str) -> None:
         await self.db.execute("DELETE FROM servers WHERE id=?", (server_id,))
         await self.db.execute("DELETE FROM server_messages WHERE server_id=?", (server_id,))
+        await self.db.execute("DELETE FROM boards WHERE server_id=?", (server_id,))
+        await self.db.execute("DELETE FROM chat_state WHERE chat_id=?", (f"server:{server_id}",))
         await self.db.commit()
 
     # ── room messages ───────────────────────────────────────────────────────
@@ -1129,21 +1207,23 @@ class Database:
         )
 
     async def bump_unread(self, chat_id: str, ts: Optional[float] = None) -> int:
-        state = await self.get_chat_state(chat_id)
-        count = int(state.get("unread", 0)) + 1
-        values = {"unread": count, "last_read_ts": float(state.get("last_read_ts", 0.0))}
+        now = time.time() if ts is None else ts
         await self.db.execute(
             """
             INSERT INTO chat_state (chat_id, unread, last_read_ts, draft, updated_ts)
-            VALUES (?, ?, ?, ?, ?)
+            VALUES (?, 1, 0.0, '', ?)
             ON CONFLICT(chat_id) DO UPDATE SET
-                unread=excluded.unread,
+                unread=chat_state.unread + 1,
                 updated_ts=excluded.updated_ts
             """,
-            (chat_id, count, values["last_read_ts"], self._seal(str(state.get("draft", "")), _DRAFT_AAD), time.time()),
+            (chat_id, now),
         )
+        cur = await self.db.execute(
+            "SELECT unread FROM chat_state WHERE chat_id=?", (chat_id,)
+        )
+        row = await cur.fetchone()
         await self.db.commit()
-        return count
+        return int(row["unread"] or 0) if row is not None else 1
 
     # ── boards ──────────────────────────────────────────────────────────────
     async def save_board(

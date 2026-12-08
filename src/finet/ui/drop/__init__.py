@@ -52,6 +52,33 @@ def _human_bytes(n: int) -> str:
     return f"{value:.1f} TB"
 
 
+def _format_speed(bps: float) -> str:
+    try:
+        value = float(bps or 0.0)
+    except (TypeError, ValueError):
+        return ""
+    if value <= 0.0:
+        return ""
+    if value < 1024.0:
+        return f"{value:.0f} B/s"
+    if value < 1024.0 * 1024.0:
+        return f"{value / 1024.0:.0f} KB/s"
+    if value < 1024.0 ** 3:
+        return f"{value / (1024.0 * 1024.0):.1f} MB/s"
+    return f"{value / (1024.0 ** 3):.2f} GB/s"
+
+
+def _transport_label(code: str) -> str:
+    key = {
+        "local": "drop_via_local",
+        "lan": "drop_via_lan",
+        "p2p": "drop_via_p2p",
+        "relay": "drop_via_relay",
+        "web": "drop_via_web",
+    }.get(str(code or "").strip().lower(), "")
+    return T(key) if key else ""
+
+
 def _qr_matrix(text: str):
     """A QR module matrix from OpenCV, or ``None`` when it cannot be made."""
     try:
@@ -558,6 +585,14 @@ class DropView(QWidget):
         done = int(event.get("transferred") or 0)
         total = int(event.get("total") or 0)
         percent = int(min(1000, (done * 1000 // total) if total > 0 else 0))
+        via_parts = []
+        via = _transport_label(str(event.get("transport") or ""))
+        if via:
+            via_parts.append(via)
+        spd = _format_speed(float(event.get("speed_bps") or 0.0))
+        if spd:
+            via_parts.append(spd)
+        via_suffix = f" · [{' · '.join(via_parts)}]" if via_parts else ""
         if direction == "send":
             if state:
                 self._share_state = state
@@ -568,7 +603,7 @@ class DropView(QWidget):
                 self.share_status.setText(T(f"drop_state_{state}"))
             elif state in ("sending", "receiving"):
                 self.share_status.setText(
-                    T("drop_sending", done=_human_bytes(done), total=_human_bytes(total))
+                    T("drop_sending", done=_human_bytes(done), total=_human_bytes(total)) + via_suffix
                 )
             elif state == "sent":
                 self.share_status.setText(T("drop_waiting_confirm"))
@@ -581,6 +616,7 @@ class DropView(QWidget):
             elif state == "cancelled":
                 self.share_status.setText(T("drop_cancelled"))
                 self.btn_cancel_send.setEnabled(False)
+                self._set_share_visible(True, used=True)
             elif state == "done":
                 self.share_status.setText(T("drop_sent_done", name=event.get("name") or ""))
                 self.btn_cancel_send.setEnabled(False)
@@ -594,7 +630,7 @@ class DropView(QWidget):
                 self.receive_status.setText(T("drop_state_connecting"))
             elif state == "receiving":
                 self.receive_status.setText(
-                    T("drop_receiving", done=_human_bytes(done), total=_human_bytes(total))
+                    T("drop_receiving", done=_human_bytes(done), total=_human_bytes(total)) + via_suffix
                 )
             elif state == "done":
                 self.receive_status.setText(T("drop_received", name=event.get("name") or ""))
@@ -647,9 +683,14 @@ class DropView(QWidget):
         if not visible or used:
             self.lbl_web_hint.setVisible(False)
             self.app_code_row.setVisible(False)
+            self.wan_row.setVisible(False)
+            self.lbl_wan_hint.setVisible(False)
+            if hasattr(self, "lan_row"):
+                self.lan_row.setVisible(False)
         if used:
             self.code_view.setText("")
             self.app_code_view.setText("")
+            self.wan_view.setText("")
             for label in (self.qr_label, self.qr_wan_label):
                 label.clear()
                 label.setVisible(False)

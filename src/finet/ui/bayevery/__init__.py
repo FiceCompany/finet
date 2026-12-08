@@ -112,10 +112,14 @@ class BayEveryView(QWidget):
         if not path:
             return
         file_path = Path(path)
-        if file_path.stat().st_size > BAYEVERY_MAX_ATTACHMENT_BYTES:
-            QMessageBox.warning(self, T("msg_err"), T("bay_attach_limit"))
+        try:
+            if file_path.stat().st_size > BAYEVERY_MAX_ATTACHMENT_BYTES:
+                QMessageBox.warning(self, T("msg_err"), T("bay_attach_limit"))
+                return
+            data = file_path.read_bytes()
+        except OSError as exc:
+            QMessageBox.warning(self, T("msg_err"), str(exc))
             return
-        data = file_path.read_bytes()
         self._pending_attach = {
             "name": Path(path).name,
             "size": len(data),
@@ -129,10 +133,14 @@ class BayEveryView(QWidget):
         if not path:
             return
         file_path = Path(path)
-        if file_path.stat().st_size > BAYEVERY_MAX_ATTACHMENT_BYTES:
-            QMessageBox.warning(self, T("msg_err"), T("bay_attach_limit"))
+        try:
+            if file_path.stat().st_size > BAYEVERY_MAX_ATTACHMENT_BYTES:
+                QMessageBox.warning(self, T("msg_err"), T("bay_attach_limit"))
+                return
+            data = file_path.read_bytes()
+        except OSError as exc:
+            QMessageBox.warning(self, T("msg_err"), str(exc))
             return
-        data = file_path.read_bytes()
         self._pending_attach = {
             "name": Path(path).name,
             "size": len(data),

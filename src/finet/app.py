@@ -133,7 +133,6 @@ def main() -> int:
         logging.info("Creating QApplication...")
         app = QApplication(sys.argv)
         app.setApplicationName("Fi.Net")
-        app.setQuitOnLastWindowClosed(False)  # Don't quit when auth closes
 
         # The lock is only an occupancy marker for the launcher, which uses it
         # to give a second window its own profile folder.  It is deliberately
@@ -204,10 +203,13 @@ def main() -> int:
                     logging.info("Interface font not applied: %s", exc)
                 hub = MainHub(account, password)
                 state["hub"] = hub
-                hub.show()
-                auth.close()
+                app.setQuitOnLastWindowClosed(False)
+                try:
+                    hub.show()
+                    auth.close()
+                finally:
+                    app.setQuitOnLastWindowClosed(True)
                 logging.info("MainHub shown successfully")
-                app.setQuitOnLastWindowClosed(True)  # Enable quit on hub close
             except Exception as e:
                 logging.error("Failed to create MainHub: %s", e)
                 traceback.print_exc()

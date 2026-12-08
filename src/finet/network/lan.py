@@ -22,11 +22,10 @@ _IP_CACHE_TTL = 30.0
 def _refresh_ip_cache() -> Tuple[str, Tuple[str, ...]]:
     primary = ""
     try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.settimeout(0.4)
-        s.connect(("8.8.8.8", 80))
-        primary = s.getsockname()[0]
-        s.close()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.settimeout(0.4)
+            s.connect(("8.8.8.8", 80))
+            primary = s.getsockname()[0]
     except Exception:
         primary = ""
     ips = set()
@@ -187,6 +186,10 @@ class LANDiscovery:
             try:
                 sock.bind(("", 0))
             except OSError:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
                 return
         sock.settimeout(1.0)
         self._sock = sock

@@ -175,13 +175,13 @@ class ScreenVideoTrack(VideoStreamTrack):  # type: ignore[misc]
         if self.readyState == "ended":
             raise MediaStreamError
         if self._started_at is None:
-            self._started_at = time.time()
+            self._started_at = time.monotonic()
             self._pts = 0
         self._pts += 1
         # Absolute schedule: frame N belongs at t0 + N/fps.  Sleeping the
         # remainder of that interval keeps the clock honest when a grab takes
         # longer than one frame, which a relative sleep cannot do.
-        delay = self._started_at + self._pts / self._fps - time.time()
+        delay = self._started_at + self._pts / self._fps - time.monotonic()
         if delay > 0:
             await asyncio.sleep(delay)
         frame = self._source.latest()
@@ -295,9 +295,10 @@ class VideoFramePump:
         task, self._task = self._task, None
         if task is None:
             return
+        target_loop = loop or self._loop
         try:
-            if loop is not None and not loop.is_closed():
-                loop.call_soon_threadsafe(task.cancel)
+            if target_loop is not None and not target_loop.is_closed():
+                target_loop.call_soon_threadsafe(task.cancel)
             else:
                 task.cancel()
         except Exception:
@@ -381,16 +382,19 @@ def _video_frame_to_rgb(frame, max_width: int = 0):
     if arr.ndim == 2:
         arr = np.stack([arr] * 3, axis=-1)
     elif arr.ndim == 3 and arr.shape[2] == 4:
-        # RGBA/ARGB/BGRA: drop the alpha plane, then fix the channel order.
-        arr = arr[:, :, :3]
-        if fmt in ("bgr24", "bgra"):
-            arr = arr[:, :, ::-1]
+        # RGBA/ARGB/BGRA/RGB32: drop the alpha plane, then fix the channel order.
+        if fmt == "argb":
+            arr = arr[:, :, 1:4]
+        else:
+            arr = arr[:, :, :3]
     elif arr.ndim == 3 and arr.shape[0] in (3, 4) and arr.shape[2] != 3:
         # Planar layout that slipped through: (planes, h, w).
         try:
             arr = frame.reformat(width=frame.width, height=frame.height, format="rgb24").to_ndarray()
         except Exception:
             return None
+    if arr.ndim == 3 and arr.shape[2] == 3 and fmt in ("bgr24", "bgra"):
+        arr = arr[:, :, ::-1]
     if arr.dtype != np.uint8:
         arr = np.clip(arr, 0, 255).astype(np.uint8)
     return np.ascontiguousarray(arr)
@@ -571,13 +575,13 @@ def capture_window_bgra(hwnd: int):
         window_dc = user32.GetWindowDC(wintypes.HWND(hwnd))
         if not window_dc:
             return None
-        mem_dc = bitmap = None
+        mem_dc = bitmap = prev = None
         try:
             mem_dc = gdi32.CreateCompatibleDC(window_dc)
             bitmap = gdi32.CreateCompatibleBitmap(window_dc, width, height)
             if not mem_dc or not bitmap:
                 return None
-            gdi32.SelectObject(mem_dc, bitmap)
+            prev = gdi32.SelectObject(mem_dc, bitmap)
             if not user32.PrintWindow(wintypes.HWND(hwnd), mem_dc, _PW_RENDERFULLCONTENT):
                 return None
 
@@ -595,6 +599,8 @@ def capture_window_bgra(hwnd: int):
             ):
                 return None
         finally:
+            if mem_dc and prev:
+                gdi32.SelectObject(mem_dc, prev)
             if bitmap:
                 gdi32.DeleteObject(bitmap)
             if mem_dc:

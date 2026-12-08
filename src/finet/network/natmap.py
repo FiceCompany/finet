@@ -9,6 +9,7 @@ it cannot deliver.
 """
 from __future__ import annotations
 
+import ipaddress
 import logging
 import os
 import random
@@ -23,7 +24,35 @@ logger = logging.getLogger(__name__)
 
 SSDP_GROUP = ("239.255.255.250", 1900)
 SSDP_ST = "urn:schemas-upnp-org:device:InternetGatewayDevice:1"
+SSDP_TARGETS = (
+    SSDP_ST,
+    "urn:schemas-upnp-org:device:InternetGatewayDevice:2",
+    "urn:schemas-upnp-org:service:WANIPConnection:1",
+)
 LEASE_SECONDS = 3600
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+#: Ranges a router can report as its "WAN" address while being behind another
+#: NAT.  Documentation ranges (TEST-NET) are deliberately *not* listed: they are
+#: never assigned to a real uplink, and tests use them as stand-in public IPs.
+_NON_PUBLIC_V4 = tuple(
+    ipaddress.ip_network(net)
+    for net in (
+        "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8",
+        "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16",
+        "224.0.0.0/4", "240.0.0.0/4",
+    )
+)
+
+
+def _is_public_ipv4(ip: str) -> bool:
+    """True only when ``ip`` is a publicly routable IPv4 address."""
+    try:
+        addr = ipaddress.ip_address(str(ip or "").strip())
+    except ValueError:
+        return False
+    if not isinstance(addr, ipaddress.IPv4Address):
+        return False
+    return not any(addr in net for net in _NON_PUBLIC_V4)
 
 
 def _local_tag(tag: str) -> str:
@@ -34,17 +63,24 @@ def discover_igd(timeout: float = 1.6) -> Optional[str]:
     """The LOCATION url of the first router that answers the SSDP search."""
     if os.environ.get("FINET_NO_UPNP", "").strip():
         return None
-    request = (
-        "M-SEARCH * HTTP/1.1\r\n"
-        f"HOST: {SSDP_GROUP[0]}:{SSDP_GROUP[1]}\r\n"
-        'MAN: "ssdp:discover"\r\n'
-        "MX: 1\r\n"
-        f"ST: {SSDP_ST}\r\n\r\n"
-    ).encode("ascii")
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.settimeout(0.4)
+    sock.settimeout(0.35)
+    local_ip = _internal_client()
+    if local_ip and not local_ip.startswith("127."):
+        try:
+            sock.bind((local_ip, 0))
+        except OSError:
+            pass
     try:
-        sock.sendto(request, SSDP_GROUP)
+        for st in SSDP_TARGETS:
+            request = (
+                "M-SEARCH * HTTP/1.1\r\n"
+                f"HOST: {SSDP_GROUP[0]}:{SSDP_GROUP[1]}\r\n"
+                'MAN: "ssdp:discover"\r\n'
+                "MX: 1\r\n"
+                f"ST: {st}\r\n\r\n"
+            ).encode("ascii")
+            sock.sendto(request, SSDP_GROUP)
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             try:
@@ -86,7 +122,6 @@ def control_url(location: str) -> Optional[Tuple[str, str]]:
         return None
     if root is None:
         return None
-    base = location.rsplit("/", 1)[0] + "/"
     for service in root.iter():
         if _local_tag(service.tag) != "service":
             continue
@@ -102,7 +137,7 @@ def control_url(location: str) -> Optional[Tuple[str, str]]:
             continue
         if control.startswith("http://") or control.startswith("https://"):
             return control, kind
-        return base + control.lstrip("/"), kind
+        return urllib.parse.urljoin(location, control), kind
     return None
 
 
@@ -141,11 +176,9 @@ def external_address(control: str, service: str) -> str:
 
 def _internal_client() -> str:
     try:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.connect(("8.8.8.8", 80))
-        ip = sock.getsockname()[0]
-        sock.close()
-        return ip
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect(("8.8.8.8", 80))
+            return sock.getsockname()[0]
     except OSError:
         return "127.0.0.1"
 
@@ -206,8 +239,8 @@ def _natpmp_request(host: str, payload: bytes, expect: int, timeout: float = 1.0
         return None
     if data[1] != (payload[1] | 0x80):
         return None
-    # Result code 0 means "success" for NAT-PMP versions 0/1.
-    return data if data[2] == 0 else None
+    # Result code 0 means "success" for NAT-PMP versions 0/1 (2-byte big-endian).
+    return data if int.from_bytes(data[2:4], "big") == 0 else None
 
 
 def natpmp_external_address(host: str) -> str:
@@ -228,7 +261,7 @@ def natpmp_map_port(local_port: int, stun_ip: str = "") -> Optional[Tuple[str, s
     """
     for host in _gateway_candidates():
         public = natpmp_external_address(host)
-        if not public or public.startswith("0."):
+        if not public or not _is_public_ipv4(public):
             continue
         if stun_ip and public != stun_ip:
             logger.debug("drop wan: CGNAT uplink (%s != %s) on %s", public, stun_ip, host)
@@ -242,7 +275,7 @@ def natpmp_map_port(local_port: int, stun_ip: str = "") -> Optional[Tuple[str, s
             if reply is None:
                 continue
             mapped = int.from_bytes(reply[10:12], "big") or ext_port
-            return f"natpmp://{host}", "natpmp", public, mapped
+            return f"natpmp://{host}?local={int(local_port)}", "natpmp", public, mapped
     return None
 
 
@@ -268,6 +301,9 @@ def map_port(local_port: int, stun_ip: str = "") -> Optional[Tuple[str, str, str
     public = external_address(control, service)
     if not public:
         return natpmp_map_port(local_port, stun_ip)
+    if not _is_public_ipv4(public):
+        logger.debug("drop wan: non-public/CGNAT gateway IP (%s), skipping", public)
+        return None
     if stun_ip and public != stun_ip:
         logger.debug("drop wan: CGNAT uplink (%s != %s), skipping", public, stun_ip)
         return None
@@ -291,6 +327,21 @@ def map_port(local_port: int, stun_ip: str = "") -> Optional[Tuple[str, str, str
 
 def unmap_port(mapping: Tuple[str, str, str, int]) -> None:
     control, service, _public, ext_port = mapping
+    if service == "natpmp":
+        parsed = urllib.parse.urlsplit(control)
+        host = parsed.hostname or ""
+        qs = urllib.parse.parse_qs(parsed.query)
+        try:
+            local_port = int((qs.get("local") or [ext_port])[0])
+        except (TypeError, ValueError):
+            local_port = int(ext_port)
+        if host and local_port > 0:
+            request = (
+                bytes((0, 2)) + b"\x00\x00" + local_port.to_bytes(2, "big")
+                + b"\x00\x00" + b"\x00\x00\x00\x00"
+            )
+            _natpmp_request(host, request, expect=16)
+        return
     _soap(
         control,
         service,

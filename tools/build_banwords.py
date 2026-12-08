@@ -102,7 +102,7 @@ EXTRA: dict[str, tuple[str, ...]] = {
     ),
     "tr": (
         "orospu", "orospu cocugu", "siktir", "sikeyim", "amk", "aq", "yavsak",
-        "pezevenk", "pic", "got", "salak", "aptal", "gerizekali",
+        "pezevenk", "piç", "göt", "salak", "aptal", "gerizekali",
     ),
     "pl": (
         "kurwa", "chuj", "chuja", "pizda", "pierdol", "pierdolony", "jebac",
@@ -112,7 +112,7 @@ EXTRA: dict[str, tuple[str, ...]] = {
     "ja": ("くそ", "ちくしょう", "死ね", "きもい", "ばか", "あほ"),
     "ko": ("씨발", "시발", "좆", "병신", "지랄", "개새끼"),
     "hy": ("բոզ", "շուն", "ապուշ", "հիմար", "անասուն"),
-    "uz": ("sikish", "am", "jalab", "harom", "tupoy"),
+    "uz": ("sikish", "jalab", "harom", "tupoy"),
 }
 
 

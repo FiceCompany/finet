@@ -776,13 +776,13 @@ class ScreenRelayHost:
         # somebody trying to reach past it.
         to_nid = str(payload.get("to_nid") or "")
         host_nid = str(getattr(getattr(self.node, "account", None), "nid", "") or "")
-        if to_nid and host_nid and to_nid != host_nid:
-            return True
         # call_id is "<prefix><server>:<owner>:<peer>" and the host is always
         # one of the two ends, so the owner can be read straight back out of it.
         owner = _call_owner(call_id)
         share = self.share_for(server_id, owner) if owner else None
         if share is None:
+            return True
+        if to_nid and to_nid not in {host_nid, share.nid} - {""}:
             return True
         if kind == KIND_OFFER:
             await self._accept_publisher_offer(server_id, share, conn, nid, call_id, payload)
@@ -1055,17 +1055,19 @@ class ScreenRelayHost:
         with self._lock:
             room = self._rooms.get(server_id) or {}
             changed = False
-            if str(nid) in room:
-                share = room.pop(str(nid))
+            key = str(nid)
+            if key in room:
+                share = room.pop(key)
                 share.close()
                 changed = True
             for share in room.values():
-                session = share.viewers.pop(str(nid), None)
+                session = share.viewers.pop(key, None)
+                share.viewer_profiles.pop(key, None)
                 if session is not None:
                     _close_session(session)
                     changed = True
-                if nid in share.pending:
-                    share.pending.remove(nid)
+                if key in share.pending:
+                    share.pending.remove(key)
                     changed = True
             if not room:
                 self._rooms.pop(server_id, None)
@@ -1338,7 +1340,7 @@ class ScreenShareClient:
                 {
                     "sub": "signal",
                     "nid": self.nid,
-                    "to_nid": host_nid,
+                    "to_nid": "",
                     "call_id": call_id,
                     "kind": out.get("kind"),
                     "sdp": out.get("sdp", ""),
@@ -1367,7 +1369,7 @@ class ScreenShareClient:
         self._run_async(session.handle_offer(sdp))
 
     def close_watch(self) -> None:
-        self.wanted = None
+        self.wanted = ""
         self._drop_watch_session()
 
     def _drop_watch_session(self) -> None:

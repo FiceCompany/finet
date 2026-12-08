@@ -11,6 +11,7 @@ import threading
 from typing import Dict, List, Optional
 
 from pathlib import Path
+from PyQt6 import sip
 from PyQt6.QtCore import QObject, QRunnable, Qt, QThreadPool, QUrl, pyqtSignal
 from PyQt6.QtGui import QDesktopServices, QImage, QPixmap
 from PyQt6.QtWidgets import (
@@ -102,7 +103,11 @@ class _ThumbTask(QRunnable):
         except Exception as exc:  # noqa: BLE001 - a missing preview is not fatal
             logger.debug("thumbnail %s failed: %s", key, exc)
             frame = None
-        self.signals.done.emit(key, frame)
+        try:
+            if not sip.isdeleted(self.signals):
+                self.signals.done.emit(key, frame)
+        except RuntimeError:
+            pass
 
 
 class GifFetcher(QObject):
@@ -120,16 +125,28 @@ class GifFetcher(QObject):
                 try:
                     data = Path(local).read_bytes()
                     if data:
-                        self.finished.emit(result, data)
+                        try:
+                            if not sip.isdeleted(self):
+                                self.finished.emit(result, data)
+                        except RuntimeError:
+                            pass
                         return
                 except OSError:
                     pass
             try:
                 data = SERVICE.download(result.url, max_bytes=max_bytes)
             except Exception as exc:  # noqa: BLE001
-                self.failed.emit(result, describe_error(exc))
+                try:
+                    if not sip.isdeleted(self):
+                        self.failed.emit(result, describe_error(exc))
+                except RuntimeError:
+                    pass
                 return
-            self.finished.emit(result, data)
+            try:
+                if not sip.isdeleted(self):
+                    self.finished.emit(result, data)
+            except RuntimeError:
+                pass
 
         threading.Thread(target=work, daemon=True, name="finet-gif-fetch").start()
 
@@ -390,6 +407,10 @@ class GifPickerDialog(QDialog):
             box.setParent(None)
             box.deleteLater()
             self._key_prompt_box = None
+            self._key_caption = None
+            self._key_input = None
+            self._key_apply = None
+            self._key_get_button = None
         # Now that a keyed catalogue answers, re-run so the user sees real GIFs.
         self._search()
 
@@ -520,13 +541,28 @@ class GifPickerDialog(QDialog):
                 # gone, so the grid only ever shows GIFs that actually load.
                 results = SERVICE.discover(query, want=_PAGE_SIZE)
             except Exception as exc:  # noqa: BLE001
-                self.results_ready.emit(gen, [], describe_error(exc), "")
+                try:
+                    if not sip.isdeleted(self):
+                        self.results_ready.emit(gen, [], describe_error(exc), "")
+                except RuntimeError:
+                    pass
                 return
             # Read on the worker thread, right after the call that set it.
             warning = str(getattr(SERVICE, "last_warning", "") or "")
-            self.results_ready.emit(gen, results, "", warning)
+            try:
+                if not sip.isdeleted(self):
+                    self.results_ready.emit(gen, results, "", warning)
+            except RuntimeError:
+                pass
 
         threading.Thread(target=work, daemon=True, name="finet-gif-search").start()
+
+    def closeEvent(self, a0) -> None:
+        try:
+            self._thumb_signals.done.disconnect(self._on_thumbnail)
+        except Exception:
+            pass
+        super().closeEvent(a0)
 
     def _apply_results(self, gen: int, results: List[GifResult], error: str, warning: str = "") -> None:
         if gen != self._search_gen:

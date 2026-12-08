@@ -172,7 +172,11 @@ def _decode_code(text: str, prefix: str, kind: str) -> Dict[str, Any]:
 def pending_login_request(*, create: bool = False) -> Dict[str, Any]:
     path = account_mod.USERS_DIR / ".login-request"
     if path.exists():
-        return parse_login_request(path.read_text(encoding="utf-8"))
+        try:
+            return parse_login_request(path.read_text(encoding="utf-8"))
+        except (OSError, LicenseError):
+            if not create:
+                raise
     if not create:
         raise LicenseError("login-request-required")
     request = new_login_request()
@@ -311,17 +315,29 @@ def _install_data(data: bytes, password: str) -> Tuple[Any, Path, bool]:
             local = account_mod.Account.from_dict(local_payload)
 
         try:
-            account = account_mod.login_account(tmp, password)
+            account = account_mod.login_account(tmp, password, persist=False)
         except PermissionError as exc:
             raise LicenseError("license-wrong-password") from exc
         except Exception as exc:  # noqa: BLE001
             raise LicenseError("license-wrong-password") from exc
 
     if local is not None:
+        try:
+            local_priv = account_mod.unlock_peer_private(local, password)
+            incoming_priv = account_mod.unlock_peer_private(account, password)
+        except Exception as exc:  # noqa: BLE001
+            raise LicenseError("license-wrong-password") from exc
+        if local_priv != incoming_priv:
+            raise LicenseError("license-wrong-password")
         # Refresh: take the other device's profile and device table, keep this
         # machine's own identity and machine-specific settings.
         for field in LOCAL_FIELDS:
             setattr(account, field, getattr(local, field, None))
+        if int(getattr(local, "kdf_version", 0) or 0) >= 3:
+            account.peer_priv_enc = local.peer_priv_enc
+            account.password_hash = local.password_hash
+            account.kdf_version = local.kdf_version
+            account.kdf_params = local.kdf_params
     else:
         # New installation: the source device's id/key would make two machines
         # indistinguishable, so mint a fresh identity before it is saved.
@@ -332,5 +348,8 @@ def _install_data(data: bytes, password: str) -> Tuple[Any, Path, bool]:
     # The account already holds the master key (it came with the file), so a
     # license import can sign this installation's own device row directly.
     devices_mesh.ensure_own_certificate(account, password)
-    path = account_mod.save_account(account, password)
+    try:
+        path = account_mod.save_account(account, password)
+    except ValueError as exc:
+        raise LicenseError("license-invalid") from exc
     return account, path, local is not None

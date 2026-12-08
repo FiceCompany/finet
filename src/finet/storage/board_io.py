@@ -29,11 +29,14 @@ def import_fmbl(path: Path) -> Dict[str, Any]:
     data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict) or data.get("format") != "fmbl":
         raise ValueError("Not an .fmbl file")
+    ops = data.get("ops")
+    if ops is not None and not isinstance(ops, list):
+        raise ValueError("Invalid board ops")
     return {
         "id": data.get("id") or "",
         "title": data.get("title") or "Imported Board",
         "creator_name": data.get("creator_name") or "",
-        "ops": data.get("ops") or [],
+        "ops": ops or [],
     }
 
 

@@ -42,6 +42,7 @@ from finet.core.account import (
     clean_mood_color,
     clean_mood_label,
     clean_status,
+    notification_allowed,
     unlock_peer_private,
     update_mutable_profile,
 )
@@ -215,6 +216,7 @@ class SettingsTab(QWidget):
         self.btn_save = QPushButton(T("save"))
         self.btn_save.clicked.connect(self._save)
 
+        self._build_notify_group(account)
         self._build_gif_group(account)
         self._build_devices_group(account)
         self.account_devices = AccountDevicesBox(account, password)
@@ -233,6 +235,7 @@ class SettingsTab(QWidget):
         self._layout.addRow(self.connections_tab)
         self._add_row("notify_sound", notify_row)
         self._add_row("call_sound", call_row)
+        self._layout.addRow(self.notify_box)
         self._add_row("downloads_dir", downloads_row)
         self._layout.addRow(self.gif_box)
         self._layout.addRow(self.devices_box)
@@ -244,6 +247,8 @@ class SettingsTab(QWidget):
         self.unsaved.watch(
             self.theme, self.lang, self.interface_font, self.app_icon,
             self.notify, self.call_sound,
+            self.chk_notify_enabled, self.chk_notify_t2t, self.chk_notify_calls,
+            self.chk_notify_servers, self.chk_notify_fields, self.chk_notify_drop,
             self.downloads_dir, self.device_input, self.device_output,
             self.device_camera,
         )
@@ -265,6 +270,48 @@ class SettingsTab(QWidget):
     def showEvent(self, event) -> None:  # noqa: N802 - Qt override
         super().showEvent(event)
         self.start_devices_probe()
+
+    def _build_notify_group(self, account) -> None:
+        self.notify_box = QGroupBox(T("notify_group"))
+        lay = QVBoxLayout(self.notify_box)
+        self.chk_notify_enabled = QCheckBox(T("notify_enable_all"))
+        self.chk_notify_enabled.setChecked(bool(getattr(account, "notify_enabled", True)))
+        self.chk_notify_enabled.toggled.connect(self._sync_notify_checkboxes)
+        lay.addWidget(self.chk_notify_enabled)
+
+        row1 = QHBoxLayout()
+        row2 = QHBoxLayout()
+        self.chk_notify_t2t = QCheckBox(T("notify_src_t2t"))
+        self.chk_notify_t2t.setChecked(bool(getattr(account, "notify_t2t", True)))
+        self.chk_notify_calls = QCheckBox(T("notify_src_calls"))
+        self.chk_notify_calls.setChecked(bool(getattr(account, "notify_calls", True)))
+        self.chk_notify_servers = QCheckBox(T("notify_src_servers"))
+        self.chk_notify_servers.setChecked(bool(getattr(account, "notify_servers", True)))
+        self.chk_notify_fields = QCheckBox(T("notify_src_fields"))
+        self.chk_notify_fields.setChecked(bool(getattr(account, "notify_fields", True)))
+        self.chk_notify_drop = QCheckBox(T("notify_src_drop"))
+        self.chk_notify_drop.setChecked(bool(getattr(account, "notify_drop", True)))
+        row1.addWidget(self.chk_notify_t2t)
+        row1.addWidget(self.chk_notify_calls)
+        row1.addWidget(self.chk_notify_servers)
+        row1.addStretch(1)
+        row2.addWidget(self.chk_notify_fields)
+        row2.addWidget(self.chk_notify_drop)
+        row2.addStretch(1)
+        lay.addLayout(row1)
+        lay.addLayout(row2)
+        self._sync_notify_checkboxes()
+
+    def _sync_notify_checkboxes(self) -> None:
+        master = self.chk_notify_enabled.isChecked()
+        for box in (
+            self.chk_notify_t2t,
+            self.chk_notify_calls,
+            self.chk_notify_servers,
+            self.chk_notify_fields,
+            self.chk_notify_drop,
+        ):
+            box.setEnabled(master)
 
     def start_devices_probe(self) -> None:
         """Run the camera/audio probe once, when the settings page is opened.
@@ -502,6 +549,13 @@ class SettingsTab(QWidget):
         self.btn_about.setText(T("about_us"))
         self.connections_tab.setText(T("connections_tab_toggle"))
         self.connections_tab.setToolTip(T("connections_tab_hint"))
+        self.notify_box.setTitle(T("notify_group"))
+        self.chk_notify_enabled.setText(T("notify_enable_all"))
+        self.chk_notify_t2t.setText(T("notify_src_t2t"))
+        self.chk_notify_calls.setText(T("notify_src_calls"))
+        self.chk_notify_servers.setText(T("notify_src_servers"))
+        self.chk_notify_fields.setText(T("notify_src_fields"))
+        self.chk_notify_drop.setText(T("notify_src_drop"))
         self.devices_box.setTitle(T("devices_group"))
         self.account_devices.retranslate()
         self.gif_box.setTitle(T("gif_group"))
@@ -685,6 +739,12 @@ class SettingsTab(QWidget):
                 app_icon=icon_token,
                 notify_sound=self.notify.currentText(),
                 call_sound=self.call_sound.currentText(),
+                notify_enabled=self.chk_notify_enabled.isChecked(),
+                notify_t2t=self.chk_notify_t2t.isChecked(),
+                notify_calls=self.chk_notify_calls.isChecked(),
+                notify_servers=self.chk_notify_servers.isChecked(),
+                notify_fields=self.chk_notify_fields.isChecked(),
+                notify_drop=self.chk_notify_drop.isChecked(),
                 downloads_dir=self.downloads_dir.text().strip(),
                 connections_tab=self.connections_tab.isChecked(),
                 gif_api_key=self.gif_key.text().strip(),
@@ -999,6 +1059,92 @@ class ProfileSettingsTab(QWidget):
         return True
 
 
+class ActiveSessionBar(QFrame):
+    """Persistent mini-bar in MainHub when a call, voice room, or share is live."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("ActiveSessionBar")
+        self.setStyleSheet(
+            "#ActiveSessionBar { background: rgba(255, 255, 255, 0.04); "
+            "border: 1px solid rgba(255, 255, 255, 0.09); border-radius: 10px; }"
+        )
+        self.on_mute = None
+        self.on_stop_share = None
+        self.on_return = None
+        self.on_end = None
+        self._muted = False
+
+        row = QHBoxLayout(self)
+        row.setContentsMargins(12, 6, 12, 6)
+        row.setSpacing(8)
+
+        self.dot = QLabel()
+        self.dot.setFixedSize(9, 9)
+        self.dot.setStyleSheet("border-radius: 4px; background: #4ade80; border: none;")
+        self.icon_label = QLabel()
+        self.icon_label.setFixedSize(16, 16)
+        self.icon_label.setStyleSheet("border: none; background: transparent;")
+        self.text_label = QLabel("")
+        self.text_label.setStyleSheet("font-weight: 600; border: none; background: transparent;")
+
+        self.btn_mute = QPushButton(T("active_bar_mute"))
+        self.btn_mute.setIcon(finet_icons.icon("mic", finet_icons.NEUTRAL, 14))
+        self.btn_mute.clicked.connect(lambda: self.on_mute and self.on_mute())
+
+        self.btn_stop_share = QPushButton(T("active_bar_stop_share"))
+        self.btn_stop_share.setIcon(finet_icons.icon("screen", finet_icons.NEUTRAL, 14))
+        self.btn_stop_share.clicked.connect(lambda: self.on_stop_share and self.on_stop_share())
+
+        self.btn_return = QPushButton(T("active_bar_open"))
+        self.btn_return.clicked.connect(lambda: self.on_return and self.on_return())
+
+        self.btn_end = QPushButton(T("active_bar_end"))
+        self.btn_end.setIcon(finet_icons.icon("phone_off", "#ffffff", 14))
+        self.btn_end.setStyleSheet(
+            "background:#d93025; color:white; font-weight:600; padding:4px 10px; border-radius:6px;"
+        )
+        self.btn_end.clicked.connect(lambda: self.on_end and self.on_end())
+
+        row.addWidget(self.dot)
+        row.addWidget(self.icon_label)
+        row.addWidget(self.text_label, 1)
+        row.addWidget(self.btn_mute)
+        row.addWidget(self.btn_stop_share)
+        row.addWidget(self.btn_return)
+        row.addWidget(self.btn_end)
+        self.setVisible(False)
+
+    def set_session(
+        self,
+        kind: str,
+        text: str,
+        *,
+        can_mute: bool = False,
+        muted: bool = False,
+        can_stop_share: bool = False,
+    ) -> None:
+        if not kind:
+            self.setVisible(False)
+            return
+        self._muted = bool(muted)
+        is_share = kind == "share"
+        color = "#22d3ee" if is_share else "#4ade80"
+        icon_name = "screen" if is_share else ("voice" if kind == "voice" else "phone")
+        self.dot.setStyleSheet(f"border-radius: 4px; background: {color}; border: none;")
+        self.icon_label.setPixmap(finet_icons.pixmap(icon_name, color, 16))
+        self.text_label.setText(text)
+        self.btn_mute.setVisible(can_mute)
+        self.btn_mute.setText(T("active_bar_unmute") if self._muted else T("active_bar_mute"))
+        self.btn_mute.setIcon(
+            finet_icons.icon("mic_off" if self._muted else "mic", "#f87171" if self._muted else finet_icons.NEUTRAL, 14)
+        )
+        self.btn_stop_share.setVisible(can_stop_share)
+        self.btn_return.setText(T("active_bar_open"))
+        self.btn_end.setText(T("active_bar_end"))
+        self.setVisible(True)
+
+
 class MainHub(QWidget):
     def __init__(self, account, password: str):
         super().__init__()
@@ -1040,6 +1186,14 @@ class MainHub(QWidget):
         self.btn_about.clicked.connect(lambda: AboutDialog(self).exec())
         head.addWidget(self.btn_about)
         layout.addWidget(self.app_bar)
+
+        self.active_bar = ActiveSessionBar(self)
+        self.active_bar.on_mute = self._on_active_bar_mute
+        self.active_bar.on_stop_share = self._on_active_bar_stop_share
+        self.active_bar.on_return = self._on_active_bar_return
+        self.active_bar.on_end = self._on_active_bar_end
+        layout.addWidget(self.active_bar)
+        self._call_activity: dict = {"active": False}
 
         self.tabs = QTabWidget()
         self.tabs.currentChanged.connect(self._on_tab_changed)
@@ -1155,8 +1309,12 @@ class MainHub(QWidget):
         self._tray = self._make_tray()
         self.settings.icon_changed.connect(self._refresh_app_icon)
         self.settings.look_changed.connect(self._apply_tab_icons)
-        self.t2t_view.message_notice.connect(self._notify_tray)
+        self.t2t_view.message_notice.connect(lambda who, text: self._notify_tray(who, text, "t2t"))
+        self.t2t_view.call_notice.connect(lambda who, text: self._notify_tray(who, text, "calls"))
+        self.t2t_view.call_activity_changed.connect(self._on_call_activity)
+        self.servers_view.media_activity_changed.connect(self._refresh_active_bar)
         self.server_svc.notifier = self._notify_tray
+        self.network.drop_done.connect(self._on_drop_done_notice)
 
     def _on_tab_changed(self, index: int) -> None:
         """Landing on the chat tab is looking at the conversation."""
@@ -1213,12 +1371,100 @@ class MainHub(QWidget):
         window.raise_()
         window.activateWindow()
 
-    def _notify_tray(self, who: str, text: str) -> None:
+    def _on_call_activity(self, info: dict) -> None:
+        self._call_activity = dict(info or {"active": False})
+        self._refresh_active_bar()
+
+    def _refresh_active_bar(self) -> None:
+        call = getattr(self, "_call_activity", None) or {}
+        if call.get("active"):
+            state = str(call.get("state") or "")
+            peer = str(call.get("peer") or T("call_peer"))
+            can_mute = state == "active"
+            muted = bool(call.get("muted"))
+            self.active_bar.set_session(
+                "call",
+                T("active_bar_call", name=peer),
+                can_mute=can_mute,
+                muted=muted,
+                can_stop_share=False,
+            )
+            return
+        win = self.servers_view.active_media_window() if hasattr(self, "servers_view") else None
+        if win is not None:
+            st = win.media_state()
+            room = str(st.get("room_name") or st.get("server_id") or "")
+            in_voice = bool(st.get("in_voice"))
+            sharing = bool(st.get("sharing"))
+            kind = "share" if (sharing and not in_voice) else "voice"
+            text = (
+                T("active_bar_voice", room=room)
+                if in_voice
+                else T("active_bar_share", room=room)
+            )
+            self.active_bar.set_session(
+                kind,
+                text,
+                can_mute=in_voice,
+                muted=bool(st.get("muted")),
+                can_stop_share=sharing,
+            )
+            return
+        self.active_bar.set_session("", "")
+
+    def _on_active_bar_mute(self) -> None:
+        if (getattr(self, "_call_activity", None) or {}).get("active"):
+            self.t2t_view.toggle_call_mute()
+            return
+        win = self.servers_view.active_media_window()
+        if win is not None:
+            win.toggle_voice_mute()
+            self._refresh_active_bar()
+
+    def _on_active_bar_stop_share(self) -> None:
+        win = self.servers_view.active_media_window()
+        if win is not None:
+            win.stop_media_share()
+            self._refresh_active_bar()
+
+    def _on_active_bar_return(self) -> None:
+        if (getattr(self, "_call_activity", None) or {}).get("active"):
+            self.tabs.setCurrentWidget(self.t2t_view)
+            self.t2t_view.focus_call()
+            return
+        win = self.servers_view.active_media_window()
+        if win is not None:
+            win.focus_media()
+
+    def _on_active_bar_end(self) -> None:
+        if (getattr(self, "_call_activity", None) or {}).get("active"):
+            self.t2t_view.hangup_call()
+            return
+        win = self.servers_view.active_media_window()
+        if win is not None:
+            win.leave_voice_room()
+            self._refresh_active_bar()
+
+    def _on_drop_done_notice(self, event: dict) -> None:
+        data = dict(event or {})
+        if str(data.get("direction") or "") != "receive":
+            return
+        if self.isActiveWindow() and self.tabs.currentWidget() is self.drop_view:
+            return
+        self._notify_tray(
+            "Fi.Drop",
+            T("drop_received", name=str(data.get("name") or "")),
+            "drop",
+        )
+
+    def _notify_tray(self, who: str, text: str, source: str = "t2t") -> None:
         """One balloon for a message nobody is looking at.
 
         Deliberately does not raise the window: a balloon that steals focus
         while the user is working is worse than no balloon.
         """
+        if not notification_allowed(getattr(self, "account", None), source):
+            return
         if self._tray is None:
             return
         try:
@@ -1490,6 +1736,7 @@ class MainHub(QWidget):
                 retranslate()
         for action, key in getattr(self, "_tray_actions", ()):
             action.setText(T(key))
+        self._refresh_active_bar()
         self.net_status.setText(T("connected") if self.network.node else T("connecting"))
         self._net_state("online" if self.network.node else "pending")
 
@@ -1589,6 +1836,11 @@ class MainHub(QWidget):
                 self.servers_view.flush_drafts()
             except Exception:
                 logger.debug("room draft flush failed", exc_info=True)
+            for win in list(getattr(self.servers_view, "_windows", {}).values()):
+                try:
+                    win.close()
+                except Exception:
+                    pass
             if getattr(self, "_tray", None) is not None:
                 self._tray.hide()
             self.network.stop_network()

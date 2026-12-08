@@ -247,12 +247,17 @@ class CanvasWidget(QWidget):
         elif self.tool == "image":
             path, _ = QFileDialog.getOpenFileName(self, T("dlg_open_image"), "", "Images (*.png *.jpg *.jpeg *.bmp)")
             if path:
-                data = Path(path).read_bytes()
-                mime = mimetypes.guess_type(path)[0] or "image/png"
-                data_url = f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
-                op = self._make_op(self._points, image_b64=data_url, image_name=Path(path).name)
-                self.ops.append(op)
-                self.op_created.emit(op)
+                try:
+                    data = Path(path).read_bytes()
+                except OSError as exc:
+                    QMessageBox.warning(self, T("msg_err"), str(exc))
+                    data = b""
+                if data:
+                    mime = mimetypes.guess_type(path)[0] or "image/png"
+                    data_url = f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
+                    op = self._make_op(self._points, image_b64=data_url, image_name=Path(path).name)
+                    self.ops.append(op)
+                    self.op_created.emit(op)
             self._drawing = False
             self.update()
 
@@ -463,7 +468,10 @@ class BoardWindow(QMainWindow):
         if not path:
             return
         self.board["ops"] = self.canvas.ops
-        export_fmbl(Path(path), self.board)
+        try:
+            export_fmbl(Path(path), self.board)
+        except OSError as exc:
+            QMessageBox.warning(self, T("msg_err"), str(exc))
 
     def _import(self) -> None:
         from finet.storage.board_io import import_fmbl
@@ -471,19 +479,39 @@ class BoardWindow(QMainWindow):
         path, _ = QFileDialog.getOpenFileName(self, T("dlg_import_board"), "", "Fi.Net Board (*.fmbl)")
         if not path:
             return
-        data = import_fmbl(Path(path))
-        data["ops"] = _normalized_ops(list(data.get("ops") or []))
-        self.board.update(data)
-        self.canvas.ops = list(data.get("ops") or [])
+        try:
+            data = import_fmbl(Path(path))
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, T("msg_err"), str(exc))
+            return
+        ops = _normalized_ops(list(data.get("ops") or []))
+        self.board["ops"] = ops
+        if data.get("title"):
+            self.board["title"] = data["title"]
+        if data.get("creator_name"):
+            self.board["creator_name"] = data["creator_name"]
+        self.canvas.ops = list(ops)
         self.canvas.update()
         self.setWindowTitle(self.board.get("title") or T("board_default_title"))
 
     def apply_op(self, op: dict) -> None:
         if op.get("tool") == "cursor":
+            coords = op.get("coords")
+            if (
+                not isinstance(coords, list)
+                or not coords
+                or not isinstance(coords[0], (list, tuple))
+                or len(coords[0]) < 2
+            ):
+                return
+            try:
+                cx, cy = float(coords[0][0]), float(coords[0][1])
+            except (TypeError, ValueError):
+                return
             self.canvas.set_remote_cursor(
                 op.get("author_nid", ""),
-                (op.get("coords") or [[0, 0]])[0][0],
-                (op.get("coords") or [[0, 0]])[0][1],
+                cx,
+                cy,
                 op.get("author_color", "#fff"),
                 op.get("author_name", ""),
                 op.get("author_snpid", ""),
@@ -617,9 +645,18 @@ class BoardsHubDialog(QDialog):
         self.list.addItem(item)
 
     def _open_board(self, board: dict) -> None:
+        bid = str(board.get("id") or "")
+        existing = self.find_window(bid) if bid else None
+        if existing is not None:
+            existing.show()
+            existing.raise_()
+            existing.activateWindow()
+            return
         win = BoardWindow(board, self.svc, self.server_id, self.account)
-        win.show()
+        win.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        win.destroyed.connect(lambda *_args, w=win: self._windows.remove(w) if w in self._windows else None)
         self._windows.append(win)
+        win.show()
 
     def find_window(self, board_id: str) -> Optional[BoardWindow]:
         for w in self._windows:

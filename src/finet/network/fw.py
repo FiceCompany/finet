@@ -99,7 +99,7 @@ def probe_script(rules: Sequence[Tuple[int, str]], program: str = "") -> str:
         " $found=$false;"
         " foreach($x in (Get-NetFirewallRule -DisplayName (\"Fi.Net {0} {1}\" -f $w.t,$w.p))){"
         "  if($x.Enabled -ne 'True' -or $x.Action -ne 'Allow' -or $x.Direction -ne 'Inbound'){continue}"
-        "  $pf=Get-NetFirewallPortFilter -InputObject $x;"
+        "  $pf=Get-NetFirewallPortFilter -AssociatedNetFirewallRule $x;"
         "  if(@($pf.LocalPort) -notcontains $w.p){continue}"
         "  $prof=[string]$x.Profile;"
         "  if($prof -match 'Any'){$found=$true;break}"
@@ -193,7 +193,7 @@ def repair_rules(rules: Optional[Sequence[Tuple[int, str]]] = None) -> bool:
         return False
     script = repair_script(rules or listen_rules(), program_path())
     elevated = (
-        "$p=[IO.Path]::GetTempFileName()+'.ps1';"
+        "$p=Join-Path ([IO.Path]::GetTempPath()) ('finet-fw-' + [guid]::NewGuid().ToString('N') + '.ps1');"
         f"Set-Content -Path $p -Value @'\n{script}\n'@;"
         "Start-Process -FilePath powershell "
         "-ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',$p "

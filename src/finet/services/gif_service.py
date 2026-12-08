@@ -53,6 +53,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import weakref
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -60,11 +61,12 @@ from typing import Callable, Dict, List, Optional
 
 from finet.core.config import DATA_DIR
 from finet.storage.files import safe_token
+from finet.version import VERSION
 
 logger = logging.getLogger("finet.gifs")
 
 #: Requests are identified politely; some CDNs reject the default urllib agent.
-_USER_AGENT = "FiNet/1.2 (+https://finet.local)"
+_USER_AGENT = f"FiNet/{VERSION} (+https://finet.local)"
 
 #: Hard cap on a single downloaded GIF, in bytes.
 MAX_GIF_BYTES = 20 * 1024 * 1024
@@ -253,14 +255,16 @@ _keys_lock = threading.Lock()
 #: the service.  A key change swaps which catalogue answers, and results cached
 #: under the old provider must not survive it.
 _cache_lock = threading.Lock()
-_search_caches: List[Dict[tuple, List["GifResult"]]] = []
+_services: weakref.WeakSet["GifService"] = weakref.WeakSet()
 
 
 def clear_cache() -> None:
     """Forget every cached search page (called when the provider key changes)."""
     with _cache_lock:
-        for cache in _search_caches:
-            cache.clear()
+        services = list(_services)
+    for svc in services:
+        with svc._lock:
+            svc._cache.clear()
 
 
 def _throttle(provider: str = "") -> None:
@@ -681,7 +685,8 @@ def set_preferred_provider(name: str) -> None:
     """Remember the catalogue the user selected in Settings (Giphy or Klipy)."""
     name = (name or "").strip().lower()
     global _PREFERRED_PROVIDER
-    _PREFERRED_PROVIDER = name if name in _PROVIDERS else ""
+    with _keys_lock:
+        _PREFERRED_PROVIDER = name if name in _PROVIDERS else ""
 
 
 def apply_account_key(account) -> None:
@@ -751,8 +756,10 @@ def configured_keyed_provider() -> str:
     other provider would keep answering after the user switched, which reads as
     "the setting does nothing".
     """
-    if _PREFERRED_PROVIDER and provider_needs_key(_PREFERRED_PROVIDER):
-        return _PREFERRED_PROVIDER if _key_for(_PREFERRED_PROVIDER) else ""
+    with _keys_lock:
+        preferred = _PREFERRED_PROVIDER
+    if preferred and provider_needs_key(preferred):
+        return preferred if _key_for(preferred) else ""
     for name in _KEYED_PREFERENCE:
         if _key_for(name):
             return name
@@ -815,7 +822,7 @@ class GifService:
         self._cache: Dict[tuple, List[GifResult]] = {}
         # Registered so a provider-key change can drop it from outside.
         with _cache_lock:
-            _search_caches.append(self._cache)
+            _services.add(self)
         self._frames: Dict[str, Optional[GifFrame]] = {}
         self._dead: set = set()
         self._favorites_path = Path(favorites_path) if favorites_path else (DATA_DIR / "gif_favorites.json")
@@ -859,6 +866,7 @@ class GifService:
         if key_env:
             # The UI's key wins over the environment; ``_key_for`` reads both.
             kwargs["key"] = _key_for(name)
+        fell_back = False
         try:
             results = self._search_with_retry(func, query, limit, page, kwargs, name)
             self.last_warning = ""
@@ -872,14 +880,16 @@ class GifService:
                 raise
             logger.warning("GIF key refused by %s; falling back to %s", name, fallback)
             self.last_warning = str(exc)
+            fell_back = True
             name = fallback
             f_func, _ = _PROVIDERS.get(fallback, (_search_commons, ""))
             results = self._search_with_retry(f_func, query, limit, page, {}, fallback)
 
-        with self._lock:
-            self._cache[key] = list(results)
-            if len(self._cache) > 128:
-                self._cache.pop(next(iter(self._cache)))
+        if not fell_back:
+            with self._lock:
+                self._cache[key] = list(results)
+                if len(self._cache) > 128:
+                    self._cache.pop(next(iter(self._cache)))
         return results
 
     @staticmethod
@@ -1243,7 +1253,7 @@ class GifService:
     def favorites(self, owner: str) -> List[GifResult]:
         """Every favourite of ``owner``, newest first."""
         with self._lock:
-            items = self._load().get(str(owner), [])
+            items = [dict(i) for i in self._load().get(str(owner), [])]
         return [GifResult.from_dict(i) for i in items]
 
     def is_favorite(self, owner: str, gif_id: str) -> bool:
@@ -1286,7 +1296,18 @@ class GifService:
 
     def _cache_favourite(self, owner: str, result: GifResult) -> None:
         """Download a newly starred GIF once and remember where it went."""
-        if self.cached_file(result.id) is not None or not result.url:
+        existing_path = self.cached_file(result.id)
+        if existing_path is not None:
+            with self._lock:
+                data_map = self._load()
+                for item in data_map.get(owner, []):
+                    if item.get("id") == result.id:
+                        if item.get("local_path") != str(existing_path):
+                            item["local_path"] = str(existing_path)
+                            self._save()
+                        break
+            return
+        if not result.url:
             return
 
         def work() -> None:

@@ -62,7 +62,9 @@ class BoardService:
         if srv.get("is_host"):
             self.submit({"op": "relay_server", "server_id": server_id, "packet": sp})
         else:
-            self.submit({"op": "send_peer", "peer_id": srv["host_peer"], "packet": sp})
+            host_peer = srv.get("host_peer") or ""
+            if host_peer:
+                self.submit({"op": "send_peer", "peer_id": host_peer, "packet": sp})
         return board
 
     def push_op(self, server_id: str, board_id: str, tool: str, coords: List, **kwargs) -> Dict:
@@ -92,7 +94,9 @@ class BoardService:
         if srv and srv.get("is_host"):
             self.submit({"op": "relay_server", "server_id": server_id, "packet": sp})
         elif srv:
-            self.submit({"op": "send_peer", "peer_id": srv["host_peer"], "packet": sp})
+            host_peer = srv.get("host_peer") or ""
+            if host_peer:
+                self.submit({"op": "send_peer", "peer_id": host_peer, "packet": sp})
         return op
 
     def handle_server_board(self, payload: Dict[str, Any]) -> Optional[Dict]:

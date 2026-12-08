@@ -48,7 +48,10 @@ def main(argv: list[str] | None = None) -> int:
     password = os.environ.get("FIJSON_PASSWORD", "")
     from_env = bool(password)
     if sealed and not password:
-        password = getpass.getpass(T("fijson_password") + " ")
+        try:
+            password = getpass.getpass(T("fijson_password") + " ")
+        except (EOFError, KeyboardInterrupt):
+            return 2
 
     while True:
         try:
@@ -61,7 +64,10 @@ def main(argv: list[str] | None = None) -> int:
                     # A scripted run must fail instead of silently waiting for
                     # a terminal that will never answer.
                     return 2
-                password = getpass.getpass(T("fijson_password") + " ")
+                try:
+                    password = getpass.getpass(T("fijson_password") + " ")
+                except (EOFError, KeyboardInterrupt):
+                    return 2
                 continue
             print(T("fijson_bad_format"), file=sys.stderr)
             return 2

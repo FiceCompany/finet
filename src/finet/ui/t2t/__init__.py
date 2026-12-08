@@ -10,12 +10,13 @@ import uuid
 from pathlib import Path
 from urllib.parse import unquote
 
-from PyQt6.QtCore import Qt, QTimer, QUrl, pyqtSignal
+from PyQt6.QtCore import QSize, Qt, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QDesktopServices, QIcon, QImage, QKeySequence, QTextCursor
 from PyQt6.QtWidgets import (
     QApplication,
     QDialog,
     QFileDialog,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -31,14 +32,18 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from finet.core.account import EMPTY_CLEARS_PROFILE_FIELDS, account_downloads_dir
+from finet.core.account import (
+    EMPTY_CLEARS_PROFILE_FIELDS,
+    account_downloads_dir,
+    notification_allowed,
+)
 from finet.core.audio import DEFAULT_CALL_SOUND, DEFAULT_NOTIFY_SOUND
 from finet.core.config import DATA_DIR, SOUNDS_DIR, TEMP_DIR
 from finet.core.games import clean_games
 from finet.network.protocols import t2t as t2t_proto
 from finet.storage.db import account_storage_dir
 from finet.network.webrtc.session import VoiceSession, AIORTC_AVAILABLE, AUDIO_IO_AVAILABLE
-from finet.ui import dsstyle, motion
+from finet.ui import dsstyle, icons as finet_icons, motion
 from finet.ui.composer import Composer
 from finet.ui.i18n import T
 from finet.ui.widgets.audio import RingbackTone, play_audio_file, stop_all_audio, stop_channel
@@ -141,7 +146,7 @@ class ChatInput(QLineEdit):
 
 
 class CallDialog(QDialog):
-    """Separate call window.
+    """Compact floating call mini-widget without platform emoji chrome.
 
     Incoming: "<Name> is calling" with Answer / Decline.
     In-call: peer name, status + duration, Mute me / Mute sound and me too,
@@ -150,9 +155,10 @@ class CallDialog(QDialog):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.setObjectName("CallMiniWidget")
         self.setModal(False)
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
-        self.setMinimumWidth(340)
+        self.setMinimumWidth(360)
         self.on_answer = None
         self.on_reject = None
         self.on_hangup = None
@@ -169,30 +175,72 @@ class CallDialog(QDialog):
         self._timer.timeout.connect(self._tick)
 
         lay = QVBoxLayout(self)
-        self.avatar = QLabel("\U0001F4DE")
+        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setSpacing(10)
+
+        header = QFrame()
+        header.setStyleSheet(
+            "QFrame { background: rgba(255, 255, 255, 0.04); "
+            "border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 10px; }"
+        )
+        head_row = QHBoxLayout(header)
+        head_row.setContentsMargins(12, 10, 12, 10)
+        head_row.setSpacing(12)
+
+        self.avatar = QLabel()
+        self.avatar.setFixedSize(40, 40)
         self.avatar.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.avatar.setStyleSheet("font-size:42px;")
+        self.avatar.setStyleSheet(
+            "border-radius: 20px; background: rgba(34, 211, 238, 0.14); "
+            "border: 1px solid rgba(34, 211, 238, 0.35);"
+        )
+        self.avatar.setPixmap(finet_icons.pixmap("phone", finet_icons.ACCENT, 20))
+
+        info_col = QVBoxLayout()
+        info_col.setContentsMargins(0, 0, 0, 0)
+        info_col.setSpacing(2)
         self.name_label = QLabel(T("call_peer"))
-        self.name_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.name_label.setStyleSheet("font-size:20px; font-weight:600;")
+        self.name_label.setStyleSheet("font-size:15px; font-weight:600; border:none; background:transparent;")
         self.status_label = QLabel("")
-        self.status_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.status_label.setStyleSheet("color:#9aa0a6;")
+        self.status_label.setStyleSheet("font-size:12px; color:#9aa0a6; border:none; background:transparent;")
+        self.remote_state_label = QLabel("")
+        self.remote_state_label.setWordWrap(True)
+        self.remote_state_label.setStyleSheet("font-size:11px; color:#f2a33c; border:none; background:transparent;")
+        self.remote_state_label.setVisible(False)
+        info_col.addWidget(self.name_label)
+        info_col.addWidget(self.status_label)
+        info_col.addWidget(self.remote_state_label)
+
+        head_row.addWidget(self.avatar, 0, Qt.AlignmentFlag.AlignTop)
+        head_row.addLayout(info_col, 1)
 
         btns = QHBoxLayout()
+        btns.setSpacing(8)
         self.btn_answer = QPushButton(T("call_answer"))
-        self.btn_answer.setStyleSheet("background:#1e8e3e; color:white; font-weight:600; padding:8px 16px;")
+        self.btn_answer.setIcon(finet_icons.icon("phone", "#ffffff", 15))
+        self.btn_answer.setStyleSheet(
+            "background:#1e8e3e; color:white; font-weight:600; padding:7px 14px; border-radius:8px;"
+        )
         self.btn_reject = QPushButton(T("call_decline"))
-        self.btn_reject.setStyleSheet("background:#d93025; color:white; font-weight:600; padding:8px 16px;")
+        self.btn_reject.setIcon(finet_icons.icon("phone_off", "#ffffff", 15))
+        self.btn_reject.setStyleSheet(
+            "background:#d93025; color:white; font-weight:600; padding:7px 14px; border-radius:8px;"
+        )
         self.btn_mute = QPushButton(T("call_mute_me"))
         self.btn_mute.setCheckable(True)
+        self.btn_mute.setIcon(finet_icons.icon("mic", finet_icons.NEUTRAL, 15))
         self.btn_mute.setToolTip(T("call_mute_me_hint"))
         self.btn_deafen = QPushButton(T("call_mute_all"))
         self.btn_deafen.setCheckable(True)
+        self.btn_deafen.setIcon(finet_icons.icon("headset_off", finet_icons.NEUTRAL, 15))
         self.btn_deafen.setToolTip(T("call_mute_all_hint"))
         self.btn_hangup = QPushButton(T("hangup"))
-        self.btn_hangup.setStyleSheet("background:#d93025; color:white; font-weight:600; padding:8px 16px;")
+        self.btn_hangup.setIcon(finet_icons.icon("phone_off", "#ffffff", 15))
+        self.btn_hangup.setStyleSheet(
+            "background:#d93025; color:white; font-weight:600; padding:7px 14px; border-radius:8px;"
+        )
         for b in (self.btn_answer, self.btn_reject, self.btn_mute, self.btn_deafen, self.btn_hangup):
+            b.setIconSize(QSize(15, 15))
             b.setAutoDefault(False)
             b.setDefault(False)
             btns.addWidget(b)
@@ -202,16 +250,7 @@ class CallDialog(QDialog):
         self.btn_mute.toggled.connect(self._on_mute_toggled)
         self.btn_deafen.toggled.connect(self._on_deafen_toggled)
 
-        #: What the other side told us about their microphone/speakers.
-        self.remote_state_label = QLabel("")
-        self.remote_state_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.remote_state_label.setWordWrap(True)
-        self.remote_state_label.setStyleSheet("color:#f2a33c;")
-
-        lay.addWidget(self.avatar)
-        lay.addWidget(self.name_label)
-        lay.addWidget(self.status_label)
-        lay.addWidget(self.remote_state_label)
+        lay.addWidget(header)
         lay.addLayout(btns)
         self.set_state("idle")
 
@@ -225,6 +264,9 @@ class CallDialog(QDialog):
             if self.on_deafen:
                 self.on_deafen(False)
         self.btn_mute.setText(T("call_mute_me_on") if checked else T("call_mute_me"))
+        self.btn_mute.setIcon(
+            finet_icons.icon("mic_off" if checked else "mic", "#f87171" if checked else finet_icons.NEUTRAL, 15)
+        )
         if self.on_mute:
             self.on_mute(checked)
 
@@ -236,9 +278,15 @@ class CallDialog(QDialog):
             self.btn_mute.setChecked(checked)
             self.btn_mute.blockSignals(False)
             self.btn_mute.setText(T("call_mute_me_on") if checked else T("call_mute_me"))
+            self.btn_mute.setIcon(
+                finet_icons.icon("mic_off" if checked else "mic", "#f87171" if checked else finet_icons.NEUTRAL, 15)
+            )
             if self.on_mute:
                 self.on_mute(checked)
         self.btn_deafen.setText(T("call_mute_all_on") if checked else T("call_mute_all"))
+        self.btn_deafen.setIcon(
+            finet_icons.icon("headset_off", "#f87171" if checked else finet_icons.NEUTRAL, 15)
+        )
         if self.on_deafen:
             self.on_deafen(checked)
 
@@ -249,7 +297,13 @@ class CallDialog(QDialog):
             button.setChecked(bool(checked))
             button.blockSignals(False)
         self.btn_mute.setText(T("call_mute_me_on") if muted else T("call_mute_me"))
+        self.btn_mute.setIcon(
+            finet_icons.icon("mic_off" if muted else "mic", "#f87171" if muted else finet_icons.NEUTRAL, 15)
+        )
         self.btn_deafen.setText(T("call_mute_all_on") if deafened else T("call_mute_all"))
+        self.btn_deafen.setIcon(
+            finet_icons.icon("headset_off", "#f87171" if deafened else finet_icons.NEUTRAL, 15)
+        )
 
     def set_remote_flags(self, muted: bool, deafened: bool) -> None:
         self._remote_flags = (bool(muted), bool(deafened))
@@ -258,7 +312,9 @@ class CallDialog(QDialog):
             parts.append(T("call_remote_sound_off"))
         if muted or deafened:
             parts.append(T("call_remote_mic_off"))
-        self.remote_state_label.setText(" · ".join(parts))
+        text = " · ".join(parts)
+        self.remote_state_label.setText(text)
+        self.remote_state_label.setVisible(bool(text))
 
     def _peer_display(self) -> str:
         return self._peer_name or T("call_peer")
@@ -313,6 +369,7 @@ class CallDialog(QDialog):
         active = state == "active"
         if not active:
             self.remote_state_label.clear()
+            self.remote_state_label.setVisible(False)
             self._remote_flags = None
         if state in ("idle", "incoming", "ringing", "outgoing"):
             # A new call always starts with microphone and speakers on.
@@ -324,12 +381,25 @@ class CallDialog(QDialog):
         self.btn_hangup.setVisible(active or dialing)
         if incoming:
             self._stop_timer()
-            self.avatar.setText("\U0001F4DE")
+            self.avatar.setStyleSheet(
+                "border-radius: 20px; background: rgba(34, 211, 238, 0.14); "
+                "border: 1px solid rgba(34, 211, 238, 0.35);"
+            )
+            self.avatar.setPixmap(finet_icons.pixmap("phone", finet_icons.ACCENT, 20))
         elif active:
-            self.avatar.setText("\U0001F50A")
+            self.avatar.setStyleSheet(
+                "border-radius: 20px; background: rgba(74, 222, 128, 0.16); "
+                "border: 1px solid rgba(74, 222, 128, 0.40);"
+            )
+            self.avatar.setPixmap(finet_icons.pixmap("voice", "#4ade80", 20))
             self._start_timer()
         else:
             self._stop_timer()
+            self.avatar.setStyleSheet(
+                "border-radius: 20px; background: rgba(34, 211, 238, 0.14); "
+                "border: 1px solid rgba(34, 211, 238, 0.35);"
+            )
+            self.avatar.setPixmap(finet_icons.pixmap("phone", finet_icons.ACCENT, 20))
         self._render_captions()
 
     def _start_timer(self) -> None:
@@ -369,9 +439,10 @@ class CallDialog(QDialog):
 class T2TView(QWidget):
     _call_state_sig = pyqtSignal(str)
     #: A message the user is not looking at ("from", "text"); the hub shows it
-    #: in the system tray.  Only private chats notify — BayEvery and rooms stay
-    #: silent by design.
+    #: in the system tray.
     message_notice = pyqtSignal(str, str)
+    call_notice = pyqtSignal(str, str)
+    call_activity_changed = pyqtSignal(dict)
 
     #: How many drawn lines are kept so they can be copied or quoted; older
     #: ones drop out of the registry, never off the screen.
@@ -388,6 +459,7 @@ class T2TView(QWidget):
         self._call: VoiceSession | None = None
         self._call_dialog: CallDialog | None = None
         self._call_peer_display = ""
+        self._call_ui_state = "idle"
         self._loop_ref = None
         self._call_target_mode = ""
         self._call_target_value = ""
@@ -665,14 +737,46 @@ class T2TView(QWidget):
         self._call_status_key = key
         self.call_status.setText(T(key))
 
+    def _emit_call_activity(self) -> None:
+        self.call_activity_changed.emit(
+            {
+                "active": self._call_ui_state != "idle",
+                "state": self._call_ui_state,
+                "peer": self._call_peer_display,
+                "muted": bool(getattr(self._call, "muted", False)),
+                "deafened": bool(getattr(self._call, "deafened", False)),
+            }
+        )
+
+    def focus_call(self) -> None:
+        if self._call_dialog is not None:
+            self._call_dialog.show()
+            self._call_dialog.raise_()
+            self._call_dialog.activateWindow()
+
+    def toggle_call_mute(self) -> None:
+        if self._call_dialog is not None and self._call_dialog.btn_mute.isVisible():
+            self._call_dialog.btn_mute.toggle()
+        elif self._call is not None:
+            self._call.set_muted(not bool(getattr(self._call, "muted", False)))
+            self._emit_call_activity()
+
+    def hangup_call(self) -> None:
+        if self._call_ui_state in ("ringing", "incoming") and self._pending_call_payload:
+            self._reject_pending_call()
+        else:
+            self._hangup()
+
     def _set_call_ui(self, state: str, name: str | None = None) -> None:
         # Compact indicator in the main window; the real controls live in the
-        # separate CallDialog window.
+        # separate CallDialog mini-widget.
+        self._call_ui_state = state
         self._set_call_status("call_idle" if state == "idle" else f"call_{state}")
         self.btn_call.setEnabled(state == "idle")
         if state == "idle":
             self._call_peer_display = ""
             self._close_call_dialog()
+            self._emit_call_activity()
             return
         display = name or self._call_peer_display or self._display_name_for(
             self._call_target_mode or self.current_mode,
@@ -685,6 +789,7 @@ class T2TView(QWidget):
             dlg.show()
         dlg.raise_()
         dlg.activateWindow()
+        self._emit_call_activity()
 
     def _ensure_call_dialog(self) -> "CallDialog":
         if self._call_dialog is None:
@@ -723,12 +828,14 @@ class T2TView(QWidget):
     def _on_call_mute(self, checked: bool) -> None:
         if self._call:
             self._call.set_muted(checked)
+        self._emit_call_activity()
 
     def _on_call_deafen(self, checked: bool) -> None:
         # Checked now means "deafened" ("mute sound and me too"), not "speaker
         # on".  The old inverted mapping is why the button looked dead.
         if self._call:
             self._call.set_deafened(checked)
+        self._emit_call_activity()
 
     def _on_call_flags(self, flags: dict) -> None:
         """Session flags changed: mirror them locally and tell the peer."""
@@ -737,6 +844,7 @@ class T2TView(QWidget):
         if self._call_dialog is not None:
             self._call_dialog.set_local_flags(muted, deafened)
         self._send_call_state(muted=muted, deafened=deafened)
+        self._emit_call_activity()
 
     def _submit_signal(self, pkt: dict, mode: str, target: str) -> None:
         """Send call signalling, sealed end-to-end once the peer's key is known."""
@@ -802,6 +910,7 @@ class T2TView(QWidget):
                 self._pending_call_ice.pop(call_id, None)
             self._call_target_mode = ""
             self._call_target_value = ""
+            self._stop_ringtone()
             self._call_timeout.stop()
             self.chat.append(f"<i>{T('call_timed_out')}</i>")
             self._set_call_ui("idle")
@@ -1030,8 +1139,12 @@ class T2TView(QWidget):
         profile.setdefault("linklocal", "")
         profile["nid"] = nid
         self._add_contact_ui("enet", profile, (peer or {}).get("peer_id", ""))
+        cid = self.svc.contact_id("enet", nid=nid)
+        if self.current_contact_id and self.current_contact_id != cid:
+            self._chat_cache[self.current_contact_id] = self.chat.toHtml()
+            self._drafts[self.current_contact_id] = str(self.input.text() or "")
         self.current_target = nid
-        self.current_contact_id = self.svc.contact_id("enet", nid=nid)
+        self.current_contact_id = cid
         name = str(profile.get("name") or nid[:8])
         self._title_recipe = None
         self.chat_title.setText(
@@ -1045,7 +1158,10 @@ class T2TView(QWidget):
         )
         self._update_crypto_status()
         self._refresh_pin_button()
+        self._show_reply_bar()
         self._load_history()
+        self._restore_draft(cid)
+        self.mark_current_read()
         self._request_key_if_missing("enet", nid)
         self.input.setFocus()
 
@@ -1445,7 +1561,7 @@ class T2TView(QWidget):
                     return True
         return False
 
-    def _try_jump(self) -> None:
+    def _try_jump(self, allow_load: bool = True) -> None:
         """Scroll to the wanted message, or load the rest of the chat for it."""
         cid, mid = self._jump_target
         if not cid or not mid or cid != self.current_contact_id or not self.network._loop:
@@ -1456,6 +1572,9 @@ class T2TView(QWidget):
             before = bar.value()
             self.chat.scrollToAnchor(mid)
             motion.glide_scroll(bar, before, bar.value())
+            return
+        if not allow_load:
+            self._jump_target = ("", "")
             return
         # The stored page shows the newest messages; an older hit needs the
         # whole conversation before there is anything to scroll to.  Ask once,
@@ -1474,7 +1593,7 @@ class T2TView(QWidget):
         for row in rows or []:
             self._append_msg(row or {})
         self._chat_cache[cid] = self.chat.toHtml()
-        self._try_jump()
+        self._try_jump(allow_load=False)
 
     def _append_msg(self, m: dict) -> None:
         # Remember what is on screen so a later history refresh appends only
@@ -1609,6 +1728,7 @@ class T2TView(QWidget):
                       self._replies, self._unread):
             table.pop(cid, None)
         self._pins.discard(cid)
+        self._save_pins()
         row = lw.row(item)
         if row >= 0:
             lw.takeItem(row)
@@ -2306,6 +2426,10 @@ class T2TView(QWidget):
             self.chat.append("<i>Incoming call…</i>")
             self._set_call_ui("ringing", self._call_peer_display)
             self._call_timeout.start(30_000)
+            self.call_notice.emit(
+                self._call_peer_display,
+                T("call_incoming_from", name=self._call_peer_display),
+            )
         elif kind == "call_answer":
             if self._call and handled["payload"].get("call_id") == self._call.call_id:
                 # Somebody picked up: the ringback has done its job.
@@ -2343,7 +2467,11 @@ class T2TView(QWidget):
                     bool(handled["payload"].get("deafened")),
                 )
         elif kind == "call_hangup":
-            if self._call and handled["payload"].get("call_id") not in ("", self._call.call_id):
+            hung_id = str(handled["payload"].get("call_id") or "")
+            if self._call and hung_id not in ("", self._call.call_id):
+                return
+            pending_id = str((self._pending_call_payload or {}).get("call_id") or "")
+            if not self._call and pending_id and hung_id not in ("", pending_id):
                 return
             self._ringback.stop()
             self._stop_ringtone()
@@ -2437,10 +2565,14 @@ class T2TView(QWidget):
         return path if path.is_file() else SOUNDS_DIR / default
 
     def _play_notify(self) -> None:
+        if not notification_allowed(self.account, "t2t"):
+            return
         path = self._sound_path(getattr(self.account, "notify_sound", ""), DEFAULT_NOTIFY_SOUND)
         play_audio_file(path, volume=0.5, parent=self, channel="notify")
 
     def _play_ringtone(self) -> None:
+        if not notification_allowed(self.account, "calls"):
+            return
         path = self._sound_path(getattr(self.account, "call_sound", ""), DEFAULT_CALL_SOUND)
         play_audio_file(path, volume=0.7, parent=self, channel="ringtone")
 
@@ -2550,10 +2682,11 @@ class T2TView(QWidget):
             )
             self._send_call_state(False, False)
             call = self._call
+            buffered_ice = list(self._pending_call_ice.pop(call_id, []))
 
             async def set_offer_and_ice() -> None:
                 await call.handle_offer(payload.get("sdp", ""))
-                for candidate in self._pending_call_ice.pop(call_id, []):
+                for candidate in buffered_ice:
                     await call.add_ice(candidate)
 
             self._post_coroutine(set_offer_and_ice())

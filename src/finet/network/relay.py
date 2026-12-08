@@ -238,7 +238,11 @@ class RelayService:
             # The read loop is synchronous here; tell the remaining clients
             # that this member is gone without blocking the teardown.
             try:
-                asyncio.get_running_loop().create_task(self._send_roster())
+                task = asyncio.get_running_loop().create_task(self._send_roster())
+                tasks = getattr(self._node, "_bg_tasks", None)
+                if tasks is not None:
+                    tasks.add(task)
+                    task.add_done_callback(tasks.discard)
             except RuntimeError:
                 pass
 
@@ -368,7 +372,7 @@ class RelayService:
             # A forged ``from`` would also poison ``routes`` below.
             logger.warning("Dropped a relayed packet with a forged sender nID")
             return
-        if hops >= MAX_RELAY_HOPS:
+        if hops > MAX_RELAY_HOPS:
             self.failed += 1
             logger.debug("Dropping relayed packet after %d hops", hops)
             return
@@ -418,7 +422,7 @@ class RelayService:
         # Last resort: we may ourselves be behind a relay, or know the relay the
         # target uses.  Pass it along, one hop further, never back the way it
         # came.
-        if hops + 1 <= MAX_RELAY_HOPS:
+        if hops < MAX_RELAY_HOPS:
             return await self._node.send_via_relay(to_nid, inner, hops + 1, exclude=via_conn)
         return False
 

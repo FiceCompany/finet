@@ -466,16 +466,29 @@ def _smoke_check() -> int:
     return 0
 
 
+def _write_fallback_log(filename: str, content: str, *, append: bool = False) -> None:
+    """Write a startup/integrity log to ROOT, falling back to per-user data dir."""
+    for base in (ROOT, _per_user_data_root()):
+        try:
+            base.mkdir(parents=True, exist_ok=True)
+            target = base / filename
+            if append:
+                with target.open("a", encoding="utf-8") as fh:
+                    fh.write(content)
+            else:
+                target.write_text(content, encoding="utf-8")
+            return
+        except OSError:
+            continue
+
+
 def _report_integrity_failure(problems: list[str]) -> None:
     """Refuse to start, with a log and a native dialog before Qt is imported."""
     text = chr(10).join(f"- {item}" for item in problems[:20])
-    try:
-        (ROOT / "finet-integrity.log").write_text(
-            "Fi.Net integrity check failed" + chr(10) + text + chr(10),
-            encoding="utf-8",
-        )
-    except OSError:
-        pass
+    _write_fallback_log(
+        "finet-integrity.log",
+        "Fi.Net integrity check failed" + chr(10) + text + chr(10),
+    )
     print("INTEGRITY CHECK FAILED:" + chr(10) + text, file=sys.stderr)
     if os.environ.get("FINET_INTEGRITY_SILENT", "").strip():
         return
@@ -495,16 +508,29 @@ def _report_integrity_failure(problems: list[str]) -> None:
             pass
 
 
+_INTEGRITY_VERIFIED = False
+
+
+def _check_frozen_integrity() -> bool:
+    """Verify frozen payload before importing Qt or native extensions."""
+    global _INTEGRITY_VERIFIED
+    if _INTEGRITY_VERIFIED or not _is_frozen():
+        return True
+    from finet.core.integrity import verify_release
+
+    problems = verify_release()
+    if problems:
+        _report_integrity_failure(problems)
+        return False
+    _INTEGRITY_VERIFIED = True
+    return True
+
+
 def run() -> int:
     if os.environ.get("FINET_SMOKE", "").strip() not in ("", "0"):
         return _smoke_check()
-    if _is_frozen():
-        from finet.core.integrity import verify_release
-
-        problems = verify_release()
-        if problems:
-            _report_integrity_failure(problems)
-            return 2
+    if not _check_frozen_integrity():
+        return 2
     _ensure_voice_stack()
     from finet.app import main as app_main
 
@@ -519,18 +545,22 @@ def _write_crash_log(exc: BaseException) -> None:
     """
     try:
         import datetime
+        import io
         import traceback
 
-        log = ROOT / "finet-crash.log"
-        with log.open("a", encoding="utf-8") as fh:
-            fh.write(f"\n=== {datetime.datetime.now().isoformat()} ===\n")
-            fh.write(f"{type(exc).__name__}: {exc}\n")
-            traceback.print_exception(type(exc), exc, exc.__traceback__, file=fh)
+        buf = io.StringIO()
+        buf.write(f"\n=== {datetime.datetime.now().isoformat()} ===\n")
+        buf.write(f"{type(exc).__name__}: {exc}\n")
+        traceback.print_exception(type(exc), exc, exc.__traceback__, file=buf)
+        _write_fallback_log("finet-crash.log", buf.getvalue(), append=True)
     except Exception:
         pass
 
 
 if __name__ == "__main__":
+    if os.environ.get("FINET_SMOKE", "").strip() in ("", "0"):
+        if not _check_frozen_integrity():
+            sys.exit(2)
     _apply_profile()
     try:
         sys.exit(run())

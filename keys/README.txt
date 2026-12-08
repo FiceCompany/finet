@@ -30,6 +30,6 @@ and rebuild immediately.
 Generate / inspect:
   python tools/sign_release.py --generate-key "%USERPROFILE%\.finet\manifest_signing.key"
 Sign a built dist:
-  python tools/sign_release.py dist_wss_1.3.1\main.dist
+  python tools/sign_release.py dist_wss_1.4.0\main.dist
 Verify a built dist:
-  python tools/verify_release.py dist_wss_1.3.1\main.dist
+  python tools/verify_release.py dist_wss_1.4.0\main.dist

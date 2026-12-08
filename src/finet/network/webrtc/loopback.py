@@ -38,6 +38,7 @@ import logging
 import queue
 import sys
 import threading
+import time
 from fractions import Fraction
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -640,21 +641,36 @@ class SystemAudioTrack(MediaStreamTrack):  # type: ignore[misc]
 
     def _pump(self) -> None:
         assert self._queue is not None
-        while not self._stop.is_set():
-            try:
-                data = self._reader.read(self.frame_samples)
-            except Exception as exc:
-                logger.info("System audio capture stopped: %s", exc)
-                break
-            if data is None or not len(data):
-                continue
-            loop = self._loop
-            if loop is None or loop.is_closed():
-                break
-            try:
-                loop.call_soon_threadsafe(self._push, data)
-            except RuntimeError:
-                break
+        try:
+            while not self._stop.is_set():
+                if getattr(self._reader, "_closed", False):
+                    break
+                try:
+                    data = self._reader.read(self.frame_samples)
+                except Exception as exc:
+                    logger.info("System audio capture stopped: %s", exc)
+                    break
+                if data is None or not len(data):
+                    time.sleep(0.02)
+                    continue
+                loop = self._loop
+                if loop is None or loop.is_closed():
+                    break
+                try:
+                    loop.call_soon_threadsafe(self._push, data)
+                except RuntimeError:
+                    break
+        finally:
+            self._signal_end()
+
+    def _signal_end(self) -> None:
+        loop = self._loop
+        if loop is None or loop.is_closed() or self._queue is None:
+            return
+        try:
+            loop.call_soon_threadsafe(self._push, None)
+        except RuntimeError:
+            pass
 
     def _push(self, data) -> None:
         if self._queue is None:
@@ -678,21 +694,24 @@ class SystemAudioTrack(MediaStreamTrack):  # type: ignore[misc]
         if self._queue is None:
             raise MediaStreamError
         data = await self._queue.get()
+        if data is None or self.readyState == "ended":
+            raise MediaStreamError
         if self.muted:
             data = np.zeros_like(data)
-        # PyAV wants packed audio as (channels, samples).
+        # PyAV wants packed s16 audio as shape (1, samples * channels).
         pcm = np.clip(data, -1.0, 1.0)
         pcm = (pcm * 32767.0).astype(np.int16)
         if pcm.ndim == 1:
             pcm = pcm.reshape(-1, 1)
-        pcm = np.ascontiguousarray(pcm[:, : self.channels].T)
+        n_samples = pcm.shape[0]
+        pcm = np.ascontiguousarray(pcm[:, : self.channels]).reshape(1, -1)
         frame = AudioFrame.from_ndarray(
             pcm, format="s16", layout="mono" if self.channels == 1 else "stereo"
         )
         frame.sample_rate = self.sample_rate
         frame.pts = self._pts
         frame.time_base = Fraction(1, self.sample_rate)
-        self._pts += pcm.shape[1]
+        self._pts += n_samples
         return frame
 
     def stop(self) -> None:
@@ -701,6 +720,7 @@ class SystemAudioTrack(MediaStreamTrack):  # type: ignore[misc]
             self._reader.close()
         except Exception:
             pass
+        self._signal_end()
         super().stop()
 
 

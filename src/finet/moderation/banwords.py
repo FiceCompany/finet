@@ -38,6 +38,8 @@ SEAL_SEED = b"finet.banwords.sealed.v1|7c1f4a9e2d6b5a30"
 LEET_MAP = str.maketrans({
     "0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t", "@": "a", "$": "s",
 })
+_SEP_RE = re.compile(r"[\s\-_\.\,\!\?\*]+")
+_SINGLE_LETTER_RE = re.compile(r"(?<!\w)\w(?!\w)")
 
 
 #: Characters that read as the same letter in Cyrillic and Latin.  "cука" with a
@@ -77,7 +79,7 @@ def _normalize(text: str, leet: bool = True) -> str:
         c for c in text
         if unicodedata.category(c) not in ("Cf", "Mn")
     )
-    text = re.sub(r"[\s\-_\.\,\!\?\*]+", " ", text)
+    text = _SEP_RE.sub(" ", text)
     return text.strip()
 
 
@@ -156,6 +158,8 @@ class BanwordFilter:
         #: True when the loaded words came from the authenticated blob.
         self.sealed = False
         self.words: Set[str] = set()
+        self._entries: list[tuple[str, bool, Optional[re.Pattern[str]], str]] = []
+        self._indexed_words: Optional[frozenset[str]] = None
         self.load()
 
     def _sealed_paths(self) -> list[Path]:
@@ -221,31 +225,54 @@ class BanwordFilter:
                 if w:
                     self.words.add(w)
 
+    def _rebuild_index(self) -> None:
+        entries: list[tuple[str, bool, Optional[re.Pattern[str]], str]] = []
+        for w in sorted(self.words, key=len, reverse=True):
+            is_cjk = any("\u3040" <= ch <= "\u30ff" or "\u3400" <= ch <= "\u9fff" for ch in w)
+            compiled = (
+                None
+                if is_cjk
+                else re.compile(r"(?<![^\W\d_])" + _word_pattern(w) + r"(?![^\W\d_])")
+            )
+            entries.append((w, is_cjk, compiled, w.replace(" ", "")))
+        self._entries = entries
+        self._indexed_words = frozenset(self.words)
+
     def load(self) -> None:
         self.words.clear()
-        if self.explicit_dir:
-            self._load_dir()
-            return
-        words, present = self._load_sealed()
-        if present:
-            self.words.update(words)
-            if not self.words:
-                self._add_defaults()
-            return
-        # No sealed list in a source checkout: the compiled-in list is still
-        # trusted, the editable one is not.
-        self._add_defaults()
+        try:
+            if self.explicit_dir:
+                self._load_dir()
+                return
+            words, present = self._load_sealed()
+            if present:
+                self.words.update(words)
+                if not self.words:
+                    self._add_defaults()
+                return
+            # No sealed list in a source checkout: the compiled-in list is still
+            # trusted, the editable one is not.
+            self._add_defaults()
+        finally:
+            self._rebuild_index()
 
     def add_words(self, words: Iterable[str]) -> None:
         for w in words:
             n = normalize(w)
             if n:
                 self.words.add(n)
+        self._rebuild_index()
 
     def find(self, text: str) -> Optional[str]:
         norm = normalize(text)
         if not norm:
             return None
+        if (
+            self._indexed_words is None
+            or len(self._indexed_words) != len(self.words)
+            or self._indexed_words != self.words
+        ):
+            self._rebuild_index()
         # The same text without the leet table.  The table turns a trailing
         # "123" into "i23", which makes `fuck123` look like `fucki23` and hides
         # the word behind what is now a letter; matching the unsubstituted form
@@ -257,13 +284,13 @@ class BanwordFilter:
         # one-letter tokens is also searched with its spaces dropped.  The gate
         # matters: squeezing every text would make `hell` match inside `hello
         # how are you`, which is a false positive on ordinary English.
-        single_letters = len(re.findall(r"(?<!\w)\w(?!\w)", norm))
+        single_letters = len(_SINGLE_LETTER_RE.findall(norm))
         squeezed = norm.replace(" ", "") if single_letters >= 3 else ""
-        # Prefer longer matches first
-        for w in sorted(self.words, key=len, reverse=True):
+        # Prefer longer matches first (pre-sorted in self._entries)
+        for w, is_cjk, compiled, compact in self._entries:
             # CJK text normally has no whitespace word delimiters.  For those
             # entries an exact Unicode substring is the meaningful boundary.
-            if any("\u3400" <= ch <= "\u9fff" for ch in w):
+            if is_cjk:
                 if any(w in form for form in forms) or (
                     squeezed and len(w) >= 4 and w in squeezed
                 ):
@@ -272,13 +299,10 @@ class BanwordFilter:
             # Normalized punctuation and repeated whitespace are spaces.  The
             # boundary is "not a letter" rather than "not a word character":
             # `hell` must not match inside `hello`, but `fuck123` is the same
-            # word with a suffix and has to be caught.  ``[^\W\d_]`` is the
-            # Unicode-aware letter class, so digits and punctuation are allowed
-            # on both sides.
-            pattern = r"(?<![^\W\d_])" + _word_pattern(w) + r"(?![^\W\d_])"
-            if any(re.search(pattern, form) for form in forms):
+            # word with a suffix and has to be caught.
+            if compiled is not None and any(compiled.search(form) for form in forms):
                 return w
-            if squeezed and len(w) >= 4 and w.replace(" ", "") in squeezed:
+            if squeezed and len(w) >= 4 and compact in squeezed:
                 return w
         return None
 

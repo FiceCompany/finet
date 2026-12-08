@@ -54,6 +54,15 @@ def _clean_attachment(value: Any) -> Dict[str, Any]:
     return out
 
 
+def _format_utc(stamp: float) -> str:
+    if not stamp:
+        return ""
+    try:
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(stamp))
+    except (OSError, OverflowError, ValueError):
+        return ""
+
+
 def _clean_message(item: Dict[str, Any]) -> Dict[str, Any]:
     """One history row reduced to what a reader needs."""
     ts = item.get("ts")
@@ -64,9 +73,7 @@ def _clean_message(item: Dict[str, Any]) -> Dict[str, Any]:
     row: Dict[str, Any] = {
         "id": str(item.get("id") or ""),
         "ts": stamp,
-        "time": (
-            time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(stamp)) if stamp else ""
-        ),
+        "time": _format_utc(stamp),
         "kind": str(item.get("kind") or "text"),
         "channel": str(item.get("chan") or ""),
         "sender": str(item.get("sender") or ""),
@@ -125,7 +132,7 @@ def build_export(
         "format": EXPORT_FORMAT,
         "version": EXPORT_VERSION,
         "exported_at": stamp,
-        "exported_time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(stamp)),
+        "exported_time": _format_utc(stamp),
         "room": {
             "id": str(room.get("id") or ""),
             "name": str(room.get("name") or ""),
@@ -231,6 +238,8 @@ def read_fijson(path: Path | str, password: str) -> Dict[str, Any]:
         salt = base64.b64decode(str(envelope.get("salt") or ""), validate=True)
         blob = base64.b64decode(str(envelope.get("data") or ""), validate=True)
     except (TypeError, ValueError) as exc:
+        if str(exc) in ("bad-version", "bad-kdf"):
+            raise
         raise ValueError("bad-envelope") from exc
     header = _header(n, r, p, salt)
     key = _derive(str(password or ""), salt, n, r, p)
@@ -282,7 +291,7 @@ def format_message(
         except (TypeError, ValueError):
             value = 0.0
         if value:
-            stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(value))
+            stamp = _format_utc(value)
     channel = str(item.get("channel") or "")
     sender = str(item.get("sender") or "?")
     body = str(item.get("body") or "")
@@ -290,7 +299,8 @@ def format_message(
     if isinstance(notice, dict) and notice:
         key = str(notice.get("key") or "")
         args: Dict[str, Any] = {}
-        for name, value in (notice.get("args") or {}).items():
+        raw_args = notice.get("args")
+        for name, value in (raw_args if isinstance(raw_args, dict) else {}).items():
             name = str(name)
             if name.endswith("_key") and translate is not None:
                 args[name[:-4]] = translate(str(value))

@@ -211,18 +211,32 @@ class MicrophoneAudioTrack(MediaStreamTrack):  # type: ignore[misc]
         active = not self.muted and self._vad.is_speech(indata.tobytes(), self.sample_rate)
         if active != self._speaking:
             self._speaking = active
-            if self._on_activity:
-                self._loop.call_soon_threadsafe(self._on_activity, active)
+            if self._on_activity and not self._loop.is_closed():
+                try:
+                    self._loop.call_soon_threadsafe(self._on_activity, active)
+                except RuntimeError:
+                    pass
         now = time.monotonic()
-        if self._on_level and now - self._last_level_at >= 0.12:
+        if self._on_level and now - self._last_level_at >= 0.12 and not self._loop.is_closed():
             self._last_level_at = now
-            self._loop.call_soon_threadsafe(self._on_level, level, active)
-        self._loop.call_soon_threadsafe(self._push, indata.copy())
+            try:
+                self._loop.call_soon_threadsafe(self._on_level, level, active)
+            except RuntimeError:
+                pass
+        if not self._loop.is_closed():
+            try:
+                self._loop.call_soon_threadsafe(self._push, indata.copy())
+            except RuntimeError:
+                pass
 
     async def recv(self):
         assert np is not None
         assert AudioFrame is not None
+        if self.readyState == "ended":
+            raise MediaStreamError
         data = await self._queue.get()
+        if data is None or self.readyState == "ended":
+            raise MediaStreamError
         if self.muted:
             data = np.zeros_like(data)
         elif self._fx_enabled:
@@ -232,13 +246,15 @@ class MicrophoneAudioTrack(MediaStreamTrack):  # type: ignore[misc]
                 self._fx = VoiceModifier(sample_rate=self.sample_rate, pitch=DEFAULT_PITCH)
                 self._fx.set_sample_rate(self.sample_rate)
             data = self._fx.process(data)
-        # PyAV expects audio as (channels, samples) for packed s16 mono.
-        samples = np.ascontiguousarray(data.reshape(-1, self.channels).T)
+        # PyAV expects packed s16 audio as shape (1, samples * channels).
+        arr = data.reshape(-1, self.channels)
+        n_samples = arr.shape[0]
+        samples = np.ascontiguousarray(arr).reshape(1, -1)
         frame = AudioFrame.from_ndarray(samples, format="s16", layout="mono" if self.channels == 1 else "stereo")
         frame.sample_rate = self.sample_rate
         frame.pts = self._pts
         frame.time_base = Fraction(1, self.sample_rate)
-        self._pts += samples.shape[1]
+        self._pts += n_samples
         return frame
 
     def set_voice_effect(self, enabled: bool) -> None:
@@ -265,6 +281,12 @@ class MicrophoneAudioTrack(MediaStreamTrack):  # type: ignore[misc]
             self._stream.close()
         except Exception:
             pass
+        if not self._loop.is_closed():
+            try:
+                self._loop.call_soon_threadsafe(self._push, None)
+            except RuntimeError:
+                pass
+        super().stop()
 
 
 class SharedMicrophone:
@@ -392,7 +414,7 @@ class RemoteAudioPlayer:
         if channels > 1:
             attempts.append((sample_rate, 1))
         try:
-            default_rate = int(sd.query_devices(None, "output")["default_samplerate"])
+            default_rate = int(sd.query_devices(device, "output")["default_samplerate"])
         except Exception:
             default_rate = 0
         if default_rate and default_rate != sample_rate:

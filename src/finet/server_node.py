@@ -234,7 +234,10 @@ async def serve(args: argparse.Namespace) -> int:
     account = load_or_create_identity(data_dir, args.name)
     account.nat_enabled = not args.no_nat
 
-    node = FinetNode(account, port=max(0, int(args.port)))
+    port = int(args.port)
+    if not (0 <= port <= 65535):
+        raise ValueError(f"Port out of range: {port}")
+    node = FinetNode(account, port=port)
     node.dedicated = True
     node.server_name = args.name
     node.relay_service.max_clients = max(1, int(args.max_clients))
@@ -243,20 +246,20 @@ async def serve(args: argparse.Namespace) -> int:
     _install_stop_handler(stop)
     started = time.time()
 
-    await node.start()
-    if node_has_rendezvous(node):
-        discovery = f"DHT state: {node.network_status()['dht'].get('state', '?')}"
-    else:
-        discovery = "DHT unavailable"
-    print(
-        f"Fi.Net server '{args.name}' is listening on port {node.port} "
-        f"({discovery})",
-        flush=True,
-    )
-    logger.info("Server identity %s", account.nid)
-    logger.info("Relay capacity: %d clients", node.relay_service.max_clients)
-
     try:
+        await node.start()
+        if node_has_rendezvous(node):
+            discovery = f"DHT state: {node.network_status()['dht'].get('state', '?')}"
+        else:
+            discovery = "DHT unavailable"
+        print(
+            f"Fi.Net server '{args.name}' is listening on port {node.port} "
+            f"({discovery})",
+            flush=True,
+        )
+        logger.info("Server identity %s", account.nid)
+        logger.info("Relay capacity: %d clients", node.relay_service.max_clients)
+
         while not stop.is_set():
             try:
                 await asyncio.wait_for(stop.wait(), timeout=max(1.0, args.status_interval))

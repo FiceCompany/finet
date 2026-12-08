@@ -150,7 +150,7 @@ if [ "$OS" = "Darwin" ]; then
       --macos-create-app-bundle
       --macos-app-name="Fi.Net"
       --macos-signed-app-name=com.ficecompany.finet
-      --macos-app-version=1.3.1
+      --macos-app-version=1.4.0
       --macos-app-protected-resource="NSMicrophoneUsageDescription:Fi.Net records voice messages and calls."
       --macos-app-protected-resource="NSCameraUsageDescription:Fi.Net uses the camera for video calls."
     )
@@ -278,15 +278,15 @@ rm -rf "$DIST"/{users,files,temp,data,sounds,banwords,icons}
 rm -f "$DIST/finet.log" "$DIST/finet-crash.log" "$DIST/finet-integrity.log" "$DIST/.finet-instance.lock"
 
 if [ "$OS" = "Linux" ]; then
-  tar -C "$OUT" -czf "FiNet-1.3.1-linux-$(uname -m).tar.gz" FiNet.dist
+  tar -C "$OUT" -czf "FiNet-1.4.0-linux-$(uname -m).tar.gz" FiNet.dist
   echo "DONE: $BIN"
 else
   ARCH="$(uname -m)"
   if [ "$MODE" = "app" ]; then
-    ditto -c -k --sequesterRsrc --keepParent "$OUT/FiNet.app" "FiNet-1.3.1-macos-$ARCH.app.zip"
+    ditto -c -k --sequesterRsrc --keepParent "$OUT/FiNet.app" "FiNet-1.4.0-macos-$ARCH.app.zip"
     echo "DONE: $OUT/FiNet.app"
   else
-    ditto -c -k --sequesterRsrc --keepParent "$OUT/FiNet.dist" "FiNet-1.3.1-macos-$ARCH.zip"
+    ditto -c -k --sequesterRsrc --keepParent "$OUT/FiNet.dist" "FiNet-1.4.0-macos-$ARCH.zip"
     echo "DONE: $BIN"
   fi
 fi

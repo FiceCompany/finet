@@ -167,7 +167,7 @@ def open_wire(key: bytes, blob: bytes, aad: bytes = b"") -> Optional[bytes]:
     """Decrypt ``nonce || ciphertext || tag`` produced by :func:`seal_random`."""
     if not AVAILABLE or not key or not isinstance(blob, (bytes, bytearray)):
         return None
-    if len(blob) <= NONCE_LEN + TAG_LEN:
+    if len(blob) < NONCE_LEN + TAG_LEN:
         return None
     return open_sealed(key, bytes(blob[:NONCE_LEN]), bytes(blob[NONCE_LEN:]), aad)
 

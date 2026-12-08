@@ -1,8 +1,8 @@
-# Fi.Net Kennet (Module 3) 1.3.1
+# Fi.Net Kennet (Module 3) 1.4.0
 
 [Русский](README.md) · **English**
 
-[![Version](https://img.shields.io/badge/version-1.3.1-blue.svg)](../../releases/latest)
+[![Version](https://img.shields.io/badge/version-1.4.0-blue.svg)](../../releases/latest)
 [![License](https://img.shields.io/badge/license-Source--Available-orange.svg)](LICENSE.en.md)
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey.svg)](#download-and-run)
 
@@ -17,18 +17,18 @@ and libraries are not required — everything is bundled.
 
 ### Windows
 
-1. Download `FiNet-1.3.1-FSS-win64.zip` and extract the **whole** `FiNet.dist`
+1. Download `FiNet-1.4.0-FSS-win64.zip` and extract the **whole** `FiNet.dist`
    folder.
 2. Run `FiNet.exe` from that folder.
 3. If SmartScreen appears, click “More info” → “Run anyway”.
 
 ### Linux (x86_64)
 
-1. Download `FiNet-1.3.1-linux-x86_64.tar.gz`.
+1. Download `FiNet-1.4.0-linux-x86_64.tar.gz`.
 2. Extract and run:
 
    ```bash
-   tar -xzf FiNet-1.3.1-linux-x86_64.tar.gz
+   tar -xzf FiNet-1.4.0-linux-x86_64.tar.gz
    ./FiNet.dist/FiNet
    ```
 
@@ -53,8 +53,8 @@ sudo apt install -y libportaudio2 libpulse0 libasound2t64 libegl1 libgl1 \
 ### macOS
 
 1. Download the archive for your architecture:
-   - `FiNet-1.3.1-macos-arm64.app.zip` — Apple Silicon (M1–M4), macOS 11+;
-   - `FiNet-1.3.1-macos-x86_64.app.zip` — Intel, macOS 10.13+.
+   - `FiNet-1.4.0-macos-arm64.app.zip` — Apple Silicon (M1–M4), macOS 11+;
+   - `FiNet-1.4.0-macos-x86_64.app.zip` — Intel, macOS 10.13+.
 2. Extract the archive and move `FiNet.app` to Applications (or run it from
    the extracted folder).
 3. First launch: right-click `FiNet.app` → “Open” → “Open”. The build is

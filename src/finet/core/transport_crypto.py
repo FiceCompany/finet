@@ -329,7 +329,7 @@ def open_envelope(key: bytes, blob: str, aad: bytes = b"") -> Optional[bytes]:
         return None
     if raw[0] == cryptosuite.TAG_SUITE:
         # Fi.Net suite: tag || nonce(24) || ct||tag
-        if len(raw) <= 1 + cryptosuite.NONCE_LEN + cryptosuite.TAG_LEN:
+        if len(raw) < 1 + cryptosuite.NONCE_LEN + cryptosuite.TAG_LEN:
             return None
         nonce = raw[1 : 1 + cryptosuite.NONCE_LEN]
         return cryptosuite.open_sealed(key, nonce, raw[1 + cryptosuite.NONCE_LEN :], aad)

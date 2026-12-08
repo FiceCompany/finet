@@ -243,12 +243,14 @@ class ProfileDialog(QDialog):
             form.addRow(T("gender"), QLabel(gender_text(gender)))
 
         status = clean_status(profile.get("status")) or T("profile_not_set")
-        status_label = QLabel(html.escape(status))
+        status_label = QLabel(status)
+        status_label.setTextFormat(Qt.TextFormat.PlainText)
         status_label.setWordWrap(True)
         form.addRow(T("profile_status"), status_label)
 
         description = clean_description(profile.get("description")) or T("profile_not_set")
-        desc_label = QLabel(html.escape(description))
+        desc_label = QLabel(description)
+        desc_label.setTextFormat(Qt.TextFormat.PlainText)
         desc_label.setWordWrap(True)
         form.addRow(T("profile_description"), desc_label)
 

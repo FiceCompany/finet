@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import ipaddress
 import base64
 import logging
@@ -382,7 +383,7 @@ class ServerService:
             return False
         ipv6 = str(srv.get("ipv6") or "")
         ipv4 = str(srv.get("ipv4") or "")
-        port = 0
+        port = int(srv.get("port") or 0)
         try:
             # The FMS code carries the host's addresses and port; the stored
             # server record may never have been filled in (join_code-only join).
@@ -390,7 +391,7 @@ class ServerService:
                 str(srv.get("join_code") or "")
             )
             ipv6, ipv4 = ipv6 or str(p_ipv6 or ""), ipv4 or str(p_ipv4 or "")
-            port = int(p_port or 0)
+            port = int(p_port or port)
         except Exception:
             host_peer = str(srv.get("host_peer") or "")
         else:
@@ -406,6 +407,7 @@ class ServerService:
             {
                 "server_id": sid,
                 "room_key": srv.get("room_key"),
+                "field": bool(srv.get("field")),
                 "profile": self.account.public_profile(include_media=True),
             },
         )
@@ -631,8 +633,20 @@ class ServerService:
         srv = self.active.get(server_id) or {}
         who = str(payload.get("sender") or "peer")
         room = str(srv.get("name") or server_id)
+        source = "fields" if srv.get("field") else "servers"
         try:
-            self.notifier(f"{who} · {room}", body)
+            try:
+                sig = inspect.signature(self.notifier)
+                params = list(sig.parameters.values())
+                takes_source = len(params) >= 3 or any(
+                    p.kind == inspect.Parameter.VAR_POSITIONAL for p in params
+                )
+            except (TypeError, ValueError):
+                takes_source = False
+            if takes_source:
+                self.notifier(f"{who} · {room}", body, source)  # type: ignore[misc]
+            else:
+                self.notifier(f"{who} · {room}", body)
         except Exception:
             logger.debug("room notification failed", exc_info=True)
 
@@ -777,7 +791,16 @@ class ServerService:
                     att_local["data_b64"] = base64.b64encode(raw_bytes).decode("ascii")
                 payload["attachment"] = att_local
                 payload["kind"] = "attachment" if not text else "text_with_attachment"
-                self._submit_chunks(sid, srv, text, att, raw_bytes, msg_id=payload["id"], ts=payload["ts"])
+                self._submit_chunks(
+                    sid,
+                    srv,
+                    text,
+                    att,
+                    raw_bytes,
+                    msg_id=payload["id"],
+                    ts=payload["ts"],
+                    channel=str(payload.get("chan") or ""),
+                )
                 self._append_history_once(sid, payload)
                 return payload
             if raw_bytes is not None:
@@ -805,6 +828,7 @@ class ServerService:
         raw_bytes: bytes,
         msg_id: str = "",
         ts: float = 0.0,
+        channel: str = "",
     ) -> None:
         """Hand a chunked upload to the network thread as a stream command.
 
@@ -842,6 +866,8 @@ class ServerService:
             "id": msg_id or str(uuid.uuid4()),
             "ts": ts or time.time(),
         }
+        if channel:
+            meta["chan"] = channel
 
         def chunk_factory(index: int, chunk: bytes):
             cpayload = dict(meta)

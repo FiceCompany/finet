@@ -106,7 +106,7 @@ def firewall_rule_active(port: int) -> bool:
         f"$rules=Get-NetFirewallRule -DisplayName '{name}';"
         f"foreach($x in $rules){{"
         f" if($x.Enabled -ne 'True' -or $x.Action -ne 'Allow' -or $x.Direction -ne 'Inbound'){{continue}}"
-        f" $ports=(Get-NetFirewallPortFilter -InputObject $x).LocalPort;"
+        f" $ports=(Get-NetFirewallPortFilter -AssociatedNetFirewallRule $x).LocalPort;"
         f" if(@($ports) -notcontains {int(port)}){{continue}}"
         f" $prof=[string]$x.Profile;"
         f" if($prof -match 'Any'){{exit 0}}"
@@ -1225,6 +1225,9 @@ class WebShare:
                     except Exception:  # noqa: BLE001 - a hint cannot break a share
                         logger.debug("drop wan: on_fail hook failed", exc_info=True)
                 return
+            if self._server is None:
+                natmap.unmap_port(mapping)
+                return
             self._wan = mapping
             self._wan_base = f"https://{mapping[2]}:{mapping[3]}"
             on_ready(self._wan_base)
@@ -1366,6 +1369,6 @@ class WebShare:
 
     def _spawn_delivery(self, drop_id: str) -> None:
         try:
-            asyncio.create_task(self.manager._web_delivered(drop_id))
+            self.manager._spawn(self.manager._web_delivered(drop_id))
         except RuntimeError:
             logger.debug("drop web: delivery task could not start")

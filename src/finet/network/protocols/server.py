@@ -245,7 +245,11 @@ def ensure_field_channels(cfg: Dict[str, Any]) -> Dict[str, Any]:
     """
     channels = channels_of(cfg)
     if not any(c["id"] == ACTIONS_CHANNEL for c in channels):
-        channels.append({"id": ACTIONS_CHANNEL, "kind": "text", "name": "#Actions"})
+        actions = {"id": ACTIONS_CHANNEL, "kind": "text", "name": "#Actions"}
+        if len(channels) >= CHANNEL_LIMIT:
+            channels = channels[: CHANNEL_LIMIT - 1] + [actions]
+        else:
+            channels.append(actions)
     cfg["channels"] = channels[:CHANNEL_LIMIT]
     cfg.setdefault("actions_enabled", True)
     cfg.setdefault("actions_admin_only", False)

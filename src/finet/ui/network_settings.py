@@ -10,19 +10,25 @@ button so the choice never becomes a one-way door.
 from __future__ import annotations
 
 import logging
+import platform
 import re
+import socket
 import time
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtGui import QFontDatabase
 from PyQt6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
+    QDialog,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QListWidget,
+    QPlainTextEdit,
     QPushButton,
     QScrollArea,
     QStackedWidget,
@@ -39,6 +45,7 @@ from finet.core.config import (
     DEFAULT_TRANSPORT_MODE,
     DHT_NETWORK_CUSTOM,
     DHT_NETWORK_MAINLINE,
+    lan_udp_port,
     TRANSPORT_AUTO,
     TRANSPORT_BOOTSTRAP,
     TRANSPORT_CONNECTIONS,
@@ -48,8 +55,147 @@ from finet.core.config import (
 from finet.network.relay import ROLE_DIRECT, ROLE_RELAYED
 from finet.ui.i18n import T
 from finet.ui.unsaved import UnsavedBar
+from finet.version import PRODUCT
 
 logger = logging.getLogger("finet.ui.network_settings")
+
+
+def _local_ipv4_addresses() -> list[str]:
+    ips: list[str] = []
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            addr = str(info[4][0] or "").strip()
+            if addr and not addr.startswith("127.") and addr not in ips:
+                ips.append(addr)
+    except OSError:
+        pass
+    return ips
+
+
+def build_network_diagnostics_report(snapshot: dict | None, account=None) -> str:
+    """Format a plain-text connection diagnostics report from the live snapshot."""
+    snap = dict(snapshot or {})
+    dht = dict(snap.get("dht") or {})
+    nat = dict(snap.get("nat") or {})
+    relay = dict(snap.get("relay") or {})
+    boot = dict(snap.get("bootstrap") or {})
+    own = dict(snap.get("own_server") or {})
+    yn = lambda val: T("net_diag_yes") if val else T("net_diag_no")
+
+    mode = str(snap.get("mode") or getattr(account, "transport_mode", "") or "—")
+    scopes = ", ".join(snap.get("scopes") or []) or "—"
+    methods = ", ".join(snap.get("network_methods") or []) or "—"
+    port = snap.get("port") or getattr(account, "port", 0) or "—"
+    fw_text = T("net_diag_fw_ok") if snap.get("fw_ok", True) else T("net_diag_fw_blocked")
+    local_ips = ", ".join(_local_ipv4_addresses()) or "—"
+    public_ip = str(nat.get("external_ip") or snap.get("public_ip") or "—")
+    ext_port = nat.get("external_port") or "—"
+    nat_state = str(nat.get("state") or "—")
+    nat_method = str(nat.get("method") or "—")
+
+    lines = [
+        f"=== {T('net_diag_title')} ===",
+        f"{T('net_diag_section_general')}: {PRODUCT} | {platform.system()} {platform.release()} | {time.strftime('%Y-%m-%d %H:%M:%S')}",
+        f"  Mode: {mode} | Multi-network: {yn(snap.get('multi_network'))}",
+        f"  Methods: {methods} | Scopes: {scopes}",
+        "",
+        f"{T('net_diag_section_ports')}:",
+        f"  TCP listen: {port} | UDP LAN discovery: {lan_udp_port()}",
+        f"  Windows Firewall: {fw_text}",
+        f"  {T('net_diag_local_ips')}: {local_ips}",
+        "",
+        f"{T('net_diag_section_nat')}:",
+        f"  State: {nat_state} ({nat_method}) | Public IP: {public_ip} | External port: {ext_port}",
+        "",
+        f"{T('net_diag_section_dht')}:",
+        f"  Network: {dht.get('network', '—')} | State: {dht.get('state', '—')} | Seeds: {dht.get('seeds', 0)}",
+        f"  Responding DHT nodes: {dht.get('responding_nodes', 0)} | Fi.Net peers/addrs: {snap.get('finet_nodes', 0)} / {snap.get('finet_addresses', dht.get('finet_peers', 0))}",
+        f"  Packets sent/recv: {dht.get('packets_sent', 0)} / {dht.get('packets_received', 0)} | Lookups: {dht.get('lookups', 0)}",
+    ]
+    if dht.get("last_error"):
+        lines.append(f"  Last DHT error: {dht.get('last_error')}")
+
+    lines.extend([
+        "",
+        f"{T('net_diag_section_relay')}:",
+        f"  Role: {relay.get('role', '—')} | Relay enabled: {yn(relay.get('enabled', True))}",
+        f"  Connected relay nID: {relay.get('relay_nid') or '—'} | Relay active: {yn(relay.get('relay_connected'))}",
+        f"  Clients: {relay.get('clients', 0)}/{relay.get('capacity', 0)} | Forwarded/Delivered/Failed: {relay.get('forwarded', 0)}/{relay.get('delivered', 0)}/{relay.get('failed', 0)}",
+        "",
+        f"{T('net_diag_section_peers')}:",
+        f"  Live peers: {snap.get('peers', 0)} (in: {snap.get('peers_inbound', 0)}, out: {snap.get('peers_outbound', 0)})",
+        f"  Encrypted TCP peers: {snap.get('peers_encrypted', 0)} | UDP encrypted sessions: {snap.get('udp_encrypted', 0)}",
+    ])
+
+    boot_addrs = boot.get("addresses") or []
+    if boot_addrs or boot.get("enabled"):
+        lines.append(
+            f"  Bootstrap: enabled={yn(boot.get('enabled'))}, connected={boot.get('connected', 0)}/{len(boot_addrs)}, state={boot.get('state', '—')}"
+        )
+    if own.get("address") or own.get("state"):
+        lines.append(
+            f"  Own Server: state={own.get('state', '—')}, address={own.get('address') or '—'}, relay={yn(own.get('relay'))}"
+        )
+    return "\n".join(lines)
+
+
+class NetworkDiagnosticsDialog(QDialog):
+    """Modal/floating diagnostic summary with one-click copy."""
+
+    def __init__(self, snapshot: dict | None = None, account=None, on_refresh=None, parent=None):
+        super().__init__(parent)
+        self._account = account
+        self._on_refresh = on_refresh
+        self._snapshot: dict = dict(snapshot or {})
+        self.setWindowTitle(T("net_diag_title"))
+        self.resize(560, 440)
+
+        layout = QVBoxLayout(self)
+        self.report_view = QPlainTextEdit()
+        self.report_view.setReadOnly(True)
+        self.report_view.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
+        layout.addWidget(self.report_view, 1)
+
+        footer = QHBoxLayout()
+        self.copied_label = QLabel("")
+        self.copied_label.setStyleSheet("color: #4ade80;")
+        self.btn_refresh = QPushButton(T("refresh"))
+        self.btn_refresh.clicked.connect(self._handle_refresh)
+        self.btn_copy = QPushButton(T("net_diag_copy"))
+        self.btn_copy.clicked.connect(self._copy_report)
+        self.btn_close = QPushButton(T("close"))
+        self.btn_close.clicked.connect(self.accept)
+        footer.addWidget(self.copied_label, 1)
+        footer.addWidget(self.btn_refresh)
+        footer.addWidget(self.btn_copy)
+        footer.addWidget(self.btn_close)
+        layout.addLayout(footer)
+        self.set_snapshot(self._snapshot)
+
+    def set_snapshot(self, snapshot: dict | None) -> None:
+        self._snapshot = dict(snapshot or {})
+        self.report_view.setPlainText(
+            build_network_diagnostics_report(self._snapshot, self._account)
+        )
+
+    def _handle_refresh(self) -> None:
+        if callable(self._on_refresh):
+            self._on_refresh()
+        self.set_snapshot(self._snapshot)
+
+    def _copy_report(self) -> None:
+        app = QApplication.instance()
+        if app is not None:
+            app.clipboard().setText(self.report_view.toPlainText())
+        self.copied_label.setText(T("net_diag_copied"))
+        QTimer.singleShot(2500, lambda: self.copied_label.clear())
+
+    def retranslate(self) -> None:
+        self.setWindowTitle(T("net_diag_title"))
+        self.btn_refresh.setText(T("refresh"))
+        self.btn_copy.setText(T("net_diag_copy"))
+        self.btn_close.setText(T("close"))
+        self.set_snapshot(self._snapshot)
 
 
 class NetworkSettingsTab(QWidget):
@@ -91,6 +237,7 @@ class NetworkSettingsTab(QWidget):
         #: disabled instead of inviting a second prompt, but a denied prompt
         #: must give the button back instead of leaving it dead forever.
         self._fw_pending_until = 0.0
+        self._diag_dialog: NetworkDiagnosticsDialog | None = None
 
         mode = str(getattr(account, "transport_mode", "") or DEFAULT_TRANSPORT_MODE).lower()
         self._mode = mode if mode in (
@@ -110,6 +257,10 @@ class NetworkSettingsTab(QWidget):
         self.refresh_button.setToolTip(T("refresh_hint"))
         self.refresh_button.clicked.connect(self._on_refresh)
         header.addWidget(self.refresh_button)
+        self.diag_button = QPushButton(T("net_diag_btn"))
+        self.diag_button.setToolTip(T("net_diag_hint"))
+        self.diag_button.clicked.connect(self._open_diagnostics)
+        header.addWidget(self.diag_button)
         self.switch_button = QPushButton(T("net_switch"))
         self.switch_button.clicked.connect(self.show_chooser)
         header.addWidget(self.switch_button)
@@ -749,6 +900,28 @@ class NetworkSettingsTab(QWidget):
         if self.on_refresh:
             self.on_refresh()
 
+    def _open_diagnostics(self) -> None:
+        if self._diag_dialog is None:
+            dlg = NetworkDiagnosticsDialog(
+                self._last_snapshot,
+                account=self.account,
+                on_refresh=self._on_refresh,
+                parent=self,
+            )
+            dlg.finished.connect(self._on_diag_closed)
+            self._diag_dialog = dlg
+        else:
+            self._diag_dialog.set_snapshot(self._last_snapshot)
+        self._diag_dialog.show()
+        self._diag_dialog.raise_()
+        self._diag_dialog.activateWindow()
+
+    def _on_diag_closed(self, *_args) -> None:
+        dlg = self._diag_dialog
+        self._diag_dialog = None
+        if dlg is not None:
+            dlg.deleteLater()
+
     def _dht_router_list(self) -> list[str]:
         return [ln.strip() for ln in self.dht_routers.toPlainText().splitlines() if ln.strip()]
 
@@ -902,6 +1075,8 @@ class NetworkSettingsTab(QWidget):
         self._render_role(snapshot.get("relay") or {})
         self.peers_label.setText(str(snapshot.get("peers", 0)))
         self._render_own_server(snapshot.get("own_server") or {})
+        if self._diag_dialog is not None:
+            self._diag_dialog.set_snapshot(snapshot)
 
     def _render_auto(self, dht: dict) -> None:
         """Show the automatic router choice and every measured router."""
@@ -1010,7 +1185,11 @@ class NetworkSettingsTab(QWidget):
         self.title.setText(T("net_current_title"))
         self.refresh_button.setText(T("refresh"))
         self.refresh_button.setToolTip(T("refresh_hint"))
+        self.diag_button.setText(T("net_diag_btn"))
+        self.diag_button.setToolTip(T("net_diag_hint"))
         self.switch_button.setText(T("net_switch"))
+        if self._diag_dialog is not None:
+            self._diag_dialog.retranslate()
         self.choose_title.setText(T("net_choose_title"))
         self.choose_hint.setText(T("net_choose_hint"))
         for mode, key in (

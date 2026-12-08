@@ -30,9 +30,11 @@ import time
 import zipfile
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
+from urllib.parse import urlsplit
 
 from finet.network import netif, webshare
 from finet.network.protocols import drop as drop_proto
+from finet.network.relay import PROTOCOL_RELAY, RelayPeer
 
 logger = logging.getLogger("finet.drop")
 
@@ -306,12 +308,19 @@ class DropManager:
                 logger.debug("drop: automatic firewall allow failed", exc_info=True)
             if not ok:
                 return
-            for info in list(self._shared_info.values()):
-                if info.get("url") and not info.get("fw_ok"):
-                    info["fw_ok"] = True
-                    emit = getattr(self, "_emit_shared", None)
-                    if emit is not None:
-                        emit(dict(info))
+            def _apply_fw() -> None:
+                for info in list(self._shared_info.values()):
+                    if info.get("url") and not info.get("fw_ok"):
+                        info["fw_ok"] = True
+                        emit = getattr(self, "_emit_shared", None)
+                        if emit is not None:
+                            emit(dict(info))
+
+            loop = getattr(self, "_loop", None)
+            if loop is not None and not loop.is_closed():
+                loop.call_soon_threadsafe(_apply_fw)
+            else:
+                _apply_fw()
         finally:
             # Leaving the finished thread in the latch meant the automatic
             # prompt ran once per process: every later share, and every retry
@@ -341,6 +350,7 @@ class DropManager:
         for out in list(self.outgoing.values()):
             self._cleanup_temp(out)
         self.outgoing.clear()
+        self._out_locks.clear()
         if self._expiry_task:
             self._expiry_task.cancel()
             self._expiry_task = None
@@ -393,6 +403,8 @@ class DropManager:
         total: int,
         state: str,
         message: str = "",
+        transport: str = "",
+        speed_bps: float = 0.0,
     ) -> None:
         self._emit(
             self._on_progress,
@@ -405,6 +417,8 @@ class DropManager:
                 "total": int(total),
                 "state": state,
                 "message": message,
+                "transport": str(transport or ""),
+                "speed_bps": float(speed_bps or 0.0),
             },
         )
 
@@ -497,6 +511,168 @@ class DropManager:
             text=str(text),
         )
 
+    def _classify_transport(self, peer_id: str) -> str:
+        if peer_id in (_LOCAL_SENDER, _LOCAL_RECEIVER):
+            return "local"
+        if str(peer_id or "").startswith("relay:"):
+            return "relay"
+        peers = getattr(self.node, "peers", None) or {}
+        peer = peers.get(peer_id)
+        if peer is None:
+            for candidate in peers.values():
+                if str(getattr(candidate, "peer_id", "")) == str(peer_id):
+                    peer = candidate
+                    break
+        if peer is None:
+            return "p2p"
+        if isinstance(peer, RelayPeer) or getattr(peer, "mode", "") == "relay":
+            return "relay"
+        host = str(getattr(peer, "host", "") or "").strip()
+        if not host:
+            writer = getattr(peer, "writer", None)
+            if writer is not None:
+                try:
+                    info = writer.get_extra_info("peername")
+                    if isinstance(info, (tuple, list)) and info:
+                        host = str(info[0] or "")
+                except Exception:
+                    host = ""
+        if host and self._endpoint_rank([host, 0]) in (0, 1):
+            return "lan"
+        return "p2p"
+
+    @staticmethod
+    def _update_speed(state: Dict[str, Any], transferred: int) -> float:
+        now = time.monotonic()
+        last_ts = float(state.get("speed_last_ts") or now)
+        last_bytes = int(state.get("speed_last_bytes") or 0)
+        dt = now - last_ts
+        if dt >= 0.25 and transferred >= last_bytes:
+            inst = (transferred - last_bytes) / dt
+            prev = float(state.get("speed_bps") or 0.0)
+            speed = (0.4 * inst + 0.6 * prev) if prev > 0.0 else inst
+            state["speed_bps"] = speed
+            state["speed_last_ts"] = now
+            state["speed_last_bytes"] = transferred
+        elif "speed_last_ts" not in state:
+            state["speed_last_ts"] = now
+            state["speed_last_bytes"] = transferred
+        return float(state.get("speed_bps") or 0.0)
+
+    def _relay_hint(self) -> Tuple[str, List[List[Any]]]:
+        """Our active relay nID and dialable TCP endpoints for WAN drop codes."""
+        node = self.node
+        relay_nid = str(getattr(node, "relay_nid", "") or "")
+        raw_addrs: List[Tuple[str, int]] = []
+
+        def add_pair(host: Any, port: Any) -> None:
+            h = str(host or "").strip()
+            try:
+                p = int(port or 0)
+            except (TypeError, ValueError):
+                p = 0
+            if h and 1 <= p <= 65535:
+                pair = (h, p)
+                if pair not in raw_addrs:
+                    raw_addrs.append(pair)
+
+        def add_addr_str(addr: Any) -> None:
+            text = str(addr or "").strip()
+            if not text:
+                return
+            parser = getattr(node, "_parse_tcp_addr", None)
+            if callable(parser):
+                try:
+                    h, p = parser(text)
+                    add_pair(h, p)
+                    return
+                except Exception:
+                    pass
+            cleaned = text.replace("tcp://", "").strip()
+            if cleaned.startswith("[") and "]" in cleaned:
+                h, _, tail = cleaned[1:].partition("]")
+                add_pair(h, tail.lstrip(":"))
+            elif ":" in cleaned:
+                h, _, p = cleaned.rpartition(":")
+                add_pair(h, p)
+
+        relay_conn = getattr(node, "_relay_conn", None)
+        if relay_conn is not None and getattr(relay_conn, "alive", True):
+            port = getattr(relay_conn, "listen_port", 0) or getattr(relay_conn, "port", 0)
+            host = getattr(relay_conn, "host", "")
+            if (not host or not port) and getattr(relay_conn, "writer", None) is not None:
+                try:
+                    peername = relay_conn.writer.get_extra_info("peername")
+                    if isinstance(peername, (tuple, list)) and len(peername) >= 2:
+                        host = host or peername[0]
+                        port = port or peername[1]
+                except Exception:
+                    pass
+            add_pair(host, port)
+
+        dht = getattr(node, "dht", None)
+        if relay_nid and dht is not None and callable(getattr(dht, "get", None)):
+            try:
+                rec = dht.get(f"/finet/relay/{relay_nid}") or {}
+                for addr in rec.get("addrs") or []:
+                    add_addr_str(addr)
+            except Exception:
+                pass
+
+        own_server = str(getattr(node, "own_server", "") or "").strip()
+        if own_server:
+            add_addr_str(own_server)
+
+        # Put publicly routable relay addresses before private/loopback ones,
+        # while still keeping loopback/LAN hints for local relay tests.
+        ranked = sorted(
+            raw_addrs,
+            key=lambda pair: (0 if self._endpoint_rank(list(pair)) == 2 else 1, self._endpoint_rank(list(pair))),
+        )
+        return relay_nid, drop_proto.normalise_hosts([[h, p] for h, p in ranked])[:4]
+
+    def _rebuild_offer_code(self, offer: Dict[str, Any]) -> str:
+        return drop_proto.build_code(
+            offer["drop_id"],
+            offer["key"],
+            offer.get("hosts") or [],
+            offer["name"],
+            offer["kind"],
+            offer["size"],
+            offer["expires"],
+            nid=str(getattr(self.account, "nid", "") or ""),
+            web=str(offer.get("web_token") or ""),
+            web_port=int(offer.get("web_port") or 0),
+            cert_fp=str(getattr(self._web, "cert_fp", "") or "") if self._web else "",
+            digest=str(offer.get("hash") or ""),
+            relay_nid=str(offer.get("relay_nid") or ""),
+            relay_addrs=offer.get("relay_addrs") or [],
+        )
+
+    async def _ensure_sender_relay(self, drop_id: str) -> None:
+        ensure = getattr(self.node, "ensure_relay", None)
+        if not callable(ensure):
+            return
+        try:
+            ok = await ensure()
+        except Exception:
+            return
+        if not ok:
+            return
+        offer = self.outgoing.get(drop_id)
+        info = self._shared_info.get(drop_id)
+        if offer is None or offer.get("consumed") or info is None:
+            return
+        relay_nid, relay_addrs = self._relay_hint()
+        if not relay_nid and not relay_addrs:
+            return
+        offer["relay_nid"] = relay_nid
+        offer["relay_addrs"] = relay_addrs
+        code = self._rebuild_offer_code(offer)
+        info["code"] = code
+        info["link"] = drop_proto.make_link(code)
+        self._emit_shared(dict(info))
+
     def _register(
         self,
         *,
@@ -511,14 +687,17 @@ class DropManager:
     ) -> Optional[Dict[str, Any]]:
         if len(self.outgoing) >= self.MAX_OFFERS:
             self._emit_error("", "send", "drop_too_many", name)
+            self._cleanup_temp({"tmp_dir": tmp_dir})
             return None
         hosts = self._endpoints()
         if not hosts:
             self._emit_error("", "send", "drop_no_endpoints", name)
+            self._cleanup_temp({"tmp_dir": tmp_dir})
             return None
         drop_id = drop_proto.generate_drop_id()
         key = drop_proto.generate_drop_key()
         expires = time.time() + drop_proto.DROP_TTL
+        relay_nid, relay_addrs = self._relay_hint()
         offer = {
             "drop_id": drop_id,
             "key": key,
@@ -531,6 +710,10 @@ class DropManager:
             "tmp_dir": tmp_dir,
             "folder": folder,
             "text": text,
+            "hosts": hosts,
+            "relay_nid": relay_nid,
+            "relay_addrs": relay_addrs,
+            "web_port": 0,
             "recipient": "",
             "stream_id": "",
             "stream_task": None,
@@ -545,17 +728,12 @@ class DropManager:
             url = self._web.publish(offer, self._web_host())
         except Exception:
             logger.debug("drop: web share unavailable", exc_info=True)
+        offer["web_port"] = int(getattr(self._web, "web_port", 0) or 0) if self._web else 0
         # Built *after* the web publish so the code can carry the one-time web
-        # token, the pinned TLS fingerprint and the payload hash: a receiver
-        # then verifies the channel and the bytes instead of trusting either.
-        code = drop_proto.build_code(
-            drop_id, key, hosts, name, kind, size, expires,
-            nid=str(getattr(self.account, "nid", "") or ""),
-            web=str(offer.get("web_token") or ""),
-            web_port=int(getattr(self._web, "web_port", 0) or 0) if self._web else 0,
-            cert_fp=str(getattr(self._web, "cert_fp", "") or "") if self._web else "",
-            digest=str(digest),
-        )
+        # token, the pinned TLS fingerprint, the payload hash and our active
+        # relay hint: a receiver then verifies the channel and reaches us even
+        # across symmetric NATs.
+        code = self._rebuild_offer_code(offer)
         wan_url = ""
         if url and self._web is not None:
             wan_url = self._web.wan_url_for(str(offer.get("web_token") or ""))
@@ -581,10 +759,9 @@ class DropManager:
             "expires": expires,
             "hosts": len(hosts),
             "wan_url": wan_url,
-            # None while the router has not answered yet, False when it
-            # refused or no gateway speaks UPnP/NAT-PMP.  The UI turns the
-            # second case into "this link is LAN-only" instead of silence.
-            "wan_ok": None,
+            # True once mapped, None while the router has not answered yet,
+            # False when it refused or no gateway speaks UPnP/NAT-PMP.
+            "wan_ok": True if wan_url else None,
             # Windows blocks inbound connections to an unauthorised port, which
             # is the difference between "opens on this PC" and "opens on the
             # phone".  The UI shows a button when this is False.
@@ -611,6 +788,9 @@ class DropManager:
             # button.  It runs in a thread: a netsh call with elevation takes
             # seconds to a minute, and the network thread must not wait.
             self._auto_firewall()
+        is_reachable = getattr(self.node, "is_reachable", None)
+        if not relay_nid and callable(is_reachable) and not is_reachable():
+            self._spawn(self._ensure_sender_relay(drop_id))
         self._emit_progress(drop_id, "send", name, kind, 0, size, "ready")
         return info
 
@@ -635,6 +815,8 @@ class DropManager:
         try:
             numbers = [int(part) for part in parts]
         except ValueError:
+            return 3
+        if len(numbers) != 4:
             return 3
         if (
             numbers[0] == 10
@@ -796,12 +978,20 @@ class DropManager:
         except Exception:  # noqa: BLE001 - a refused prompt is not an error
             logger.debug("drop: allowing inbound connections failed", exc_info=True)
             ok = False
-        info = self._shared_info.get(drop_id)
-        if info is not None and ok:
-            info["fw_ok"] = True
-            emit = getattr(self, "_emit_shared", None)
-            if emit is not None:
-                emit(dict(info))
+        def _apply_fw() -> None:
+            info = self._shared_info.get(drop_id)
+            if info is not None and ok:
+                info["fw_ok"] = True
+                emit = getattr(self, "_emit_shared", None)
+                if emit is not None:
+                    emit(dict(info))
+
+        if ok:
+            loop = getattr(self, "_loop", None)
+            if loop is not None and not loop.is_closed():
+                loop.call_soon_threadsafe(_apply_fw)
+            else:
+                _apply_fw()
         return ok
 
     async def _probe_web_address(self, drop_id: str, url: str) -> None:
@@ -831,6 +1021,20 @@ class DropManager:
                 return
             info["wan_url"] = f"{base}/s/{token}"
             info["wan_ok"] = True
+            try:
+                parsed = urlsplit(base)
+                if parsed.hostname and parsed.port and offer is not None and not offer.get("consumed"):
+                    wan_pair = [str(parsed.hostname), int(parsed.port)]
+                    hosts = list(offer.get("hosts") or [])
+                    if wan_pair not in hosts:
+                        hosts.append(wan_pair)
+                    offer["hosts"] = hosts
+                    offer["web_port"] = int(parsed.port)
+                    code = self._rebuild_offer_code(offer)
+                    info["code"] = code
+                    info["link"] = drop_proto.make_link(code)
+            except Exception:
+                logger.debug("drop wan: code refresh failed", exc_info=True)
             self._emit_shared(dict(info))
 
         loop = self._loop
@@ -868,6 +1072,7 @@ class DropManager:
             offer["consumed"] = True
             await self._stop_stream(offer)
             self.outgoing.pop(drop_id, None)
+            self._out_locks.pop(drop_id, None)
             self._cleanup_temp(offer)
             self._web_revoke(drop_id, "used")
             self._emit_progress(
@@ -982,6 +1187,12 @@ class DropManager:
             "started": time.time(),
             "last_activity": time.time(),
             "last_emit": 0.0,
+            "transport": "",
+            "speed_bps": 0.0,
+            "speed_last_ts": time.monotonic(),
+            "speed_last_bytes": offset,
+            "relay_conn": None,
+            "relay_nid": str(record.get("relay_nid") or ""),
         }
         self.incoming[drop_id] = inc
         inc["worker"] = asyncio.create_task(self._incoming_worker(inc))
@@ -995,28 +1206,44 @@ class DropManager:
             # rather than dialling our own address, which the peer handshake
             # refuses.  The offer is still sealed, streamed and spent once.
             inc["peer_id"] = _LOCAL_SENDER
+            inc["transport"] = "local"
         else:
-            # Three ways to reach the sender, cheapest first:
-            #   1. a link that already exists (direct, DHT-dialled or relayed
-            #      through another node — this is what carries a drop between
-            #      two networks where neither side accepts inbound);
+            # Four ways to reach the sender, cheapest first:
+            #   1. a link that already exists (direct, DHT-dialled or relayed);
             #   2. the addresses baked into the code (LAN and public dial);
-            #   3. the mesh as the tracker: the request itself travels by nID
-            #      through DHT lookup and relays, like a torrent announce.
+            #   3. the sender's relay endpoint hinted inside the code;
+            #   4. the mesh as the tracker: send_to_nid via DHT lookup/relays.
             live = self._live_peer_for(sender_nid)
             if live:
                 inc["peer_id"] = live
+                inc["transport"] = self._classify_transport(live)
             else:
                 conn = await self._connect(record["hosts"])
+                if inc.get("closed"):
+                    return None
                 if conn is not None:
                     inc["peer_id"] = conn.peer_id
+                    inc["transport"] = self._classify_transport(conn.peer_id)
+                elif sender_nid and record.get("relay_addrs"):
+                    relay_conn = await self._connect(record["relay_addrs"])
+                    if inc.get("closed"):
+                        return None
+                    if relay_conn is not None:
+                        inc["relay_conn"] = relay_conn
+                    inc["peer_id"] = ""
+                    inc["transport"] = "relay"
                 elif sender_nid:
                     inc["peer_id"] = ""
+                    inc["transport"] = "relay"
                 else:
                     self._shutdown_incoming(inc, keep_part=True)
                     self._emit_error(drop_id, "receive", "drop_unreachable", name)
                     return None
+        if inc.get("closed"):
+            return None
         if not await self._request(inc, offset):
+            if inc.get("closed"):
+                return None
             if await self._web_fallback(inc, record):
                 return {
                     "drop_id": drop_id,
@@ -1054,7 +1281,14 @@ class DropManager:
             return None
         meta = inc["meta"]
         self._emit_progress(
-            drop_id, "receive", inc["name"], meta.get("kind") or kind, offset, inc["size"], "receiving"
+            drop_id,
+            "receive",
+            inc["name"],
+            meta.get("kind") or kind,
+            offset,
+            inc["size"],
+            "receiving",
+            transport=inc.get("transport", ""),
         )
         if inc["received"] >= inc["size"] and inc["size"] > 0:
             # A previous run already received every byte; only the confirmation
@@ -1088,9 +1322,11 @@ class DropManager:
         web_port = int(record.get("web_port") or 0)
         if not token or not 1 <= web_port <= 65535 or len(pin) != 64 or len(digest) != 64:
             return False
-        # A late mesh chunk or metadata packet must not write into the file
-        # while the pinned HTTP body is streaming into it.
         inc["web_streaming"] = True
+        inc["transport"] = "web"
+        inc["speed_bps"] = 0.0
+        inc["speed_last_ts"] = time.monotonic()
+        inc["speed_last_bytes"] = 0
         self._reset_part_sync(inc)
         for host, _node_port in drop_proto.normalise_hosts(record.get("hosts") or []):
             if not host or ":" in host:
@@ -1099,7 +1335,14 @@ class DropManager:
                 # refuse the connection just as instantly.
                 continue
             self._emit_progress(
-                inc["drop_id"], "receive", inc["name"], inc["kind"], 0, inc["size"], "connecting"
+                inc["drop_id"],
+                "receive",
+                inc["name"],
+                inc["kind"],
+                0,
+                inc["size"],
+                "connecting",
+                transport="web",
             )
             got = await asyncio.to_thread(
                 self._web_download_sync, inc, host, web_port, token, pin, digest
@@ -1129,9 +1372,17 @@ class DropManager:
             now = time.time()
             if now - float(inc.get("last_emit") or 0.0) > 0.5:
                 inc["last_emit"] = now
+                speed = self._update_speed(inc, received)
                 self._emit_progress(
-                    inc["drop_id"], "receive", inc["name"], inc["kind"],
-                    received, inc["size"], "receiving",
+                    inc["drop_id"],
+                    "receive",
+                    inc["name"],
+                    inc["kind"],
+                    received,
+                    inc["size"],
+                    "receiving",
+                    transport="web",
+                    speed_bps=speed,
                 )
 
         try:
@@ -1145,6 +1396,10 @@ class DropManager:
         if hasher.hexdigest() != digest or received != int(inc["size"]):
             logger.warning("drop web fallback payload mismatch from %s:%s", host, port)
             return 0
+        try:
+            inc["fh"].flush()
+        except Exception:
+            pass
         return received
 
     def _finalise_web(self, inc: Dict[str, Any]) -> None:
@@ -1156,6 +1411,14 @@ class DropManager:
         server that streamed the last byte), and the hash pin already proved
         the content — there is no peer here to confirm to.
         """
+        fh = inc.get("fh")
+        if fh is not None:
+            try:
+                fh.flush()
+                fh.close()
+            except Exception:
+                pass
+            inc["fh"] = None
         text = ""
         if inc["kind"] == "x":
             try:
@@ -1280,7 +1543,22 @@ class DropManager:
         try:
             if inc.get("peer_id"):
                 return await self._deliver(inc["peer_id"], packet)
-            # No connection yet: the packet itself travels the mesh by nID.
+            relay_conn = inc.get("relay_conn")
+            if relay_conn is not None and getattr(relay_conn, "alive", False) and inc.get("sender_nid"):
+                env = {
+                    "action": "relay",
+                    "protocol": PROTOCOL_RELAY,
+                    "payload": {
+                        "sub": "forward",
+                        "to": inc["sender_nid"],
+                        "from": str(getattr(self.account, "nid", "") or ""),
+                        "hops": 1,
+                        "packet": packet,
+                    },
+                }
+                if await relay_conn.send(env):
+                    return True
+            # No direct/hinted relay path worked: travel the mesh by nID.
             return bool(await self.node.send_to_nid(inc["sender_nid"], packet))
         except Exception:
             logger.debug("drop request send failed", exc_info=True)
@@ -1327,6 +1605,7 @@ class DropManager:
         # body is the proof; pin the connection it actually arrived on.
         if peer_id not in (_LOCAL_SENDER, _LOCAL_RECEIVER) and inc.get("peer_id") != peer_id:
             inc["peer_id"] = peer_id
+        inc["transport"] = self._classify_transport(inc.get("peer_id") or peer_id)
         try:
             size = int(meta.get("size") or 0)
         except (TypeError, ValueError):
@@ -1415,6 +1694,9 @@ class DropManager:
         now = time.monotonic()
         if now - float(inc.get("last_emit") or 0.0) > 0.2 or inc["received"] >= inc["size"]:
             inc["last_emit"] = now
+            speed = self._update_speed(inc, inc["received"])
+            if not inc.get("transport"):
+                inc["transport"] = self._classify_transport(inc.get("peer_id") or peer_id)
             self._emit_progress(
                 inc["drop_id"],
                 "receive",
@@ -1423,6 +1705,8 @@ class DropManager:
                 inc["received"],
                 inc["size"],
                 "receiving",
+                transport=inc.get("transport", ""),
+                speed_bps=speed,
             )
         if inc["received"] >= inc["size"] and inc["size"] > 0:
             await self._finish_file(inc)
@@ -1716,6 +2000,9 @@ class DropManager:
     async def _on_request(
         self, peer_id: str, drop_id: str, payload: Dict[str, Any]
     ) -> None:
+        if drop_id not in self.outgoing:
+            await self._deny(peer_id, drop_id, "", "drop_not_found")
+            return
         async with self._out_lock(drop_id):
             offer = self.outgoing.get(drop_id)
             if offer is None:
@@ -1801,10 +2088,19 @@ class DropManager:
         index = offset // drop_proto.CHUNK_BYTES
         sent = offset
         last_emit = 0.0
+        transport = self._classify_transport(peer_id)
+        min_interval = 0.0 if transport == "local" else (1.0 / 25.0 if transport == "relay" else 1.0 / 40.0)
+        speed_state: Dict[str, Any] = {
+            "speed_bps": 0.0,
+            "speed_last_ts": time.monotonic(),
+            "speed_last_bytes": offset,
+        }
+        chunks_sent = 0
         try:
             with open(offer["path"], "rb") as handle:
                 handle.seek(offset)
                 while sent < offer["size"]:
+                    t0 = time.monotonic()
                     data = handle.read(drop_proto.CHUNK_BYTES)
                     if not data:
                         break
@@ -1813,19 +2109,50 @@ class DropManager:
                     )
                     if not await self._deliver(peer_id, packet):
                         self._emit_progress(
-                            drop_id, "send", offer["name"], offer["kind"], sent, offer["size"], "paused"
+                            drop_id,
+                            "send",
+                            offer["name"],
+                            offer["kind"],
+                            sent,
+                            offer["size"],
+                            "paused",
+                            transport=transport,
                         )
                         return
                     sent += len(data)
                     index += 1
+                    chunks_sent += 1
                     now = time.monotonic()
                     if now - last_emit > 0.2 or sent >= offer["size"]:
                         last_emit = now
+                        speed = self._update_speed(speed_state, sent)
                         self._emit_progress(
-                            drop_id, "send", offer["name"], offer["kind"], sent, offer["size"], "sending"
+                            drop_id,
+                            "send",
+                            offer["name"],
+                            offer["kind"],
+                            sent,
+                            offer["size"],
+                            "sending",
+                            transport=transport,
+                            speed_bps=speed,
                         )
+                    # Pace sustained transfers after an initial 4 MiB burst so
+                    # large drops never hit peer packet-rate caps (60 pkt/s).
+                    if min_interval > 0.0 and chunks_sent > 16 and sent < offer["size"]:
+                        elapsed = time.monotonic() - t0
+                        if elapsed < min_interval:
+                            await asyncio.sleep(min_interval - elapsed)
             self._emit_progress(
-                drop_id, "send", offer["name"], offer["kind"], sent, offer["size"], "sent"
+                drop_id,
+                "send",
+                offer["name"],
+                offer["kind"],
+                sent,
+                offer["size"],
+                "sent",
+                transport=transport,
+                speed_bps=float(speed_state.get("speed_bps") or 0.0),
             )
         except asyncio.CancelledError:
             raise
@@ -1850,6 +2177,8 @@ class DropManager:
     async def _on_complete(
         self, peer_id: str, drop_id: str, payload: Dict[str, Any]
     ) -> None:
+        if drop_id not in self.outgoing:
+            return
         async with self._out_lock(drop_id):
             offer = self.outgoing.get(drop_id)
             if offer is None:
@@ -1871,6 +2200,7 @@ class DropManager:
             offer["consumed"] = True
             await self._stop_stream(offer)
             self.outgoing.pop(drop_id, None)
+            self._out_locks.pop(drop_id, None)
             self._cleanup_temp(offer)
             self._web_revoke(drop_id, "used")
             self._emit_progress(
@@ -1943,6 +2273,7 @@ class DropManager:
             ) is None:
                 return
             self.outgoing.pop(drop_id, None)
+            self._out_locks.pop(drop_id, None)
             await self._stop_stream(offer)
             self._cleanup_temp(offer)
             self._web_revoke(drop_id, "cancelled")
@@ -1968,6 +2299,7 @@ class DropManager:
             return
         if direction in ("", "send"):
             offer = self.outgoing.pop(drop_id, None)
+            self._out_locks.pop(drop_id, None)
             if offer is not None:
                 recipient = str(offer.get("recipient") or "")
                 await self._stop_stream(offer)
@@ -2013,6 +2345,7 @@ class DropManager:
                 if self._streaming(offer) or offer.get("web_streaming"):
                     continue
                 self.outgoing.pop(drop_id, None)
+                self._out_locks.pop(drop_id, None)
                 self._cleanup_temp(offer)
                 self._web_revoke(drop_id, "expired")
                 self._emit_progress(

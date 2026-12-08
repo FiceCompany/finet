@@ -940,7 +940,8 @@ class T2TService:
             return {"kind": "file_progress", "file_id": fid, "got": entry["expected"], "total": total}
         if offset != entry["expected"]:
             return fail("missing or out-of-order chunk")
-        with entry["part_path"].open("ab") as stream:
+        mode = "wb" if offset == 0 else "ab"
+        with entry["part_path"].open(mode) as stream:
             stream.write(data)
         entry["expected"] += len(data)
         entry["updated"] = time.monotonic()
@@ -955,7 +956,10 @@ class T2TService:
         except OSError:
             # A user-chosen downloads folder may live on another drive, where an
             # atomic rename is impossible; fall back to a copy.
-            shutil.move(str(entry["part_path"]), str(path))
+            try:
+                shutil.move(str(entry["part_path"]), str(path))
+            except OSError:
+                return fail("could not save file")
         del self._incoming_files[fid]
         return {
             "kind": "file_done",

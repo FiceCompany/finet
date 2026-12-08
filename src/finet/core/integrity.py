@@ -30,7 +30,7 @@ SCHEMA = 1
 PUBLIC_KEY_HEX = "b9b87b52f4c6614065a90b0d2106c39f6271238c6dc07e0016b7193b4fdd7708"
 
 #: State written by the running client, not part of the immutable payload.
-MUTABLE_DIRS = frozenset({"users", "files", "temp", "data", "sounds", "banwords", "icons"})
+MUTABLE_DIRS = frozenset({"users", "files", "temp", "data", "sounds", "banwords", "icons", "profiles"})
 MUTABLE_NAMES = frozenset({MANIFEST_NAME, SIGNATURE_NAME, ".finet-instance.lock"})
 MUTABLE_SUFFIXES = frozenset({".log", ".pyc", ".pyo"})
 NATIVE_SUFFIXES = frozenset({".dll", ".pyd", ".exe"})

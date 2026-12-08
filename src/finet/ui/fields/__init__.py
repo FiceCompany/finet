@@ -34,6 +34,7 @@ from PyQt6.QtWidgets import (
 
 from finet.network.protocols import field as field_proto
 from finet.services.field_service import FIELD_CREATE_COOLDOWN, FieldCooldownError, FieldService
+from finet.services.server_service import DuplicateServerError
 from finet.ui import dsstyle
 from finet.ui.export_viewer import open_fijson_viewer
 from finet.ui.i18n import T
@@ -594,15 +595,19 @@ class FieldsView(QWidget):
         # caretaker right away instead of waiting for another gossip round.
         try:
             server = self.svc.join_field(rec, password)
-        except ValueError as exc:
-            key = {"field-bad-password": "fields_bad_password"}.get(str(exc), "fields_join_failed")
-            QMessageBox.warning(self, T("msg_err"), T(key))
+        except DuplicateServerError:
+            QMessageBox.information(self, T("msg_err"), T("server_already_joined"))
+            self.servers_view.open_room(str(rec.get("field_id") or ""))
             return
-        except Exception as exc:
+        except ValueError as exc:
             if str(exc) == "already-joined":
                 QMessageBox.information(self, T("msg_err"), T("server_already_joined"))
                 self.servers_view.open_room(str(rec.get("field_id") or ""))
                 return
+            key = {"field-bad-password": "fields_bad_password"}.get(str(exc), "fields_join_failed")
+            QMessageBox.warning(self, T("msg_err"), T(key))
+            return
+        except Exception as exc:
             logger.exception("field join failed")
             QMessageBox.warning(self, T("msg_err"), str(exc))
             return
@@ -633,10 +638,12 @@ class FieldsView(QWidget):
         )
         if answer != QMessageBox.StandardButton.Yes:
             return
-        window = (self.servers_view._windows or {}).get(field_id)
+        windows = getattr(self.servers_view, "_windows", None)
+        window = windows.pop(field_id, None) if isinstance(windows, dict) else None
         if window is not None:
             try:
                 window.close()
+                window.deleteLater()
             except Exception:
                 logger.debug("closing a field window failed", exc_info=True)
         self.svc.leave_field(field_id)

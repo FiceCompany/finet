@@ -54,7 +54,7 @@ def safe_filename(name: object) -> str:
     cleaned = cleaned.strip().rstrip(". ")
     if not cleaned or cleaned in (".", ".."):
         return "file.bin"
-    if cleaned.split(".")[0].upper() in _RESERVED_NAMES:
+    if cleaned.split(".")[0].rstrip(" ").upper() in _RESERVED_NAMES:
         cleaned = f"_{cleaned}"
     if len(cleaned) > _MAX_NAME_LEN:
         stem, dot, ext = cleaned.rpartition(".")
@@ -76,7 +76,7 @@ def unique_path(directory: Path, name: object) -> Path:
     safe = safe_filename(name)
     candidate = base / safe
     counter = 1
-    while candidate.exists():
+    while candidate.exists() or candidate.is_symlink():
         candidate = base / f"{Path(safe).stem}_{counter}{Path(safe).suffix}"
         counter += 1
     resolved = candidate.resolve()

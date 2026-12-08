@@ -158,6 +158,7 @@ def apply(window: QWidget, transient: bool = False) -> bool:
         kind = DWMSBT_TRANSIENTWINDOW if transient else DWMSBT_MAINWINDOW
         ok = _set_attribute(handle, DWMWA_SYSTEMBACKDROP_TYPE, kind)
     _applied.add(handle)
+    window.destroyed.connect(lambda *_args, h=handle: _applied.discard(h))
     return ok
 
 
