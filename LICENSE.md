@@ -1,6 +1,8 @@
 Fi.Net Source-Available License 1.0
 Лицензия на исходный код и ПО Fi.Net, версия 1.0
 
+**Русский** · [English](LICENSE.en.md) · [Español](LICENSE.es.md)
+
 Copyright © 2026 Феликс Бароян / Felix Baroyan (Fice Company).
 Все права защищены.
 
