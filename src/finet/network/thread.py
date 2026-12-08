@@ -9,10 +9,9 @@ from typing import Any, Dict, List, Optional
 
 from PyQt6.QtCore import QThread, pyqtSignal
 
-from finet.core.account import Account, account_downloads_dir
-from finet.core.config import DEFAULT_TCP_PORT, MESH_TOPIC_BAYEVERY, PROTOCOL_LOCAL, PROTOCOL_SERVER, PROTOCOL_T2T, env_port
+from finet.core.account import Account
+from finet.core.config import DEFAULT_TCP_PORT, MESH_TOPIC_BAYEVERY, PROTOCOL_SERVER, PROTOCOL_T2T, env_port
 from finet.network.drop_manager import DropManager
-from finet.network.local_manager import LocalTransferManager
 from finet.network.node import FinetNode
 from finet.network.protocols.drop import PROTOCOL_DROP
 from finet.storage.db import (
@@ -104,16 +103,6 @@ class NetworkThread(QThread):
     drop_error = pyqtSignal(dict)
     #: Current device was revoked remotely by the account owner.
     device_revoked_self = pyqtSignal(str)
-    #: Live LAN peer list updated (for the Local direct-transfer tab).
-    lan_peers_changed = pyqtSignal(list)
-    #: Incoming Local LAN transfer offer awaiting Accept/Decline.
-    local_offer = pyqtSignal(dict)
-    #: Local LAN transfer byte/speed progress update.
-    local_progress = pyqtSignal(dict)
-    #: Local LAN transfer completed (send or receive).
-    local_done = pyqtSignal(dict)
-    #: Local LAN transfer failed ("message" / "code" key).
-    local_error = pyqtSignal(dict)
 
     def __init__(self, account: Account, parent=None, identity_secret: bytes | None = None):
         super().__init__(parent)
@@ -139,9 +128,6 @@ class NetworkThread(QThread):
         self._lan_emitted: set[str] = set()
         #: Fi.Drop runs on this thread's loop; the GUI only sees its signals.
         self.drop: Optional[DropManager] = None
-        #: LAN direct transfer engine (`/finet/local/1.0.0`, up to 2.5 GiB).
-        self.local_mgr: Optional[LocalTransferManager] = None
-        self._lan_snapshot_sig: Optional[tuple] = None
         #: Last Fi.Connections snapshot signature, so the status loop only
         #: rebuilds the roster when something actually changed.
         self._connections_sig: Optional[tuple] = None
@@ -192,14 +178,6 @@ class NetworkThread(QThread):
             on_error=self.drop_error.emit,
         )
         self.drop.start()
-        self.local_mgr = LocalTransferManager(
-            self.node,
-            lambda: account_downloads_dir(self.account),
-            on_offer=self.local_offer.emit,
-            on_progress=self.local_progress.emit,
-            on_done=self.local_done.emit,
-            on_error=self.local_error.emit,
-        )
         await self.node.start()
         # Windows Firewall silently drops unsolicited inbound traffic: without
         # these rules the node is unreachable (nobody sees this user), LAN
@@ -285,9 +263,6 @@ class NetworkThread(QThread):
         if self.drop:
             await self.drop.stop()
             self.drop = None
-        if self.local_mgr:
-            await self.local_mgr.stop()
-            self.local_mgr = None
         await self.node.stop()
         await self.db.close()
 
@@ -305,10 +280,6 @@ class NetworkThread(QThread):
             # rest of the app has no business seeing its chunks.
             if self.drop is not None:
                 self.drop.handle_packet(peer_id, packet)
-            return
-        if packet.get("protocol") == PROTOCOL_LOCAL:
-            if self.local_mgr is not None:
-                self.local_mgr.handle_packet(peer_id, packet)
             return
         self.packet_received.emit(peer_id, packet)
 
@@ -472,24 +443,6 @@ class NetworkThread(QThread):
         except Exception:
             logger.debug("LAN peer poll failed", exc_info=True)
             return
-        lan_sig = tuple(
-            sorted(
-                (
-                    str(p.get("peer_key") or ""),
-                    str(p.get("name") or ""),
-                    str(p.get("device_name") or ""),
-                    str(p.get("host") or ""),
-                    int(p.get("port") or 0),
-                )
-                for p in peers
-            )
-        )
-        if lan_sig != getattr(self, "_lan_snapshot_sig", None):
-            self._lan_snapshot_sig = lan_sig
-            try:
-                self.lan_peers_changed.emit(list(peers))
-            except Exception:
-                logger.debug("lan_peers_changed emit failed", exc_info=True)
         for peer in peers:
             key = peer.get("peer_key") or f"{peer.get('linklocal')}|{peer.get('host')}:{peer.get('port')}"
             if key in self._lan_emitted:
@@ -1010,32 +963,6 @@ class NetworkThread(QThread):
             self._spawn(lambda: self._drop_cancel(cmd))
         elif op == "drop_allow_inbound":
             self._spawn(lambda: self._drop_allow_inbound(cmd))
-        elif op == "refresh_lan_peers":
-            self._lan_snapshot_sig = None
-            self._emit_lan_peers()
-        elif op == "local_send":
-            if self.local_mgr is not None:
-                mgr = self.local_mgr
-                target = dict(cmd.get("target") or {})
-                kind = str(cmd.get("kind") or "file")
-                path = str(cmd.get("path") or "")
-                text = str(cmd.get("text") or "")
-                self._spawn(lambda: mgr.send_offer(target, kind=kind, path=path, text=text))
-        elif op == "local_accept":
-            if self.local_mgr is not None:
-                mgr = self.local_mgr
-                tid = str(cmd.get("transfer_id") or "")
-                self._spawn(lambda: mgr.accept_offer(tid))
-        elif op == "local_decline":
-            if self.local_mgr is not None:
-                mgr = self.local_mgr
-                tid = str(cmd.get("transfer_id") or "")
-                self._spawn(lambda: mgr.decline_offer(tid))
-        elif op == "local_cancel":
-            if self.local_mgr is not None:
-                mgr = self.local_mgr
-                tid = str(cmd.get("transfer_id") or "")
-                self._spawn(lambda: mgr.cancel_transfer(tid))
         elif op == "allow_inbound":
             self._spawn(self._allow_inbound)
         elif op == "save_server_msg":

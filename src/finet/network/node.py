@@ -38,7 +38,6 @@ from finet.core.config import (
     MESH_TOPIC_BAYEVERY,
     NAT_MAPPING_LIFETIME,
     PROTOCOL_BOARD,
-    PROTOCOL_LOCAL,
     PROTOCOL_SERVER,
     PROTOCOL_SIGNALING,
     PROTOCOL_T2T,
@@ -1161,9 +1160,6 @@ class FinetNode:
                 port=self.port,
                 on_peer=self._on_lan_peer,
                 udp_port=lan_udp_port(),
-                device_name=str(getattr(self.account, "device_name", "") or ""),
-                device_platform=str(getattr(self.account, "device_platform", "") or ""),
-                device_id=str(getattr(self.account, "device_id", "") or ""),
             )
             self._lan.start()
         except Exception as e:
@@ -4400,13 +4396,6 @@ class FinetNode:
                     await self.broadcast(pkt, exclude={conn.peer_id})
                     await self._broadcast_udp_known(pkt)
                 return
-            if self.on_packet:
-                self.on_packet(conn.peer_id, pkt)
-            return
-
-        if protocol == PROTOCOL_LOCAL:
-            if action == "chunk":
-                self._rate_credit(conn, 1.0)
             if self.on_packet:
                 self.on_packet(conn.peer_id, pkt)
             return

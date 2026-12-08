@@ -92,7 +92,6 @@ from finet.ui.i18n import T, gender_text, set_lang
 from finet.ui.drop import DropView
 from finet.ui.fields import FieldsView
 from finet.ui.info import AboutDialog, ImportantInfoDialog
-from finet.ui.local import LocalView
 from finet.ui.motion import PulseDot
 from finet.ui.network_settings import NetworkSettingsTab
 from finet.ui.profile_media import (
@@ -128,7 +127,6 @@ class SettingsTab(QWidget):
         parent=None,
         on_language_changed=None,
         on_connections_tab_changed=None,
-        on_local_tab_changed=None,
         network=None,
     ):
         super().__init__(parent)
@@ -136,7 +134,6 @@ class SettingsTab(QWidget):
         self.password = password
         self.on_language_changed = on_language_changed
         self.on_connections_tab_changed = on_connections_tab_changed
-        self.on_local_tab_changed = on_local_tab_changed
         # The form is long — identity, profile, GIFs.  Laid out directly on the
         # widget it used to grow past the bottom of the monitor with no way to
         # reach the lower half, so the content now lives in a scroll area:
@@ -176,10 +173,6 @@ class SettingsTab(QWidget):
         self.connections_tab.setChecked(bool(getattr(account, "connections_tab", False)))
         self.connections_tab.setToolTip(T("connections_tab_hint"))
         self.connections_tab.toggled.connect(self._on_connections_tab_toggled)
-        self.local_tab = QCheckBox(T("local_tab_toggle"))
-        self.local_tab.setChecked(bool(getattr(account, "local_tab", True)))
-        self.local_tab.setToolTip(T("local_tab_hint"))
-        self.local_tab.toggled.connect(self._on_local_tab_toggled)
         self.app_icon = QComboBox()
         self.app_icon.setIconSize(QSize(20, 20))
         self.btn_icon = QPushButton(T("app_icon_add"))
@@ -242,7 +235,6 @@ class SettingsTab(QWidget):
         self._add_row("interface_font", self.interface_font)
         self._add_row("app_icon", icon_row)
         self._layout.addRow(self.connections_tab)
-        self._layout.addRow(self.local_tab)
         self._add_row("notify_sound", notify_row)
         self._add_row("call_sound", call_row)
         self._layout.addRow(self.notify_box)
@@ -555,8 +547,6 @@ class SettingsTab(QWidget):
         self.btn_about.setText(T("about_us"))
         self.connections_tab.setText(T("connections_tab_toggle"))
         self.connections_tab.setToolTip(T("connections_tab_hint"))
-        self.local_tab.setText(T("local_tab_toggle"))
-        self.local_tab.setToolTip(T("local_tab_hint"))
         self.notify_box.setTitle(T("notify_group"))
         self.chk_notify_enabled.setText(T("notify_enable_all"))
         self.chk_notify_t2t.setText(T("notify_src_t2t"))
@@ -717,17 +707,6 @@ class SettingsTab(QWidget):
         if self.on_connections_tab_changed:
             self.on_connections_tab_changed(bool(checked))
 
-    def _on_local_tab_toggled(self, checked: bool) -> None:
-        """Show or hide the Local LAN transfer tab, and remember the choice."""
-        try:
-            update_mutable_profile(
-                self.account, self.password, local_tab=bool(checked)
-            )
-        except Exception as exc:  # noqa: BLE001 - the tab still changes live
-            logger.warning("could not persist the Local tab choice: %s", exc)
-        if self.on_local_tab_changed:
-            self.on_local_tab_changed(bool(checked))
-
     def _chosen_interface_font(self) -> str:
         chosen = self.interface_font.currentFont().family()
         if chosen == self._initial_interface_font:
@@ -764,7 +743,6 @@ class SettingsTab(QWidget):
                 notify_fields=self.chk_notify_fields.isChecked(),
                 downloads_dir=self.downloads_dir.text().strip(),
                 connections_tab=self.connections_tab.isChecked(),
-                local_tab=self.local_tab.isChecked(),
                 gif_api_key=self.gif_key.text().strip(),
                 gif_provider=str(self.gif_provider_combo.currentData() or ""),
                 input_device=selected_device(self.device_input),
@@ -1275,7 +1253,6 @@ class MainHub(QWidget):
         # Fi.Drop needs no service object: the network thread owns the transfer
         # engine and the view only speaks to it through the drop signals.
         self.drop_view = DropView(account, self.network)
-        self.local_view = LocalView(account, self.network)
         # Rooms saved by a previous run reappear with their transcripts; the
         # view connects to that itself, so the hub does not route it.
         self.connections_view = ConnectionsView(
@@ -1286,7 +1263,6 @@ class MainHub(QWidget):
             account, password,
             on_language_changed=self._refresh_language,
             on_connections_tab_changed=self._set_connections_tab_visible,
-            on_local_tab_changed=self._set_local_tab_visible,
             network=self.network,
         )
         self.profile_settings = ProfileSettingsTab(
@@ -1317,12 +1293,11 @@ class MainHub(QWidget):
         self.tabs.addTab(self.servers_view, T("tab_servers"))
         self.tabs.addTab(self.fields_view, T("tab_fields"))
         self.tabs.addTab(self.drop_view, T("tab_drop"))
-        self.tabs.addTab(self.local_view, T("tab_local"))
         self.tabs.addTab(self.network_tab, T("tab_network"))
         self.tabs.addTab(self.settings, T("tab_settings"))
         self.tabs.addTab(self.profile_settings, T("tab_profile_settings"))
-        # Fi.Connections and Local visibility follow Settings checkboxes.
-        self._sync_local_tab()
+        # Fi.Connections is opt-in: the tab exists in memory so its networks
+        # survive a hide/show cycle, but it only joins the tab bar when enabled.
         self._sync_connections_tab()
 
         self.network.start()
@@ -1334,7 +1309,6 @@ class MainHub(QWidget):
         self.settings.look_changed.connect(self._apply_tab_icons)
         self.t2t_view.message_notice.connect(lambda who, text: self._notify_tray(who, text, "t2t"))
         self.t2t_view.call_notice.connect(lambda who, text: self._notify_tray(who, text, "calls"))
-        self.local_view.local_notice.connect(lambda who, text: self._notify_tray(who, text, "local"))
         self.t2t_view.call_activity_changed.connect(self._on_call_activity)
         self.servers_view.media_activity_changed.connect(self._refresh_active_bar)
         self.server_svc.notifier = self._notify_tray
@@ -1473,13 +1447,13 @@ class MainHub(QWidget):
             self._refresh_active_bar()
 
     def _notify_tray(self, who: str, text: str, source: str = "t2t") -> None:
-        """Play sound (for room/local events) and show a tray balloon when allowed."""
+        """Play sound (for room events) and show a tray balloon when allowed."""
         if not notification_allowed(getattr(self, "account", None), source):
             return
         src = str(source or "t2t").strip().lower()
-        # T2T and calls already play their cue inside T2TView; rooms and Local
-        # rely on the hub so their toggle controls both audio and tray banners.
-        if src in ("servers", "fields", "local"):
+        # T2T and calls already play their cue inside T2TView; rooms rely on
+        # the hub so their toggle controls both audio and tray banners.
+        if src in ("servers", "fields"):
             try:
                 name = str(getattr(self.account, "notify_sound", "") or "")
                 path = SOUNDS_DIR / (name or DEFAULT_NOTIFY_SOUND)
@@ -1512,26 +1486,6 @@ class MainHub(QWidget):
             except Exception:
                 logger.debug("marking the open chat read failed", exc_info=True)
         super().changeEvent(event)
-
-    def _set_local_tab_visible(self, visible: bool) -> None:
-        self.account.local_tab = bool(visible)
-        self._sync_local_tab()
-
-    def _sync_local_tab(self) -> None:
-        """Show or hide the Local LAN transfer tab between Fi.Drop and Network."""
-        wanted = bool(getattr(self.account, "local_tab", True))
-        if self.settings.local_tab.isChecked() != wanted:
-            self.settings.local_tab.blockSignals(True)
-            self.settings.local_tab.setChecked(wanted)
-            self.settings.local_tab.blockSignals(False)
-        index = self.tabs.indexOf(self.local_view)
-        if wanted and index < 0:
-            drop_idx = self.tabs.indexOf(self.drop_view)
-            anchor = drop_idx + 1 if drop_idx >= 0 else max(0, self.tabs.indexOf(self.network_tab))
-            self.tabs.insertTab(anchor, self.local_view, T("tab_local"))
-        elif not wanted and index >= 0:
-            self.tabs.removeTab(index)
-        self._apply_tab_icons()
 
     def _set_connections_tab_visible(self, visible: bool) -> None:
         self.account.connections_tab = bool(visible)
@@ -1583,7 +1537,6 @@ class MainHub(QWidget):
             (self.servers_view, "tab_servers"),
             (self.fields_view, "tab_fields"),
             (self.drop_view, "tab_drop"),
-            (self.local_view, "tab_local"),
             (self.connections_view, "tab_connections"),
             (self.network_tab, "tab_network"),
             (self.settings, "tab_settings"),
@@ -1784,7 +1737,7 @@ class MainHub(QWidget):
         self.network_tab.retranslate()
         for view in (
             self.t2t_view, self.bay_view, self.connections_view,
-            self.servers_view, self.fields_view, self.drop_view, self.local_view,
+            self.servers_view, self.fields_view, self.drop_view,
         ):
             retranslate = getattr(view, "retranslate", None)
             if retranslate:

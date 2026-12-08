@@ -168,7 +168,6 @@ TAB_ICON_BY_KEY = {
     "tab_servers": "servers",
     "tab_fields": "fields",
     "tab_drop": "drop",
-    "tab_local": "network",
     "tab_connections": "connections",
     "tab_network": "network",
     "tab_settings": "settings",

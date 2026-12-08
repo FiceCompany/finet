@@ -87,7 +87,6 @@ account is lost.
 - **Fi.Servers:** group servers, admin panel, moderators, kick/ban, file limits, voice room and screen sharing; history export to `.json` and password-protected `.fijson`
 - **Fi.Fields:** rooms without a permanent host: the creator defines text and voice channels, an elected keeper runs the room; `#Actions` is a read-only history of actions and deliveries
 - **Fi.Drop:** one-time transfer of a file, folder or text via link and QR codes (local, WAN, and public DHT)
-- **Local:** LAN device discovery and request-based transfer of files (up to 2.5 GB), photos, videos, and text
 - **Fi.Connections:** private overlay networks over DHT — the tab is enabled in Settings
 - **Connection methods:** Mainline DHT, bootstrap nodes, Fi.Connections or your own server (Your Server)
 - **t2t calls:** WebRTC/Opus via aiortc

@@ -237,8 +237,6 @@ class Account:
     #: Whether the Fi.Connections tab is shown.  Off by default: it is an
     #: advanced tool, enabled in Settings (or by choosing it as the network).
     connections_tab: bool = False
-    #: Whether the Local LAN direct-transfer tab is shown between Fi.Drop and Network.
-    local_tab: bool = True
     #: Set once the user has picked a connection method in Network settings, so
     #: the method chooser is shown first only until then.
     network_setup_done: bool = False
@@ -855,7 +853,6 @@ def update_mutable_profile(
     gif_provider: Optional[str] = None,
     own_server: Optional[str] = None,
     connections_tab: Optional[bool] = None,
-    local_tab: Optional[bool] = None,
     network_setup_done: Optional[bool] = None,
     input_device: Any = _UNSET,
     output_device: Any = _UNSET,
@@ -942,8 +939,6 @@ def update_mutable_profile(
         account.own_server = own_server
     if connections_tab is not None:
         account.connections_tab = bool(connections_tab)
-    if local_tab is not None:
-        account.local_tab = bool(local_tab)
     if network_setup_done is not None:
         account.network_setup_done = bool(network_setup_done)
     # Devices use a sentinel rather than ``None``: ``None`` is itself a

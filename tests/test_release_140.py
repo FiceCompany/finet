@@ -681,15 +681,12 @@ def test_fields_caretaker_and_devices_revocation() -> None:
     fv.deleteLater()
 
 
-def test_call_detach_outbox_sort_and_local_tab() -> None:
-    print("\n-- 1.4.0: CallDialog detach/pin, Outbox sort/period, Local tab & no comparisons --")
-    from finet.core.config import LOCAL_MAX_BYTES, PROTOCOL_LOCAL
-    from finet.network.protocols import local_transfer as local_proto
+def test_call_detach_outbox_sort_and_no_comparisons() -> None:
+    print("\n-- 1.4.0: CallDialog detach/pin, Outbox sort/period & no comparisons --")
     from finet.ui.i18n import LANG_DICT
-    from finet.ui.local import LocalView
     from finet.ui.t2t import CallDialog
     from finet.ui.t2t.outbox import OutboxDialog
-    from PyQt6.QtCore import Qt, pyqtSignal, QObject
+    from PyQt6.QtCore import Qt
     from PyQt6.QtWidgets import QVBoxLayout, QWidget
 
     qt_app()
@@ -724,31 +721,6 @@ def test_call_detach_outbox_sort_and_local_tab() -> None:
     check(len(outbox._rows) == 1 and outbox._rows[0]["id"] == "2", "OutboxDialog filters by 1-day window")
     outbox.deleteLater()
 
-    check(PROTOCOL_LOCAL == "/finet/local/1.0.0" and LOCAL_MAX_BYTES == int(2.5 * 1024 * 1024 * 1024),
-          "Local transfer constants set 2.5 GiB ceiling")
-    offer = local_proto.make_offer("tid1", "video", "../evil/clip.mp4", 1234, sender_name="Alice")
-    check(offer["payload"]["name"] == "clip.mp4" and offer["payload"]["kind"] == "video",
-          "local_transfer sanitizes filename and encodes video offer")
-
-    class _StubLocalNet(QObject):
-        lan_peers_changed = pyqtSignal(list)
-        local_offer = pyqtSignal(dict)
-        local_progress = pyqtSignal(dict)
-        local_done = pyqtSignal(dict)
-        local_error = pyqtSignal(dict)
-
-        def submit(self, _cmd):
-            pass
-
-    acc = account_mod.register_account("loc140", "pw", "#22d3ee", "Verdana", "Verdana")
-    check(acc.local_tab is True, "Account enables local_tab by default")
-    lv = LocalView(acc, _StubLocalNet())
-    lv.set_peers([{"peer_key": "k1", "name": "Bob", "device_name": "Desk", "host": "192.168.1.9", "port": 9400}])
-    check(lv.device_list.count() == 1 and lv.lbl_empty.isHidden(), "LocalView lists discovered LAN devices")
-    lv.device_list.setCurrentRow(0)
-    check(lv.btn_send_file.isEnabled() and lv.btn_send_video.isEnabled(), "LocalView enables sends when peer selected")
-    lv.deleteLater()
-
     # No third-party comparisons left in i18n or docs
     for doc_name in ("RELEASE_README.txt", "README.md", "README.en.md"):
         doc_text = (ROOT / doc_name).read_text(encoding="utf-8", errors="replace").lower()
@@ -772,7 +744,7 @@ def main() -> int:
     test_granular_notifications()
     test_t2t_video_and_drop_qr_and_bay_leave()
     test_fields_caretaker_and_devices_revocation()
-    test_call_detach_outbox_sort_and_local_tab()
+    test_call_detach_outbox_sort_and_no_comparisons()
     print(f"\n{checks - failed}/{checks} checks passed")
     print("RESULT: " + ("FAIL" if failed else "PASS"))
     return 1 if failed else 0
