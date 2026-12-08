@@ -6,6 +6,8 @@
 [![Лицензия](https://img.shields.io/badge/license-Source--Available-orange.svg)](LICENSE.md)
 [![Платформы](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey.svg)](#скачать-и-запустить)
 
+> **Что нового в 1.4.x:** [NEW_IN_1.4.x.md](NEW_IN_1.4.x.md) · **Лицензия:** [Русский](LICENSE.md) · [English](LICENSE.en.md) · [Español](LICENSE.es.md)
+
 Децентрализованный P2P-мессенджер: личные и групповые чаты, файлы, звонки,
 голосовые комнаты и демонстрация экрана. Центрального сервера нет — участники
 находят друг друга через Mainline DHT, локальную сеть или ваш собственный узел.
