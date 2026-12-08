@@ -1,0 +1,71 @@
+# New in Fi.Net 1.4.x (Module 3)
+
+**Русский** · [English](#english)
+
+Релиз **1.4.0** запланирован к публичному выходу **17 декабря 2026 года**. Код находится в финальной подготовке и тестировании — здесь собраны ключевые изменения линейки **1.4.x**.
+
+**Лицензия Fi.Net Source-Available 1.0:** [Русский (оригинал)](LICENSE.md) · [English](LICENSE.en.md) · [Español](LICENSE.es.md)
+
+---
+
+## Русский
+
+### Сеть, Fi.Drop и ретрансляция
+- **Fi.Drop за пределами локальной сети:**
+  - В код передачи добавлены обратно совместимые relay-подсказки (`rn` / `ra`), позволяющие получателю за жёстким NAT установить связь через активный relay отправителя без предварительного прогрева DHT.
+  - Исправлена 2-хоповая ретрансляция (`Клиент A → Relay 1 → Relay 2 → Клиент B`, `hops <= MAX_RELAY_HOPS`).
+  - Добавлен плавный rate-pacing при потоковой передаче больших файлов, исключающий срабатывание лимитов пакетов.
+  - Улучшен проброс портов для WAN WebShare (`IGDv1` / `IGDv2` / `WANIPConnection`), привязка SSDP к реальному LAN-интерфейсу в обход виртуальных адаптеров (WSL/Docker/VPN) и отсев непубличных/CGNAT-адресов (`100.64.0.0/10`).
+  - В интерфейсе Fi.Drop отображается канал доставки (`Локально`, `LAN`, `P2P`, `Relay`, `WebShare`), текущая скорость передачи и отдельный QR-код публичного адреса Mainline DHT / Fi.Net.
+- **Диагностика сети:** в `Настройки → Сеть` рядом с кнопкой «Обновить» добавлено окно живого отчёта по портам, Windows Firewall, NAT, Mainline DHT, релею и активным пирам с копированием в буфер в 1 клик.
+- **Пользовательские TURN/ICE ретрансляторы:** в `Настройки → Сеть` добавлена настройка собственных `turn:` / `turns:` серверов, которые сразу применяются для звонков и голосовых каналов WebRTC.
+
+### Чаты Fi.t2t, звонки и комнаты
+- **Файлы и видео:** исправлена потоковая передача файлов и добавлена отправка и воспроизведение видеосообщений (`your_video` / `peer_video`, встроенный плеер).
+- **Предпоказ передачи файлов:** в Fi.t2t и комнатах (Fi.Servers / Fi.Fields) собеседники заранее видят имя файла, размер и живой прогресс ещё во время загрузки.
+- **Открепляемый мини-виджет звонка и панель активной сессии:** виджет звонка встроен в Fi.t2t с векторными SVG-иконками, открепляется в плавающее окно и закрепляется поверх всех окон; при активном звонке, голосовой комнате или демонстрации экрана вверху главного окна доступна панель быстрого управления (`ActiveSessionBar`).
+- **Очередь отправки (`OutboxDialog`):** добавлена сортировка (сначала новые, сначала старые, по чатам) и фильтр по периоду (`За всё время`, `1`, `7`, `14`, `30`, `365` дней).
+
+### Fi.Fields, BayEvery и синхронизация устройств
+- **Синхронизация устройств аккаунта (`/finet/sync/1.0.0`):** отметки прочтения, контакты и переписка Fi.t2t синхронизируются в реальном времени между подключёнными устройствами одного `Fi.nID`.
+- **Устройства и безопасность:** живой статус устройств (`в сети` / `не в сети` / `отозвано`) и работающий отзыв устройства локально, в DHT и по живой ссылке.
+- **Fi.Fields и BayEvery:** исправлено обновление статуса смотрителя и мгновенный перевыбор, добавлена дельта-синхронизация истории (`field_sync_req` / `field_sync_resp`) при входе и смене смотрителя; вышедшие и отключившиеся участники сразу удаляются из BayEvery.
+
+### Демонстрация экрана, уведомления и трей
+- **Адаптивное качество демонстрации экрана:** автоматическое снижение частоты кадров и разрешения при ухудшении канала с уведомлением зрителей («Качество связи ухудшилось») и автоматическим восстановлением при стабилизации связи.
+- **Раздельные уведомления:** общий тумблер уведомлений и отдельные переключатели для `Fi.t2t`, `Звонков`, `Fi.Servers` и `Fi.Fields` (уведомления Fi.Drop убраны).
+- **Фоновый режим и расширенный трей:** опция сворачивания в системный трей при закрытии окна (`minimize_to_tray`), а в ПКМ-меню трея — живой статус, «Открыть» / «Скрыть», быстрый переход по вкладкам, копирование `Fi.nID`, переключатель уведомлений и «Выход».
+
+---
+
+## English
+
+Release **1.4.0** is scheduled for **December 17, 2026**. Below is a summary of everything coming in the **1.4.x** series.
+
+**License (Fi.Net Source-Available 1.0):** [Russian (authoritative)](LICENSE.md) · [English](LICENSE.en.md) · [Español](LICENSE.es.md)
+
+### Networking, Fi.Drop & Relays
+- **Fi.Drop beyond LAN:**
+  - Backward-compatible relay hints (`rn` / `ra`) inside Fi.Drop codes let receivers behind strict NAT connect via the sender's active relay without waiting for DHT warmup.
+  - Fixed 2-hop relaying (`Client A → Relay 1 → Relay 2 → Client B`, `hops <= MAX_RELAY_HOPS`).
+  - Added smooth chunk rate-pacing for large P2P/Relay transfers so high-volume sends stay below packet rate caps.
+  - Improved WAN WebShare port mapping (`IGDv1` / `IGDv2` / `WANIPConnection`), active LAN SSDP binding bypassing virtual adapters (WSL/Docker/VPN), and non-public/CGNAT address filtering (`100.64.0.0/10`).
+  - Fi.Drop UI displays the active transport (`Local`, `LAN`, `P2P`, `Relay`, `WebShare`), live transfer speed, and a dedicated Mainline DHT / Fi.Net QR code.
+- **Network Diagnostics:** `Settings → Network` includes a live diagnostics dialog next to “Refresh” covering ports, Windows Firewall rules, NAT state, Mainline DHT, relays, and peers with one-click copy.
+- **Custom TURN/ICE Relays:** configure your own `turn:` / `turns:` endpoints in `Settings → Network`; applied immediately for WebRTC calls and voice channels.
+
+### Fi.t2t Chats, Calls & Rooms
+- **Files & Video:** fixed streaming file delivery and added video message sending and playback (`your_video` / `peer_video`, built-in `VideoPlayerDialog`).
+- **Live File Pre-Announcement:** in Fi.t2t and rooms (Fi.Servers / Fi.Fields), peers immediately see sender, filename, human-readable size, and live progress while the upload is still in flight.
+- **Dockable Call Mini-Widget & Active Session Bar:** embedded SVG-styled call widget that detaches into a floating window and pins on top (`WindowStaysOnTopHint`), paired with a top-level `ActiveSessionBar` for active calls, voice rooms, or screen shares.
+- **Outbox Sorting & Period Filter:** sort queued/sent messages (newest first, oldest first, by chat) and filter by time window (`All time`, `1`, `7`, `14`, `30`, `365` days).
+
+### Fi.Fields, BayEvery & Multi-Device Sync
+- **Multi-Device Sync (`/finet/sync/1.0.0`):** real-time sync of read states, saved contacts, and Fi.t2t history across connected devices sharing the same `Fi.nID`.
+- **Devices & Revocation:** live online/offline/revoked status across account devices with working local, DHT, and live-link revocation.
+- **Fi.Fields & BayEvery:** live caretaker status updates and failover, delta history catch-up (`field_sync_req` / `field_sync_resp`) on join or caretaker handoff, and instant BayEvery roster cleanup when peers leave or disconnect.
+
+### Screen Share, Notifications & System Tray
+- **Adaptive Screen-Share Quality:** automatic FPS and resolution step-down under sustained lag with a viewer notification banner (“Connection quality degraded” / «Качество связи ухудшилось») and automatic recovery.
+- **Granular Notifications:** master notification toggle plus per-source switches for `Fi.t2t`, `Calls`, `Fi.Servers`, and `Fi.Fields` (with Fi.Drop notifications removed).
+- **Background Tray Mode & Rich Context Menu:** optional minimize-to-tray on close (`minimize_to_tray`), plus live status, Show/Hide, quick tab jumps, `Copy Fi.nID`, Notifications toggle, and Quit in the tray right-click menu.

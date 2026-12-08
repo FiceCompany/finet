@@ -6,6 +6,8 @@
 [![License](https://img.shields.io/badge/license-Source--Available-orange.svg)](LICENSE.en.md)
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey.svg)](#download-and-run)
 
+> **New in 1.4.x:** [NEW_IN_1.4.x.md](NEW_IN_1.4.x.md) · **License:** [Русский](LICENSE.md) · [English](LICENSE.en.md) · [Español](LICENSE.es.md)
+
 A decentralized P2P messenger: private and group chats, files, calls, voice
 rooms and screen sharing. There is no central server — peers find each other
 through Mainline DHT, the local network or your own node.
