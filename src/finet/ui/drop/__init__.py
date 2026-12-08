@@ -298,8 +298,19 @@ class DropView(QWidget):
         self.qr_wan_label.setVisible(False)
         wan_col.addWidget(self.lbl_qr_wan)
         wan_col.addWidget(self.qr_wan_label)
+        app_col = QVBoxLayout()
+        self.lbl_qr_app = QLabel(T("drop_qr_app"))
+        self.lbl_qr_app.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_qr_app.setStyleSheet("color:#8b8f98;")
+        self.lbl_qr_app.setVisible(False)
+        self.qr_app_label = QLabel()
+        self.qr_app_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.qr_app_label.setVisible(False)
+        app_col.addWidget(self.lbl_qr_app)
+        app_col.addWidget(self.qr_app_label)
         qr_row.addLayout(lan_col, 1)
         qr_row.addLayout(wan_col, 1)
+        qr_row.addLayout(app_col, 1)
         panel.addLayout(qr_row)
 
         self.share_expiry = QLabel("")
@@ -400,10 +411,10 @@ class DropView(QWidget):
         self._set_share_visible(True)
         self._share = {}
         self.code_view.clear()
-        for label in (self.qr_label, self.qr_wan_label):
+        for label in (self.qr_label, self.qr_wan_label, self.qr_app_label):
             label.clear()
             label.setVisible(False)
-        for caption in (self.lbl_qr_lan, self.lbl_qr_wan):
+        for caption in (self.lbl_qr_lan, self.lbl_qr_wan, self.lbl_qr_app):
             caption.setVisible(False)
         self.share_bar.setValue(0)
         self.btn_cancel_send.setEnabled(False)
@@ -550,6 +561,14 @@ class DropView(QWidget):
             self.qr_wan_label.clear()
         self.qr_wan_label.setVisible(show_public)
         self.lbl_qr_wan.setVisible(show_public)
+        app_pixmap = qr_pixmap(code) if code and code != shown else None
+        show_app = app_pixmap is not None and not app_pixmap.isNull()
+        if show_app:
+            self.qr_app_label.setPixmap(app_pixmap)
+        else:
+            self.qr_app_label.clear()
+        self.qr_app_label.setVisible(show_app)
+        self.lbl_qr_app.setVisible(show_app)
         self._refresh_expiry()
         if new_share:
             # Progress begins at zero once per invitation.  Re-running this
@@ -691,10 +710,10 @@ class DropView(QWidget):
             self.code_view.setText("")
             self.app_code_view.setText("")
             self.wan_view.setText("")
-            for label in (self.qr_label, self.qr_wan_label):
+            for label in (self.qr_label, self.qr_wan_label, self.qr_app_label):
                 label.clear()
                 label.setVisible(False)
-            for caption in (self.lbl_qr_lan, self.lbl_qr_wan):
+            for caption in (self.lbl_qr_lan, self.lbl_qr_wan, self.lbl_qr_app):
                 caption.setVisible(False)
             self.share_expiry.setText(T("drop_used_note"))
 
@@ -711,6 +730,7 @@ class DropView(QWidget):
         self.lbl_wan.setText(T("drop_wan_link"))
         self.lbl_qr_lan.setText(T("drop_qr_lan"))
         self.lbl_qr_wan.setText(T("drop_qr_wan"))
+        self.lbl_qr_app.setText(T("drop_qr_app"))
         self.lbl_lan.setText(T("drop_lan_blocked"))
         self.btn_allow_lan.setText(T("drop_allow_lan"))
         self._apply_wan_hint()

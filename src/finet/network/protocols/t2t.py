@@ -40,20 +40,24 @@ def make_file_chunk(
     total: int,
     is_photo: bool,
     sender_profile: Dict[str, Any],
+    is_video: bool = False,
 ) -> Dict[str, Any]:
+    payload: Dict[str, Any] = {
+        "file_id": file_id,
+        "name": name,
+        "offset": offset,
+        "data_b64": data_b64,
+        "total": total,
+        "is_photo": is_photo,
+        "sender": sender_profile,
+        "ts": time.time(),
+    }
+    if is_video:
+        payload["is_video"] = True
     return {
         "action": "file_chunk",
         "protocol": "/finet/t2t/1.0.0",
-        "payload": {
-            "file_id": file_id,
-            "name": name,
-            "offset": offset,
-            "data_b64": data_b64,
-            "total": total,
-            "is_photo": is_photo,
-            "sender": sender_profile,
-            "ts": time.time(),
-        },
+        "payload": payload,
     }
 
 

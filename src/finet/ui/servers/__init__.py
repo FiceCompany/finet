@@ -1626,6 +1626,14 @@ class ServerWindow(QDialog):
         self._info_timer.timeout.connect(self._on_info_tick)
         self._info_timer.start()
 
+        self._roles_connected = False
+        if self._is_field:
+            try:
+                self.network.field_roles_changed.connect(self._on_field_roles)
+                self._roles_connected = True
+            except Exception:
+                logger.debug("field roles signal unavailable")
+
         #: A half-typed line is per-room state, same as the unread count.
         self._draft_loading = False
         self._draft_timer = QTimer(self)
@@ -1796,6 +1804,12 @@ class ServerWindow(QDialog):
             except Exception:  # noqa: BLE001 - never block closing the window
                 logger.debug("progress signal disconnect failed", exc_info=True)
             self._upload_connected = False
+        if self._roles_connected:
+            try:
+                self.network.field_roles_changed.disconnect(self._on_field_roles)
+            except Exception:
+                logger.debug("field roles signal disconnect failed", exc_info=True)
+            self._roles_connected = False
         for tmr_attr in ("_conn_timer", "_info_timer"):
             try:
                 getattr(self, tmr_attr).stop()
@@ -1914,7 +1928,21 @@ class ServerWindow(QDialog):
         if not name:
             cached = self._member_profiles.get(str(profile.get("nid") or "")) or {}
             name = str(cached.get("name") or "")
+        if not name:
+            name = str((self.server_data.get("field") or {}).get("caretaker_name") or "")
         return name or T("info_unknown")
+
+    def _on_field_roles(self, roles: dict) -> None:
+        if not self._is_field or not isinstance(roles, dict):
+            return
+        sid = str(self.server_data.get("id") or "")
+        info = roles.get(sid)
+        if not isinstance(info, dict):
+            return
+        cname = str(info.get("caretaker_name") or "")
+        if cname:
+            (self.server_data.setdefault("field", {}))["caretaker_name"] = cname
+        self._refresh_server_info()
 
     def _field_role_text(self) -> str:
         if self._is_creator():

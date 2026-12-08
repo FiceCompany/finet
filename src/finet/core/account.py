@@ -198,7 +198,6 @@ class Account:
     notify_calls: bool = True
     notify_servers: bool = True
     notify_fields: bool = True
-    notify_drop: bool = True
     #: Window/taskbar/tray icon: a catalogue token, ``custom:<file>`` or empty
     #: for the shipped default.
     app_icon: str = ""
@@ -238,6 +237,8 @@ class Account:
     #: Whether the Fi.Connections tab is shown.  Off by default: it is an
     #: advanced tool, enabled in Settings (or by choosing it as the network).
     connections_tab: bool = False
+    #: Whether the Local LAN direct-transfer tab is shown between Fi.Drop and Network.
+    local_tab: bool = True
     #: Set once the user has picked a connection method in Network settings, so
     #: the method chooser is shown first only until then.
     network_setup_done: bool = False
@@ -318,6 +319,8 @@ class Account:
             "peer_pub": self.peer_pub,
             "ecdh_pub": self.ecdh_pub,
         }
+        if getattr(self, "device_id", ""):
+            profile["device_id"] = str(self.device_id)
         if self.ecdh_pub and self.ecdh_sig and self.sign_pub:
             # Public data only: the signature proves the encryption key was
             # published by whoever holds the identity signing key.
@@ -727,6 +730,8 @@ def login_account(path: Path, password: str, *, persist: bool = True) -> Account
         if not verify_password(password, data["password_hash"], data["password_salt"]):
             raise PermissionError("Wrong password")
     account = Account.from_dict(data)
+    if is_own_device_revoked(account):
+        raise PermissionError("This device has been revoked")
     if version >= 3:
         account.kdf_version = 3
         account.kdf_params = data.get("kdf_params") or account_kdf_parameters()
@@ -774,6 +779,8 @@ def login_account(path: Path, password: str, *, persist: bool = True) -> Account
     # of an older version) lack one, so login backfills it — the master key is
     # right here in the account file, no second device is needed.
     devices_mesh.ensure_own_certificate(account, password)
+    if is_own_device_revoked(account):
+        raise PermissionError("This device has been revoked")
     own_after = dict(devices_mesh.find_device(account, str(account.device_id or "")) or {})
     if persist and (
         (
@@ -829,7 +836,6 @@ def update_mutable_profile(
     notify_calls: Optional[bool] = None,
     notify_servers: Optional[bool] = None,
     notify_fields: Optional[bool] = None,
-    notify_drop: Optional[bool] = None,
     app_icon: Optional[str] = None,
     my_servers: Optional[List[Dict[str, Any]]] = None,
     bootstrap_peers: Optional[List[str]] = None,
@@ -849,6 +855,7 @@ def update_mutable_profile(
     gif_provider: Optional[str] = None,
     own_server: Optional[str] = None,
     connections_tab: Optional[bool] = None,
+    local_tab: Optional[bool] = None,
     network_setup_done: Optional[bool] = None,
     input_device: Any = _UNSET,
     output_device: Any = _UNSET,
@@ -895,8 +902,6 @@ def update_mutable_profile(
         account.notify_servers = bool(notify_servers)
     if notify_fields is not None:
         account.notify_fields = bool(notify_fields)
-    if notify_drop is not None:
-        account.notify_drop = bool(notify_drop)
     if app_icon is not None:
         account.app_icon = clean_app_icon(app_icon)
     if my_servers is not None:
@@ -937,6 +942,8 @@ def update_mutable_profile(
         account.own_server = own_server
     if connections_tab is not None:
         account.connections_tab = bool(connections_tab)
+    if local_tab is not None:
+        account.local_tab = bool(local_tab)
     if network_setup_done is not None:
         account.network_setup_done = bool(network_setup_done)
     # Devices use a sentinel rather than ``None``: ``None`` is itself a
@@ -960,12 +967,22 @@ def update_mutable_profile(
     save_account(account, password)
 
 
+def is_own_device_revoked(account: Any) -> bool:
+    """Return True when the installation's own device entry is marked revoked."""
+    dev_id = str(getattr(account, "device_id", "") or "").strip()
+    if not dev_id:
+        return False
+    for row in getattr(account, "devices", None) or []:
+        if isinstance(row, dict) and str(row.get("device_id") or "") == dev_id:
+            return bool(row.get("revoked"))
+    return False
+
+
 _NOTIFY_SOURCE_ATTRS = {
     "t2t": "notify_t2t",
     "calls": "notify_calls",
     "servers": "notify_servers",
     "fields": "notify_fields",
-    "drop": "notify_drop",
 }
 
 

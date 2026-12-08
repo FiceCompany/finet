@@ -101,12 +101,18 @@ class LANDiscovery:
         port: int = DEFAULT_TCP_PORT,
         on_peer: Optional[Callable[[Dict], None]] = None,
         udp_port: int = DEFAULT_UDP_DISCOVERY_PORT,
+        device_name: str = "",
+        device_platform: str = "",
+        device_id: str = "",
     ):
         self.linklocal = linklocal
         self.nid = nid
         self.display_name = display_name
         self.port = port
         self.udp_port = udp_port
+        self.device_name = str(device_name or "")[:64]
+        self.device_platform = str(device_platform or "")[:32]
+        self.device_id = str(device_id or "")[:64]
         self.on_peer = on_peer
         self.peers: Dict[str, Dict] = {}
         self._peer_seen: Dict[str, float] = {}
@@ -166,6 +172,9 @@ class LANDiscovery:
                 "host": _local_ip(),
                 "udp_port": self._bound_udp_port,
                 "instance": self._instance,
+                "device_name": self.device_name,
+                "device_platform": self.device_platform,
+                "device_id": self.device_id,
             }
         ).encode("utf-8")
 
@@ -300,6 +309,9 @@ class LANDiscovery:
             "port": port,
             "mode": "locals",
             "peer_key": key,
+            "device_name": str(pkt.get("device_name") or "")[:64],
+            "device_platform": str(pkt.get("device_platform") or "")[:32],
+            "device_id": str(pkt.get("device_id") or "")[:64],
         }
         with self._lock:
             previous = self.peers.get(key)

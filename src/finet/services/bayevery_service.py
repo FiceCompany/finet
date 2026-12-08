@@ -53,12 +53,32 @@ class BayEveryService:
         return True, ""
 
     def on_envelope(self, envelope: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        if not isinstance(envelope, dict):
+            return None
         payload = envelope.get("payload") or envelope
+        if not isinstance(payload, dict):
+            return None
         kind = payload.get("kind")
         nid = payload.get("sender_nid") or ""
         snpid = payload.get("sender_snpid") or ""
+        origin = str(envelope.get("origin") or "")
+        if kind == "leave" and nid:
+            self.active_users.pop(nid, None)
+            return {"kind": "leave", "nid": nid, "payload": payload}
         if kind == "presence" and nid:
             previous = self.active_users.get(nid) or {}
+            now = time.time()
+            raw_ts = payload.get("ts")
+            ts = now
+            if raw_ts is not None:
+                try:
+                    cand = float(raw_ts)
+                    if cand > 0:
+                        ts = min(now, cand)
+                except (TypeError, ValueError):
+                    ts = now
+            if now - ts > 90.0:
+                return None
             # Presence is authoritative for the small fields — it is how a
             # cleared mood or status reaches the square.  Media is different:
             # only the rich start-up/change beat names avatar and banner, so
@@ -66,6 +86,7 @@ class BayEveryService:
             entry = {
                 "nid": nid,
                 "snpid": snpid or previous.get("snpid", ""),
+                "peer_id": origin or previous.get("peer_id", ""),
                 "display": payload.get("display") or previous.get("display"),
                 "color": payload.get("color") or previous.get("color"),
                 "n_font": payload.get("n_font") or previous.get("n_font"),
@@ -74,7 +95,7 @@ class BayEveryService:
                 "gender": payload.get("gender", previous.get("gender", "none")),
                 "mood_color": payload.get("mood_color", ""),
                 "mood_label": payload.get("mood_label", ""),
-                "ts": time.time(),
+                "ts": ts,
             }
             for field in ("avatar", "banner", "favorite_games"):
                 if field in payload:
@@ -95,6 +116,7 @@ class BayEveryService:
                     {
                         "nid": nid,
                         "snpid": snpid or previous.get("snpid", ""),
+                        "peer_id": origin or previous.get("peer_id", ""),
                         "display": payload.get("display") or previous.get("display"),
                         "color": payload.get("color") or previous.get("color"),
                         "n_font": payload.get("n_font") or previous.get("n_font"),
@@ -112,14 +134,31 @@ class BayEveryService:
             return {"kind": "chat", "payload": payload}
         return None
 
-    def prune_inactive(self, ttl: float = 90.0) -> None:
+    def remove_peer(self, peer_id: str) -> bool:
+        """Drop any user associated with a disconnected ``peer_id``."""
+        pid = str(peer_id or "")
+        if not pid:
+            return False
+        removed = False
+        for nid in list(self.active_users):
+            entry = self.active_users[nid]
+            entry_pid = str(entry.get("peer_id") or "")
+            if entry_pid == pid or (
+                not entry_pid and nid[:16] and pid == f"relay:{nid[:16]}"
+            ):
+                del self.active_users[nid]
+                removed = True
+        return removed
+
+    def prune_inactive(self, ttl: float = 90.0) -> bool:
         """Drop users whose presence beat stopped arriving.
 
-        Beats go out every 30 seconds, so a 30-second TTL removed a healthy
-        peer the moment one beat was late and made the list flicker.  Three
-        missed beats is a real silence, not network jitter.
+        Returns True when at least one user was removed.
         """
         now = time.time()
+        removed = False
         for k in list(self.active_users):
             if now - self.active_users[k].get("ts", 0) > ttl:
                 del self.active_users[k]
+                removed = True
+        return removed

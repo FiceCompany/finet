@@ -99,8 +99,8 @@ DYNAMIC = {
                     "connections", "connections_desc", "server", "server_desc"),
     # The t2t transcript builds "your_<kind>" / "peer_<kind>" for the kinds it
     # renders as attachments — anything else falls through to a plain line.
-    "your_": ("photo", "file"),
-    "peer_": ("photo", "file"),
+    "your_": ("photo", "video", "file"),
+    "peer_": ("photo", "video", "file"),
 }
 for prefix, suffixes in DYNAMIC.items():
     absent = [f"{prefix}{s}" for s in suffixes if f"{prefix}{s}" not in ru or f"{prefix}{s}" not in en]

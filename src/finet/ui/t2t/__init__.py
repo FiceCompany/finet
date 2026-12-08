@@ -46,6 +46,13 @@ from finet.network.webrtc.session import VoiceSession, AIORTC_AVAILABLE, AUDIO_I
 from finet.ui import dsstyle, icons as finet_icons, motion
 from finet.ui.composer import Composer
 from finet.ui.i18n import T
+from finet.ui.media import (
+    MULTIMEDIA_AVAILABLE,
+    VIDEO_DIALOG_FILTER,
+    VIDEO_SUFFIXES,
+    VideoPlayerDialog,
+    is_video_name,
+)
 from finet.ui.widgets.audio import RingbackTone, play_audio_file, stop_all_audio, stop_channel
 from finet.ui.widgets import (
     PROFILE_HREF_PREFIX,
@@ -157,13 +164,21 @@ class CallDialog(QDialog):
         super().__init__(parent)
         self.setObjectName("CallMiniWidget")
         self.setModal(False)
-        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
-        self.setMinimumWidth(360)
+        self.setMinimumWidth(340)
         self.on_answer = None
         self.on_reject = None
         self.on_hangup = None
         self.on_mute = None
         self.on_deafen = None
+
+        self._host_parent = parent
+        self._dock_container = None
+        self._dock_layout = None
+        self._detached = parent is None
+        self._pinned_top = parent is None
+        self._reparenting = False
+        if self._detached:
+            self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, self._pinned_top)
 
         self._state = "idle"
         self._peer_name = ""
@@ -175,8 +190,8 @@ class CallDialog(QDialog):
         self._timer.timeout.connect(self._tick)
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(14, 12, 14, 12)
-        lay.setSpacing(10)
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(8)
 
         header = QFrame()
         header.setStyleSheet(
@@ -211,8 +226,26 @@ class CallDialog(QDialog):
         info_col.addWidget(self.status_label)
         info_col.addWidget(self.remote_state_label)
 
+        win_ctrl = QVBoxLayout()
+        win_ctrl.setContentsMargins(0, 0, 0, 0)
+        win_ctrl.setSpacing(4)
+        self.btn_detach = QPushButton(T("call_detach"))
+        self.btn_detach.setAutoDefault(False)
+        self.btn_detach.setDefault(False)
+        self.btn_detach.setVisible(False)
+        self.btn_detach.clicked.connect(self.toggle_detached)
+        self.btn_pin_top = QPushButton(T("call_pin_top"))
+        self.btn_pin_top.setCheckable(True)
+        self.btn_pin_top.setChecked(self._pinned_top)
+        self.btn_pin_top.setAutoDefault(False)
+        self.btn_pin_top.setDefault(False)
+        self.btn_pin_top.toggled.connect(self.set_pinned_top)
+        win_ctrl.addWidget(self.btn_detach)
+        win_ctrl.addWidget(self.btn_pin_top)
+
         head_row.addWidget(self.avatar, 0, Qt.AlignmentFlag.AlignTop)
         head_row.addLayout(info_col, 1)
+        head_row.addLayout(win_ctrl, 0)
 
         btns = QHBoxLayout()
         btns.setSpacing(8)
@@ -356,6 +389,74 @@ class CallDialog(QDialog):
         self.btn_deafen.setToolTip(T("call_mute_all_hint"))
         self.btn_mute.setText(T("call_mute_me_on") if self.btn_mute.isChecked() else T("call_mute_me"))
         self.btn_deafen.setText(T("call_mute_all_on") if self.btn_deafen.isChecked() else T("call_mute_all"))
+        self.btn_detach.setText(T("call_dock") if self._detached else T("call_detach"))
+        self.btn_pin_top.setText(T("call_pin_top"))
+
+    def bind_dock(self, container: QWidget, layout: QVBoxLayout, host_parent: QWidget) -> None:
+        self._dock_container = container
+        self._dock_layout = layout
+        self._host_parent = host_parent
+        self.btn_detach.setVisible(True)
+        self.dock()
+
+    def toggle_detached(self) -> None:
+        if self._detached:
+            self.dock()
+        else:
+            self.detach()
+
+    def dock(self) -> None:
+        if self._dock_layout is None or self._dock_container is None:
+            return
+        self._reparenting = True
+        try:
+            self._detached = False
+            self._pinned_top = False
+            self.btn_pin_top.blockSignals(True)
+            self.btn_pin_top.setChecked(False)
+            self.btn_pin_top.blockSignals(False)
+            self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, False)
+            self.setParent(self._dock_container, Qt.WindowType.Widget)
+            self._dock_layout.addWidget(self)
+            self.btn_detach.setText(T("call_detach"))
+            active = self._state != "idle"
+            self._dock_container.setVisible(active)
+            self.setVisible(active)
+        finally:
+            self._reparenting = False
+
+    def detach(self) -> None:
+        self._reparenting = True
+        try:
+            if self._dock_layout is not None:
+                self._dock_layout.removeWidget(self)
+            if self._dock_container is not None:
+                self._dock_container.setVisible(False)
+            self._detached = True
+            self.setParent(self._host_parent, Qt.WindowType.Window)
+            self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, self._pinned_top)
+            self.btn_detach.setText(T("call_dock"))
+            if self._state != "idle":
+                self.show()
+                self.raise_()
+                self.activateWindow()
+        finally:
+            self._reparenting = False
+
+    def set_pinned_top(self, checked: bool) -> None:
+        self._pinned_top = bool(checked)
+        if self._pinned_top and not self._detached:
+            self.detach()
+            return
+        self._reparenting = True
+        try:
+            was_visible = self.isVisible()
+            self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, self._pinned_top)
+            if was_visible and self._detached:
+                self.show()
+                self.raise_()
+        finally:
+            self._reparenting = False
 
     def set_state(self, state: str, name: str | None = None) -> None:
         if state != "idle":
@@ -421,6 +522,9 @@ class CallDialog(QDialog):
         self.status_label.setText(T("call_in_call", time=f"{m:02d}:{s:02d}"))
 
     def closeEvent(self, event) -> None:
+        if self._reparenting:
+            event.accept()
+            return
         self._stop_timer()
         if not self._closing:
             self._closing = True
@@ -521,25 +625,14 @@ class T2TView(QWidget):
 
         left = QWidget()
         left_l = QVBoxLayout(left)
-        self.mode_tabs = QTabWidget()
         self.list_enet = QListWidget()
-        self.list_local = QListWidget()
-        # The conversation column reads like a Discord sidebar: charcoal rows,
-        # round avatars, a pill on the selected chat.
-        for lw in (self.list_enet, self.list_local):
-            dsstyle.apply_ds_list(lw)
-        dsstyle.style_list(self.mode_tabs)
-        self.mode_tabs.addTab(self.list_enet, T("enet"))
-        self.mode_tabs.addTab(self.list_local, T("locals"))
-        self.mode_tabs.currentChanged.connect(self._mode_changed)
+        dsstyle.apply_ds_list(self.list_enet)
         self.list_enet.itemClicked.connect(lambda it: self._select_contact(it, "enet"))
-        self.list_local.itemClicked.connect(lambda it: self._select_contact(it, "locals"))
         # A chat the user never asked for has to be removable by hand too.
-        for lw in (self.list_enet, self.list_local):
-            lw.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-            lw.customContextMenuRequested.connect(
-                lambda pos, w=lw: self._contact_menu(w, pos)
-            )
+        self.list_enet.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.list_enet.customContextMenuRequested.connect(
+            lambda pos, w=self.list_enet: self._contact_menu(w, pos)
+        )
 
         search_row = QHBoxLayout()
         self.search = QLineEdit()
@@ -550,7 +643,7 @@ class T2TView(QWidget):
         search_row.addWidget(self.btn_find)
 
         left_l.addLayout(search_row)
-        left_l.addWidget(self.mode_tabs)
+        left_l.addWidget(self.list_enet)
 
         right = QWidget()
         right_l = QVBoxLayout(right)
@@ -566,6 +659,10 @@ class T2TView(QWidget):
         #: (translation key, kwargs) of the delivery line, so a language switch
         #: redraws it without losing which fact it was showing.
         self._delivery_recipe: tuple[str, dict] | None = None
+        self._call_dock = QWidget()
+        self._call_dock_layout = QVBoxLayout(self._call_dock)
+        self._call_dock_layout.setContentsMargins(0, 0, 0, 0)
+        self._call_dock.setVisible(False)
         self.chat = QTextBrowser()
         self.chat.setOpenExternalLinks(False)
         self.chat.setOpenLinks(False)
@@ -598,17 +695,20 @@ class T2TView(QWidget):
         self.input.setPlaceholderText(T("t2t_input_hint"))
         self.input.returnPressed.connect(self._send)
         self.input.image_pasted.connect(self._attach_path)
-        self.composer = Composer(self.input, actions=("attach", "photo", "call"))
+        self.composer = Composer(self.input, actions=("attach", "photo", "video", "call"))
         self.btn_send = self.composer.btn_send
         self.btn_send.clicked.connect(self._send)
         self.btn_photo = self.composer.action("photo")
         self.btn_photo.clicked.connect(lambda: self._send_file(True))
+        self.btn_video = self.composer.action("video")
+        self.btn_video.clicked.connect(self._send_video)
         self.btn_file = self.composer.action("attach")
         self.btn_file.clicked.connect(lambda: self._send_file(False))
         self.btn_call = self.composer.action("call")
         self.btn_call.clicked.connect(self._start_call)
         for btn, key in ((self.btn_send, "send"), (self.btn_photo, "photo"),
-                         (self.btn_file, "attach"), (self.btn_call, "call")):
+                         (self.btn_video, "video"), (self.btn_file, "attach"),
+                         (self.btn_call, "call")):
             btn.setText(T(key))
         # The line a reply answers is shown above the input, not inside it: the
         # text being typed is the user's and must not be mixed with a quote.
@@ -644,6 +744,7 @@ class T2TView(QWidget):
         right_l.addWidget(self.crypto_status)
         right_l.addWidget(self.call_status)
         right_l.addWidget(self.delivery_status)
+        right_l.addWidget(self._call_dock)
         right_l.addLayout(hist_row_q)
         right_l.addWidget(self.hist_results)
         right_l.addWidget(self.chat, 1)
@@ -679,6 +780,10 @@ class T2TView(QWidget):
         self._draft_timer.setInterval(400)
         self._draft_timer.timeout.connect(self._save_draft)
         self.input.textChanged.connect(lambda _t: self._draft_timer.start())
+        #: Sent local paths so clicking own attachments in chat opens them cleanly.
+        self._sent_file_paths: set[Path] = set()
+        #: Files waiting for a peer's E2EE key: (mode, target) -> [(Path, is_photo, is_video)].
+        self._pending_files: dict[tuple[str, str], list[tuple[Path, bool, bool]]] = {}
         try:
             self.network.chat_states_ready.connect(self.on_chat_states)
             self.network.chat_unread_changed.connect(self.on_chat_unread)
@@ -688,6 +793,7 @@ class T2TView(QWidget):
             self.network.contact_history.connect(self.on_contact_history)
             self.network.outbox_changed.connect(self.on_outbox_changed)
             self.network.outbox_retry.connect(self.on_outbox_retry)
+            self.network.t2t_file_progress.connect(self._on_t2t_file_progress)
         except Exception:
             pass
         #: A search hit the open page does not contain: (chat id, message id),
@@ -702,11 +808,10 @@ class T2TView(QWidget):
         QTimer.singleShot(0, self.load_contacts)
 
     def retranslate(self) -> None:
-        self.mode_tabs.setTabText(0, T("enet"))
-        self.mode_tabs.setTabText(1, T("locals"))
-        self.search.setPlaceholderText(T("search_nid") if self.current_mode == "enet" else T("search_linklocal"))
+        self.search.setPlaceholderText(T("search_nid"))
         self.btn_send.setText(T("send"))
         self.btn_photo.setText(T("photo"))
+        self.btn_video.setText(T("video"))
         self.btn_file.setText(T("attach"))
         self.btn_call.setText(T("call"))
         self._refresh_pin_button()
@@ -750,9 +855,13 @@ class T2TView(QWidget):
 
     def focus_call(self) -> None:
         if self._call_dialog is not None:
-            self._call_dialog.show()
-            self._call_dialog.raise_()
-            self._call_dialog.activateWindow()
+            if not self._call_dialog._detached:
+                self._call_dock.setVisible(True)
+                self._call_dialog.show()
+            else:
+                self._call_dialog.show()
+                self._call_dialog.raise_()
+                self._call_dialog.activateWindow()
 
     def toggle_call_mute(self) -> None:
         if self._call_dialog is not None and self._call_dialog.btn_mute.isVisible():
@@ -785,15 +894,20 @@ class T2TView(QWidget):
         self._call_peer_display = display
         dlg = self._ensure_call_dialog()
         dlg.set_state(state, display)
-        if not dlg.isVisible():
+        if not dlg._detached:
+            self._call_dock.setVisible(True)
             dlg.show()
-        dlg.raise_()
-        dlg.activateWindow()
+        else:
+            if not dlg.isVisible():
+                dlg.show()
+            dlg.raise_()
+            dlg.activateWindow()
         self._emit_call_activity()
 
     def _ensure_call_dialog(self) -> "CallDialog":
         if self._call_dialog is None:
             dlg = CallDialog(self)
+            dlg.bind_dock(self._call_dock, self._call_dock_layout, self)
             dlg.on_answer = self._accept_pending_call
             dlg.on_reject = self._reject_pending_call
             dlg.on_hangup = self._hangup
@@ -805,7 +919,9 @@ class T2TView(QWidget):
     def _close_call_dialog(self) -> None:
         dlg = self._call_dialog
         self._call_dialog = None
+        self._call_dock.setVisible(False)
         if dlg is not None:
+            dlg._reparenting = True
             dlg.set_state("idle")
             dlg.close()
             dlg.deleteLater()
@@ -1013,13 +1129,6 @@ class T2TView(QWidget):
                 persist=False,
             )
 
-    def _mode_changed(self, idx: int) -> None:
-        self.current_mode = "enet" if idx == 0 else "locals"
-        self.search.setPlaceholderText(
-            T("search_nid") if self.current_mode == "enet" else T("search_linklocal")
-        )
-        self._update_crypto_status()
-
     def _select_contact(self, item: QListWidgetItem, mode: str) -> None:
         data = item.data(Qt.ItemDataRole.UserRole) or {}
         cid = data.get("id", "")
@@ -1125,8 +1234,6 @@ class T2TView(QWidget):
         nid = (nid or "").strip()
         if not nid or self._is_own_profile({"nid": nid}):
             return
-        if self.mode_tabs.currentIndex() != 0:
-            self.mode_tabs.setCurrentIndex(0)
         self.current_mode = "enet"
         peer = None
         if self.network.node:
@@ -1169,29 +1276,9 @@ class T2TView(QWidget):
         q = self.search.text().strip()
         if not q or self._is_own_profile({"nid": q, "linklocal": q}):
             return
-        mode = self.current_mode
-        if mode == "enet":
-            self.network.submit({"op": "lookup_nid", "nid": q})
-            self.open_chat_with(q)
-        else:
-            profile = {"name": q, "linklocal": q, "nid": "", "color": "#88ff88", "n_font": "Verdana", "m_font": "Consolas"}
-            # The address may have been announced (or messaged us) earlier; use
-            # the name we already know instead of showing the raw linklocal.
-            known = self.svc.known_profile("locals", q) or {}
-            if known.get("name"):
-                profile["name"] = known["name"]
-                profile["nid"] = known.get("nid") or ""
-            if self.network.node:
-                for p in self.network.node.list_lan_peers():
-                    if p.get("linklocal") == q:
-                        profile["name"] = p.get("name", profile["name"])
-                        profile["nid"] = p.get("nid", "")
-                        break
-            self._add_contact_ui("locals", profile, "")
-            # Selecting the row goes through the same path as a click, so the
-            # stored history, draft and read state come with the chat instead
-            # of a bare title over an empty pane.
-            self._open_chat_by_id(self.svc.contact_id("locals", linklocal=q))
+        self.current_mode = "enet"
+        self.network.submit({"op": "lookup_nid", "nid": q})
+        self.open_chat_with(q)
 
     def _is_own_profile(self, profile: dict) -> bool:
         """Whether an announcement, message or search result is this account.
@@ -1213,12 +1300,16 @@ class T2TView(QWidget):
     def _add_contact_ui(self, mode: str, profile: dict, peer_id: str, persist: bool = True) -> None:
         if self._is_own_profile(profile):
             return
+        if mode != "enet":
+            # LAN-only devices belong in the dedicated Local tab, not T2T.
+            self.svc.remember_profile(profile)
+            return
         cid = self.svc.contact_id(mode, profile.get("nid", ""), profile.get("linklocal", ""))
         # Merged into what is already known, and carrying the pinned key: a
         # keyless description (a LAN announce, a typed-in contact) must neither
         # erase the key in memory nor overwrite the saved contact without it.
         self.svc.remember_profile(profile)
-        target = profile.get("linklocal", "") if mode == "locals" else profile.get("nid", "")
+        target = profile.get("nid", "")
         merged = dict(self._contacts[mode].get(cid) or {})
         incoming = dict(profile)
         # A rich presence names both media fields, so an empty one means the
@@ -1245,7 +1336,7 @@ class T2TView(QWidget):
             merged["peer_id"] = peer_id
         profile = merged
         self._contacts[mode][cid] = profile
-        lw = self.list_enet if mode == "enet" else self.list_local
+        lw = self.list_enet
         # update or add
         existing_item = None
         for i in range(lw.count()):
@@ -1394,7 +1485,8 @@ class T2TView(QWidget):
 
     def _apply_pin_markers(self) -> None:
         """Show which contacts are pinned, without disturbing the selection."""
-        for lw in (self.list_enet, self.list_local):
+        lw = self.list_enet
+        if True:
             for i in range(lw.count()):
                 item = lw.item(i)
                 if item is None:
@@ -1552,7 +1644,7 @@ class T2TView(QWidget):
 
     def _open_chat_by_id(self, cid: str) -> bool:
         """Select a stored conversation from the list, if it is in it."""
-        for lw, mode in ((self.list_enet, "enet"), (self.list_local, "locals")):
+        for lw, mode in ((self.list_enet, "enet"),):
             for i in range(lw.count()):
                 it = lw.item(i)
                 if it and (it.data(Qt.ItemDataRole.UserRole) or {}).get("id") == cid:
@@ -1637,16 +1729,22 @@ class T2TView(QWidget):
                 if glyph:
                     status_mark = f" <span style='color:{color};'>{glyph}</span>"
             self.chat.append(f"{anchor}{quote}<b>{who}:</b> {html.escape(body)}{status_mark}")
-        elif kind in ("photo", "file"):
+        elif kind in ("photo", "video", "file"):
             own = direction == "out"
             label = T(f'{"your" if own else "peer"}_{kind}')
             name = html.escape(str(meta.get("name") or T("attach_kind_file")))
             local = str(meta.get("local_path") or "")
             url = QUrl.fromLocalFile(local).toString() if local else ""
-            if kind == "photo" and url:
-                self.chat.append(f"{anchor}{quote}<b>{label}</b><br><img src='{url}' width='400'>")
-            elif url:
-                self.chat.append(f"{anchor}{quote}<b>{label}</b> <a href='{url}'>{name}</a>")
+            safe_url = html.escape(url, quote=True) if url else ""
+            if own and local:
+                try:
+                    self._sent_file_paths.add(Path(local).resolve())
+                except (OSError, ValueError):
+                    pass
+            if kind == "photo" and safe_url:
+                self.chat.append(f"{anchor}{quote}<b>{label}</b><br><img src='{safe_url}' width='400'><br><i>{name}</i>")
+            elif safe_url:
+                self.chat.append(f"{anchor}{quote}<b>{label}</b> <a href='{safe_url}'>{name}</a>")
             else:
                 self.chat.append(f"{anchor}{quote}<b>{label}</b> {name}")
         else:
@@ -1773,7 +1871,7 @@ class T2TView(QWidget):
         )
         self.reply_bar.setVisible(True)
 
-    def _attach_path(self, path: str, is_photo: bool | None = None) -> None:
+    def _attach_path(self, path: str, is_photo: bool | None = None, is_video: bool | None = None) -> None:
         """Send a file that is already on disk: picked, dropped, or pasted."""
         if not self.current_target:
             return
@@ -1781,8 +1879,13 @@ class T2TView(QWidget):
         if not src.is_file():
             QMessageBox.warning(self, T("msg_err"), T("t2t_not_a_file"))
             return
+        suffix = src.suffix.lower()
+        if is_video is None:
+            is_video = (not bool(is_photo)) and suffix in VIDEO_SUFFIXES
         if is_photo is None:
-            is_photo = src.suffix.lower() in PHOTO_SUFFIXES
+            is_photo = (not is_video) and suffix in PHOTO_SUFFIXES
+        elif is_photo and suffix not in PHOTO_SUFFIXES:
+            is_photo = False
         try:
             size = src.stat().st_size
         except OSError:
@@ -1790,26 +1893,52 @@ class T2TView(QWidget):
         mode, target = self.current_mode, self.current_target
         if not self.svc.has_key(mode, target):
             self.svc.request_key(mode, target)
+            q = self._pending_files.setdefault((mode, target), [])
+            if len(q) < 4:
+                q.append((src, bool(is_photo), bool(is_video)))
             QMessageBox.information(self, T("msg_err"), T("t2t_file_waiting_key"))
             return
+        self._dispatch_file(mode, target, src, size, bool(is_photo), bool(is_video))
+
+    def _dispatch_file(
+        self,
+        mode: str,
+        target: str,
+        src: Path,
+        size: int,
+        is_photo: bool,
+        is_video: bool,
+    ) -> None:
         try:
-            file_id = self.svc.send_file(mode, target, src, is_photo)
+            file_id = self.svc.send_file(mode, target, src, is_photo, is_video=is_video)
         except Exception as e:
             QMessageBox.warning(self, T("msg_err"), T(str(e)))
             return
-        url = QUrl.fromLocalFile(str(src)).toString()
+        try:
+            self._sent_file_paths.add(src.resolve())
+        except (OSError, ValueError):
+            pass
+        url = html.escape(QUrl.fromLocalFile(str(src)).toString(), quote=True)
         name = html.escape(src.name)
+        anchor = f'<a name="{html.escape(str(file_id or ""), quote=True)}"></a>' if file_id else ""
         if is_photo:
-            self.chat.append(
-                f"<b>{T('your_photo')}</b><br><img src='{url}' width='400'><br><i>{name}</i>"
-            )
+            line = f"{anchor}<b>{T('your_photo')}</b><br><img src='{url}' width='400'><br><i>{name}</i>"
+        elif is_video:
+            line = f"{anchor}<b>{T('your_video')}</b> <a href='{url}'>{name}</a>"
         else:
-            self.chat.append(f"<b>{T('your_file')}</b> <a href='{url}'>{name}</a>")
-        cid = self.current_contact_id
+            line = f"{anchor}<b>{T('your_file')}</b> <a href='{url}'>{name}</a>"
+        cid = self.svc.contact_id(
+            mode,
+            target if mode != "locals" else "",
+            target if mode == "locals" else "",
+        )
+        if cid == self.current_contact_id:
+            self.chat.append(line)
         self._persist_contact(cid)
         if file_id:
             self._mark_rendered(cid, file_id)
             self._note_line(file_id, "You", src.name)
+        kind_name = "photo" if is_photo else ("video" if is_video else "file")
         if self.network._loop and cid and file_id:
             # The transferred file is kept in place, so the history entry
             # can show it again after a restart.
@@ -1820,12 +1949,13 @@ class T2TView(QWidget):
                     "contact_id": cid,
                     "direction": "out",
                     "body": "",
-                    "kind": "photo" if is_photo else "file",
+                    "kind": kind_name,
                     "meta": {
                         "name": src.name,
                         "size": size,
                         "local_path": str(src),
                         "is_photo": bool(is_photo),
+                        "is_video": bool(is_video),
                     },
                     "ts": time.time(),
                 }
@@ -2117,10 +2247,22 @@ class T2TView(QWidget):
     def _send_file(self, is_photo: bool) -> None:
         if not self.current_target:
             return
-        path, _ = QFileDialog.getOpenFileName(self, T("attach"))
+        if is_photo:
+            filt = "Images (*.png *.jpg *.jpeg *.gif *.bmp *.webp);;All files (*)"
+            path, _ = QFileDialog.getOpenFileName(self, T("photo"), "", filt)
+        else:
+            path, _ = QFileDialog.getOpenFileName(self, T("attach"))
         if not path:
             return
-        self._attach_path(path, is_photo=is_photo)
+        self._attach_path(path, is_photo=is_photo, is_video=False)
+
+    def _send_video(self) -> None:
+        if not self.current_target:
+            return
+        path, _ = QFileDialog.getOpenFileName(self, T("video"), "", VIDEO_DIALOG_FILTER)
+        if not path:
+            return
+        self._attach_path(path, is_photo=False, is_video=True)
 
     def _resolve_mode_and_target(self, sender: dict, transport: str = "") -> tuple[str, str]:
         sender_nid = sender.get("nid", "")
@@ -2275,6 +2417,17 @@ class T2TView(QWidget):
             # Stored → "delivered"; on screen → "read" as well.  A duplicate is
             # acknowledged the same way because our first receipt may be gone.
             self._queue_receipt(cid, msg_id, mode, target)
+        elif kind == "file_progress":
+            sender = handled.get("sender") or {}
+            if sender:
+                mode, _target = self._resolve_mode_and_target(sender, handled.get("transport", ""))
+                cid = self.svc.contact_id(mode, sender.get("nid", ""), sender.get("linklocal", ""))
+                if cid and cid == self.current_contact_id:
+                    got = int(handled.get("got") or 0)
+                    total = max(1, int(handled.get("total") or 1))
+                    pct = min(99, got * 100 // total)
+                    fname = str(handled.get("name") or T("attach_kind_file"))
+                    self.delivery_status.setText(f"↓ {fname}: {pct}%")
         elif kind == "file_done":
             sender = handled.get("sender") or {}
             mode, target = self._resolve_mode_and_target(sender, handled.get("transport", ""))
@@ -2283,24 +2436,31 @@ class T2TView(QWidget):
                 self._add_contact_ui(mode, sender, peer_id)
                 cid = self.svc.contact_id(mode, sender.get("nid", ""), sender.get("linklocal", ""))
             path = handled.get("path", "")
-            url = QUrl.fromLocalFile(path).toString() if path else ""
-            name = html.escape(handled.get("name") or Path(path).name or T("attach_kind_file"))
+            url = html.escape(QUrl.fromLocalFile(path).toString(), quote=True) if path else ""
+            raw_name = str(handled.get("name") or Path(path).name or T("attach_kind_file"))
+            name = html.escape(raw_name)
+            fid = str(handled.get("file_id") or "")
+            anchor = f'<a name="{html.escape(fid, quote=True)}"></a>' if fid else ""
             is_photo = bool(handled.get("is_photo"))
+            is_video = bool(handled.get("is_video")) or (not is_photo and is_video_name(raw_name))
             if is_photo and url:
-                line = f"<b>{T('peer_photo')}</b><br><img src='{url}' width='400'><br><i>{name}</i>"
+                line = f"{anchor}<b>{T('peer_photo')}</b><br><img src='{url}' width='400'><br><i>{name}</i>"
+            elif is_video and url:
+                line = f"{anchor}<b>{T('peer_video')}</b> <a href='{url}'>{name}</a>"
             elif url:
-                line = f"<b>{T('peer_file')}</b> <a href='{url}'>{name}</a>"
+                line = f"{anchor}<b>{T('peer_file')}</b> <a href='{url}'>{name}</a>"
             else:
                 line = ""
             live = bool(cid) and cid == self.current_contact_id
             auto_open = bool(cid) and not self.current_contact_id
             if (live or auto_open) and line:
-                self._note_line(str(handled.get("file_id") or ""), str(sender.get("name") or T("member_unknown")), str(handled.get("name") or Path(path).name or ""))
+                self._note_line(fid, str(sender.get("name") or T("member_unknown")), raw_name)
             if live and line:
+                if fid:
+                    self._mark_rendered(cid, fid)
                 self.chat.append(line)
-            fid = str(handled.get("file_id") or "")
-            if fid:
-                self._mark_rendered(cid, fid)
+                self._refresh_delivery_status()
+            kind_name = "photo" if is_photo else ("video" if is_video else "file")
             if self.network._loop and cid and fid:
                 self.network.submit(
                     {
@@ -2309,12 +2469,13 @@ class T2TView(QWidget):
                         "contact_id": cid,
                         "direction": "in",
                         "body": "",
-                        "kind": "photo" if handled.get("is_photo") else "file",
+                        "kind": kind_name,
                         "meta": {
-                            "name": handled.get("name") or Path(path).name or T("attach_kind_file"),
+                            "name": raw_name,
                             "size": int(handled.get("size") or 0),
                             "local_path": path,
-                            "is_photo": bool(handled.get("is_photo")),
+                            "is_photo": is_photo,
+                            "is_video": is_video,
                         },
                         "ts": time.time(),
                     }
@@ -2324,6 +2485,8 @@ class T2TView(QWidget):
                 # file now rather than wait on a history query.
                 self._adopt_chat(mode, cid, target, sender)
                 if line:
+                    if fid:
+                        self._mark_rendered(cid, fid)
                     self.chat.append(line)
             if cid and not self._reader_present(cid):
                 if self.network._loop:
@@ -2379,6 +2542,15 @@ class T2TView(QWidget):
                 # Updating the contact stores their key — and sends whatever
                 # was waiting for it.
                 self._add_contact_ui(mode, sender, peer_id)
+            ident = sender.get("linklocal", "") if mode == "locals" else sender.get("nid", "")
+            queued_files = self._pending_files.pop((mode, str(ident or "")), [])
+            if queued_files and self.svc.has_key(mode, str(ident or "")):
+                for fpath, fp_photo, fp_video in queued_files:
+                    try:
+                        if fpath.is_file():
+                            self._dispatch_file(mode, str(ident), fpath, fpath.stat().st_size, fp_photo, fp_video)
+                    except OSError:
+                        pass
             # Answer with our own profile so the initiator gets our key too.
             self._maybe_send_presence(mode, sender, handled["payload"])
             self._update_crypto_status()
@@ -2538,12 +2710,30 @@ class T2TView(QWidget):
         nid = unquote(link[len(PROFILE_HREF_PREFIX):])
         ProfileDialog(self._profile_for(nid), self).exec()
 
+    def _on_t2t_file_progress(self, event: dict) -> None:
+        ev = dict(event or {})
+        cid = str(ev.get("contact_id") or "")
+        state = str(ev.get("state") or "")
+        name = str(ev.get("name") or T("attach_kind_file"))
+        if state == "sending":
+            if cid == self.current_contact_id:
+                got = int(ev.get("got") or 0)
+                total = max(1, int(ev.get("total") or 1))
+                self.delivery_status.setText(f"↑ {name}: {min(99, got * 100 // total)}%")
+        elif state == "done":
+            if cid == self.current_contact_id:
+                self._refresh_delivery_status()
+        elif state == "failed":
+            reason = str(ev.get("error") or "failed")
+            if cid == self.current_contact_id:
+                self.chat.append(system_html(T("t2t_file_failed", reason=reason)))
+                self._refresh_delivery_status()
+
     def _handle_chat_link(self, url: QUrl) -> None:
         """Open a chat link, restricted to safe schemes and known folders.
 
-        A ``file:`` anchor is only honoured inside the temp cache and the
-        downloads folder: anything else could be used to make the user launch
-        an arbitrary executable.
+        A ``file:`` anchor is only honoured inside the temp cache, the
+        downloads folder, or files the user themselves just sent.
         """
         if url.toString().startswith(PROFILE_HREF_PREFIX):
             self._open_profile_link(url.toString())
@@ -2554,8 +2744,16 @@ class T2TView(QWidget):
             except (OSError, ValueError):
                 return
             roots = [TEMP_DIR.resolve(), account_downloads_dir(self.account).resolve()]
-            if any(target.is_relative_to(root) for root in roots):
-                QDesktopServices.openUrl(url)
+            allowed = target in self._sent_file_paths or any(target.is_relative_to(root) for root in roots)
+            if not allowed:
+                return
+            if is_video_name(target.name) and MULTIMEDIA_AVAILABLE and target.is_file():
+                try:
+                    VideoPlayerDialog(target, parent=self).exec()
+                    return
+                except Exception:
+                    logger.debug("video player dialog failed; falling back to shell open", exc_info=True)
+            QDesktopServices.openUrl(url)
             return
         if url.scheme() in ("http", "https"):
             QDesktopServices.openUrl(url)

@@ -143,21 +143,19 @@ def test_mesh_handshake_is_not_a_chat() -> None:
                    "profile": dict(profile, name="RELAY", nid="NIDRELAY")})
     check("a mesh neighbour does not join the Fi.net list", names(alice.list_enet) == [],
           str(names(alice.list_enet)))
-    check("neither does a relay", "RELAY" not in names(alice.list_local),
-          str(names(alice.list_local)))
+    check("neither does a relay", "RELAY" not in names(alice.list_enet),
+          str(names(alice.list_enet)))
     check("and nothing is written to the database", ops_of(alice, "save_contact") == [],
           str(ops_of(alice, "save_contact")))
 
 
 def test_local_announce_is_not_a_chat() -> None:
-    print("\n-- discovery: a machine on the LAN is not a chat --")
+    print("\n-- discovery: a machine on the LAN is not a T2T chat --")
     wire = Wire()
     alice, _, _ = make_view(wire, "LANVIEW")
     announce = {"peer_id": "", "mode": "locals", "linklocal": "fe80::1", "nid": "NIDLAN",
                 "name": "BRAVO", "host": "10.0.0.7", "port": 9400, "peer_key": "x"}
     alice.on_peer(announce)
-    check("an announce does not open a Fi.Locals chat",
-          names(alice.list_local) == [], str(names(alice.list_local)))
     check("nothing is written to the database", ops_of(alice, "save_contact") == [],
           str(ops_of(alice, "save_contact")))
     check("and it does not appear in Fi.net", names(alice.list_enet) == [],
@@ -166,38 +164,20 @@ def test_local_announce_is_not_a_chat() -> None:
           alice.svc.known_profile("locals", "fe80::1").get("name") == "BRAVO",
           str(alice.svc.known_profile("locals", "fe80::1")))
 
-    # A chat the user started themselves still learns the announced name.
-    alice.mode_tabs.setCurrentIndex(1)
-    alice.search.setText("fe80::1")
-    alice._find()
-    check("searching the address opens the chat the user asked for",
-          names(alice.list_local) == ["BRAVO"], str(names(alice.list_local)))
-    alice.on_peer(dict(announce, name="BRAVO-2"))
-    check("a later announce updates that chat instead of adding another",
-          names(alice.list_local) == ["BRAVO-2"], str(names(alice.list_local)))
-
 
 def test_writing_saves_the_local_chat() -> None:
-    print("\n-- discovery: the first line saves the chat --")
+    print("\n-- discovery: writing saves an Enet chat explicitly --")
     wire = Wire()
     alice, _, _ = make_view(wire, "WRITER")
-    alice.mode_tabs.setCurrentIndex(1)
-    alice.search.setText("fe80::9")
+    alice.search.setText("NIDWRITELOCAL")
     alice._find()
-    alice.on_peer({"peer_id": "", "mode": "locals", "linklocal": "fe80::9", "nid": "NIDW",
-                   "name": "NEIGHBOUR", "host": "10.0.0.8", "port": 9400})
-    cid = alice.svc.contact_id("locals", linklocal="fe80::9")
-    alice.current_mode, alice.current_target, alice.current_contact_id = "locals", "fe80::9", cid
+    cid = alice.svc.contact_id("enet", nid="NIDWRITELOCAL")
+    alice.current_mode, alice.current_target, alice.current_contact_id = "enet", "NIDWRITELOCAL", cid
     alice.input.setText("привет, сосед")
     alice._send()
     saves = [op["contact"] for op in ops_of(alice, "save_contact")]
-    check("writing to a machine on the LAN saves the chat",
-          any(c.get("id") == cid and c.get("mode") == "locals" for c in saves), str(saves))
-    check("under its local id only", saves and all(c.get("id") == cid for c in saves),
-          str(saves))
-    check("and the saved profile carries what the machine announced",
-          saves[-1]["profile_json"].get("name") == "NEIGHBOUR",
-          str(saves[-1]["profile_json"]))
+    check("writing to a contact saves the chat",
+          any(c.get("id") == cid and c.get("mode") == "enet" for c in saves), str(saves))
 
 
 def test_stranger_presence_is_answered_but_not_listed() -> None:
@@ -294,8 +274,8 @@ def test_old_discovery_rows_are_cleared() -> None:
     check("…and deleted from the database, not just hidden",
           any(op["contact_id"] == "enet:NIDJUNK" for op in ops_of(view, "delete_contact")),
           str(ops_of(view, "delete_contact")))
-    check("a keyless locals sighting is dropped too",
-          "NEIGHBOUR" not in names(view.list_local), str(names(view.list_local)))
+    check("a keyless locals sighting is not listed in T2T",
+          "NEIGHBOUR" not in names(view.list_enet), str(names(view.list_enet)))
     check("a contact with their key stays", "FRIEND" in names(view.list_enet),
           str(names(view.list_enet)))
     check("a contact with a conversation stays", "BOSS" in names(view.list_enet),

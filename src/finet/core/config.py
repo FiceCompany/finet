@@ -217,6 +217,9 @@ PROTOCOL_T2T = "/finet/t2t/1.0.0"
 PROTOCOL_SERVER = "/finet/server/1.0.0"
 PROTOCOL_BOARD = "/finet/board/1.0.0"
 PROTOCOL_SIGNALING = "/finet/signaling/1.0.0"
+PROTOCOL_LOCAL = "/finet/local/1.0.0"
+LOCAL_MAX_BYTES = int(2.5 * 1024 * 1024 * 1024)
+LOCAL_CHUNK_BYTES = 256 * 1024
 
 # Limits
 BAYEVERY_MAX_CHARS = 250

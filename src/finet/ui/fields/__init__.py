@@ -317,7 +317,7 @@ class FieldsView(QWidget):
         self.svc.refresh(force=False)
 
     def _merged_rows(self) -> List[Dict[str, Any]]:
-        rows = list(self._rows)
+        rows = [dict(r) for r in self._rows]
         known = {str(r.get("field_id") or "") for r in rows}
         # A joined field that the DHT has not gossiped back yet still belongs
         # in the list: the user is in it, and hiding it looks like data loss.
@@ -340,9 +340,33 @@ class FieldsView(QWidget):
                     "joined": True,
                     "role": role,
                     "offline": True,
-                    "caretaker": {},
+                    "caretaker": {"caretaker_name": str(meta.get("caretaker_name") or "")},
                 }
             )
+        # Overlay the latest live election/role verdict so caretaker changes
+        # show up as soon as `field_roles_changed` arrives.
+        for row in rows:
+            fid = str(row.get("field_id") or "")
+            r_info = self._roles.get(fid)
+            if not isinstance(r_info, dict):
+                continue
+            if r_info.get("role"):
+                row["role"] = str(r_info["role"])
+            ct = dict(row.get("caretaker") or {})
+            for src_key, dst_key in (
+                ("caretaker_nid", "nid"),
+                ("caretaker_peer", "peer_id"),
+                ("host", "host"),
+                ("port", "port"),
+                ("caretaker_name", "caretaker_name"),
+            ):
+                if r_info.get(src_key):
+                    ct[dst_key] = r_info[src_key]
+            row["caretaker"] = ct
+            if r_info.get("online") is not None:
+                row["online"] = int(r_info.get("online") or 0)
+            if r_info.get("total") is not None:
+                row["total"] = int(r_info.get("total") or 0)
         rows.sort(key=lambda r: (not r.get("joined"), str(r.get("name") or "").casefold()))
         return rows
 
@@ -352,6 +376,7 @@ class FieldsView(QWidget):
             (str(r.get("field_id") or ""), str(r.get("name") or ""), str(r.get("role") or ""),
              int(r.get("online") or 0), int(r.get("total") or 0), bool(r.get("joined")),
              bool(r.get("protected")), str((r.get("creator") or {}).get("name") or ""),
+             str((r.get("caretaker") or {}).get("caretaker_name") or (r.get("caretaker") or {}).get("nid") or ""),
              str(r.get("avatar") or ""))
             for r in rows
         )
@@ -414,7 +439,10 @@ class FieldsView(QWidget):
         elif role == "caretaker":
             name_row.addWidget(self._chip(T("fields_caretaker_you"), "fieldChipCaretaker"))
         elif role == "member":
-            name_row.addWidget(self._chip(T("fields_role_member"), "fieldChip"))
+            ct = rec.get("caretaker") or {}
+            cname = str(ct.get("caretaker_name") or ct.get("name") or "")
+            label = T("fields_caretaker_named", name=cname) if cname else T("fields_role_member")
+            name_row.addWidget(self._chip(label, "fieldChip"))
         if rec.get("protected"):
             name_row.addWidget(self._chip(T("fields_locked"), "fieldChipLock"))
         name_row.addStretch(1)

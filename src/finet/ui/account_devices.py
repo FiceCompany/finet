@@ -83,16 +83,30 @@ class DevicePairingDialog(QDialog):
 
 
 class AccountDevicesBox(QGroupBox):
-    def __init__(self, account, password: str, parent=None):
+    def __init__(self, account, password: str, parent=None, network=None):
         super().__init__(T("acct_devices_group"), parent)
         self.account = account
         self.password = password
+        self.network = network
+        self._online_ids: set[str] = set()
+        current_id = str(getattr(account, "device_id", "") or "").strip()
+        if current_id:
+            self._online_ids.add(current_id)
+        if network is not None:
+            node = getattr(network, "node", None)
+            if node is not None and hasattr(node, "online_device_ids"):
+                self._online_ids.update(node.online_device_ids() or [])
+            try:
+                network.network_status.connect(self._on_network_status)
+            except Exception:
+                pass
         layout = QVBoxLayout(self)
         self.current_label = QLabel()
         self.current_label.setWordWrap(True)
         layout.addWidget(self.current_label)
         self.list = QListWidget()
         self.list.setMinimumHeight(96)
+        self.list.currentItemChanged.connect(self._sync_buttons)
         layout.addWidget(self.list)
         row = QHBoxLayout()
         self.btn_pair = QPushButton(T("acct_devices_pair"))
@@ -108,6 +122,37 @@ class AccountDevicesBox(QGroupBox):
         layout.addWidget(self.license_note)
         self._refresh()
 
+    def _on_network_status(self, snapshot: dict) -> None:
+        if not isinstance(snapshot, dict):
+            return
+        ids = snapshot.get("online_device_ids")
+        if ids is None:
+            return
+        revoked = {
+            str(d.get("device_id") or "")
+            for d in devices_mesh.devices(self.account)
+            if isinstance(d, dict) and d.get("revoked")
+        }
+        updated = {str(x) for x in ids if x and str(x) not in revoked}
+        current_id = str(getattr(self.account, "device_id", "") or "").strip()
+        if current_id and current_id not in revoked:
+            updated.add(current_id)
+        if updated != self._online_ids:
+            self._online_ids = updated
+            self._refresh()
+
+    def _sync_buttons(self) -> None:
+        item = self.list.currentItem()
+        if item is None:
+            self.btn_revoke.setEnabled(False)
+            return
+        dev_id = str(item.data(Qt.ItemDataRole.UserRole) or "")
+        if not dev_id or devices_mesh.device_is_current(self.account, dev_id):
+            self.btn_revoke.setEnabled(False)
+            return
+        dev = devices_mesh.find_device(self.account, dev_id) or {}
+        self.btn_revoke.setEnabled(not bool(dev.get("revoked")))
+
     def retranslate(self) -> None:
         self.setTitle(T("acct_devices_group"))
         self.btn_pair.setText(T("acct_devices_pair"))
@@ -119,6 +164,10 @@ class AccountDevicesBox(QGroupBox):
         name = str(getattr(self.account, "device_name", "") or "") or "—"
         platform = _platform_text(str(getattr(self.account, "device_platform", "") or ""))
         self.current_label.setText(T("acct_devices_current", name=name, platform=platform))
+        selected_id = ""
+        cur = self.list.currentItem()
+        if cur is not None:
+            selected_id = str(cur.data(Qt.ItemDataRole.UserRole) or "")
         self.list.clear()
         current_id = str(getattr(self.account, "device_id", "") or "")
         row = QListWidgetItem(T("acct_devices_row", name=name, platform=platform,
@@ -132,13 +181,21 @@ class AccountDevicesBox(QGroupBox):
             device_id = str(device.get("device_id") or "")
             if not device_id or device_id == current_id:
                 continue
-            status = T("acct_devices_revoked_status") if device.get("revoked") else T("acct_devices_active")
+            if device.get("revoked"):
+                status = T("acct_devices_revoked_status")
+            elif device_id in self._online_ids:
+                status = T("acct_devices_online")
+            else:
+                status = T("acct_devices_offline")
             item = QListWidgetItem(T(
                 "acct_devices_row", name=str(device.get("name") or "—"),
                 platform=_platform_text(str(device.get("platform") or "")), status=status,
             ))
             item.setData(Qt.ItemDataRole.UserRole, device_id)
             self.list.addItem(item)
+            if device_id == selected_id:
+                self.list.setCurrentItem(item)
+        self._sync_buttons()
 
     def _open_pairing(self) -> None:
         DevicePairingDialog(self.account, self.password, self).exec()
@@ -160,6 +217,9 @@ class AccountDevicesBox(QGroupBox):
         try:
             if devices_mesh.revoke_device(self.account, device_id):
                 update_mutable_profile(self.account, self.password, devices=self.account.devices)
+                self._online_ids.discard(device_id)
+                if self.network is not None:
+                    self.network.submit({"op": "revoke_device", "device_id": device_id})
         except Exception as exc:
             QMessageBox.critical(self, T("msg_err"), str(exc))
         self._refresh()

@@ -6,7 +6,7 @@ import html
 from pathlib import Path
 from urllib.parse import unquote
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtWidgets import (
     QFileDialog,
     QHBoxLayout,
@@ -90,6 +90,25 @@ class BayEveryView(QWidget):
         root.addLayout(left, 3)
         root.addLayout(right, 1)
         self.chat.append(system_html(T("welcome")))
+        self._prune_timer = QTimer(self)
+        self._prune_timer.setInterval(5000)
+        self._prune_timer.timeout.connect(self._prune_tick)
+        self._prune_timer.start()
+
+    def _prune_tick(self) -> None:
+        if self.svc.prune_inactive():
+            self._refresh_users()
+
+    def on_peer_lost(self, peer_id: str) -> None:
+        if self.svc.remove_peer(peer_id):
+            self._refresh_users()
+
+    def closeEvent(self, event) -> None:
+        try:
+            self._prune_timer.stop()
+        except Exception:
+            pass
+        super().closeEvent(event)
 
     def retranslate(self) -> None:
         self.btn_send.setText(T("send"))

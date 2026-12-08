@@ -713,7 +713,14 @@ class T2TService:
             self.submit({"op": "send_nid", "nid": target, "packet": pkt})
         return pkt
 
-    def send_file(self, mode: str, target: str, path: Path, is_photo: bool = False) -> Optional[str]:
+    def send_file(
+        self,
+        mode: str,
+        target: str,
+        path: Path,
+        is_photo: bool = False,
+        is_video: bool = False,
+    ) -> Optional[str]:
         if not path.is_file():
             raise ValueError("file_missing")
         size = path.stat().st_size
@@ -737,6 +744,7 @@ class T2TService:
                 size,
                 is_photo,
                 profile,
+                is_video=bool(is_video),
             )
             pkt["payload"]["chunk_sha256"] = hashlib.sha256(part).hexdigest()
             return self.protect_packet(pkt, mode, target)
@@ -745,6 +753,13 @@ class T2TService:
             {
                 "op": "stream_t2t_file",
                 "path": str(path),
+                "name": path.name,
+                "size": size,
+                "contact_id": self.contact_id(
+                    mode,
+                    target if mode != "locals" else "",
+                    target if mode == "locals" else "",
+                ),
                 "file_id": file_id,
                 "chunk_size": FILE_CHUNK_SIZE,
                 "mode": mode,
@@ -925,7 +940,9 @@ class T2TService:
             part_path = incoming_part_path(fid)
             entry = self._incoming_files[fid] = {
                 "name": safe_filename(payload.get("name") or "file.bin"), "total": total,
-                "expected": 0, "part_path": part_path, "is_photo": bool(payload.get("is_photo")),
+                "expected": 0, "part_path": part_path,
+                "is_photo": bool(payload.get("is_photo")),
+                "is_video": bool(payload.get("is_video")),
                 "owner": owner,
                 "transport": payload.get("transport", "enet"), "updated": time.monotonic(),
             }
@@ -941,12 +958,23 @@ class T2TService:
         if offset != entry["expected"]:
             return fail("missing or out-of-order chunk")
         mode = "wb" if offset == 0 else "ab"
-        with entry["part_path"].open(mode) as stream:
-            stream.write(data)
+        try:
+            with entry["part_path"].open(mode) as stream:
+                stream.write(data)
+        except OSError as exc:
+            return fail(str(exc))
         entry["expected"] += len(data)
         entry["updated"] = time.monotonic()
         if entry["expected"] < total:
-            return {"kind": "file_progress", "file_id": fid, "got": entry["expected"], "total": total}
+            return {
+                "kind": "file_progress",
+                "file_id": fid,
+                "name": entry["name"],
+                "got": entry["expected"],
+                "total": total,
+                "sender": payload.get("sender") or {},
+                "transport": entry.get("transport", "enet"),
+            }
         ensure_dirs(self.downloads_dir)
         # ``unique_path`` reduces the peer-supplied name to one safe component
         # and re-checks containment, so a crafted name cannot escape the folder.
@@ -966,6 +994,7 @@ class T2TService:
             "file_id": fid,
             "path": str(path),
             "is_photo": entry["is_photo"],
+            "is_video": bool(entry.get("is_video")),
             "name": entry["name"],
             "size": entry.get("total", 0),
             "sender": payload.get("sender") or {},

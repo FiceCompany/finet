@@ -7,6 +7,7 @@ from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import (
     QAbstractItemView,
+    QComboBox,
     QDialog,
     QHBoxLayout,
     QHeaderView,
@@ -39,6 +40,9 @@ STATUS_COLORS = {
 #: waits for the peer to open the chat, and deleting the row would hide that.
 RETRYABLE = frozenset({"queued", "sent", "failed"})
 
+PERIOD_DAYS = (0, 1, 7, 14, 30, 365)
+SORT_MODES = ("newest", "oldest", "chat")
+
 
 class OutboxDialog(QDialog):
     """A non-modal table of outgoing messages and how far each one got.
@@ -54,6 +58,7 @@ class OutboxDialog(QDialog):
     def __init__(self, view, parent=None):
         super().__init__(parent)
         self.view = view
+        self._all_rows: list[dict] = []
         self._rows: list[dict] = []
         self.setModal(False)
         self.setMinimumSize(680, 380)
@@ -62,6 +67,26 @@ class OutboxDialog(QDialog):
         self.hint = QLabel(T("t2t_outbox_hint"))
         self.hint.setWordWrap(True)
         lay.addWidget(self.hint)
+
+        ctrl = QHBoxLayout()
+        ctrl.setSpacing(8)
+        self.sort_label = QLabel(T("outbox_sort_label"))
+        self.sort_combo = QComboBox()
+        for mode in SORT_MODES:
+            self.sort_combo.addItem("", mode)
+        self.sort_combo.currentIndexChanged.connect(lambda _i: self._render_rows())
+        self.period_label = QLabel(T("outbox_period_label"))
+        self.period_combo = QComboBox()
+        for days in PERIOD_DAYS:
+            self.period_combo.addItem("", days)
+        self.period_combo.currentIndexChanged.connect(lambda _i: self._render_rows())
+        ctrl.addWidget(self.sort_label)
+        ctrl.addWidget(self.sort_combo)
+        ctrl.addSpacing(12)
+        ctrl.addWidget(self.period_label)
+        ctrl.addWidget(self.period_combo)
+        ctrl.addStretch(1)
+        lay.addLayout(ctrl)
 
         self.table = QTableWidget(0, 4)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -99,6 +124,27 @@ class OutboxDialog(QDialog):
     def retranslate(self) -> None:
         self.setWindowTitle(T("t2t_outbox_title"))
         self.hint.setText(T("t2t_outbox_hint"))
+        self.sort_label.setText(T("outbox_sort_label"))
+        self.period_label.setText(T("outbox_period_label"))
+        sort_labels = {
+            "newest": T("outbox_sort_newest"),
+            "oldest": T("outbox_sort_oldest"),
+            "chat": T("outbox_sort_chat"),
+        }
+        for i in range(self.sort_combo.count()):
+            mode = str(self.sort_combo.itemData(i) or "newest")
+            self.sort_combo.setItemText(i, sort_labels.get(mode, mode))
+        period_labels = {
+            0: T("outbox_period_all"),
+            1: T("outbox_period_1d"),
+            7: T("outbox_period_7d"),
+            14: T("outbox_period_14d"),
+            30: T("outbox_period_30d"),
+            365: T("outbox_period_365d"),
+        }
+        for i in range(self.period_combo.count()):
+            days = int(self.period_combo.itemData(i) or 0)
+            self.period_combo.setItemText(i, period_labels.get(days, str(days)))
         self.table.setHorizontalHeaderLabels(
             [
                 T("t2t_outbox_col_time"),
@@ -111,16 +157,40 @@ class OutboxDialog(QDialog):
         self.btn_retry_all.setText(T("t2t_outbox_retry_all"))
         self.btn_drop.setText(T("t2t_outbox_drop"))
         self.btn_close.setText(T("t2t_outbox_close"))
+        self._render_rows()
+
+    def _chat_label(self, row: dict) -> str:
+        who = self.view._contact_name(str(row.get("contact_id") or ""))
+        return who or str(row.get("target") or "")
 
     def set_rows(self, rows: list) -> None:
-        self._rows = [dict(row) for row in (rows or [])]
+        self._all_rows = [dict(row) for row in (rows or [])]
+        self._render_rows()
+
+    def _render_rows(self) -> None:
+        days = int(self.period_combo.currentData() or 0)
+        mode = str(self.sort_combo.currentData() or "newest")
+        cutoff = (time.time() - days * 86400.0) if days > 0 else 0.0
+        filtered = [
+            dict(r)
+            for r in self._all_rows
+            if not cutoff or float(r.get("created_ts") or 0.0) >= cutoff
+        ]
+        if mode == "oldest":
+            filtered.sort(key=lambda r: float(r.get("created_ts") or 0.0))
+        elif mode == "chat":
+            filtered.sort(
+                key=lambda r: (self._chat_label(r).casefold(), -float(r.get("created_ts") or 0.0))
+            )
+        else:
+            filtered.sort(key=lambda r: -float(r.get("created_ts") or 0.0))
+        self._rows = filtered
         self.table.setRowCount(len(self._rows))
         for i, row in enumerate(self._rows):
             status = str(row.get("status") or "")
             created = float(row.get("created_ts") or 0)
             stamp = time.strftime("%H:%M %d.%m", time.localtime(created)) if created else ""
-            who = self.view._contact_name(str(row.get("contact_id") or ""))
-            who = who or str(row.get("target") or "")
+            who = self._chat_label(row)
             body = " ".join(str(row.get("body") or "").split())
             if len(body) > 120:
                 body = body[:117] + "…"

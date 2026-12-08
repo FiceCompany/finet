@@ -9,9 +9,10 @@ from typing import Any, Dict, List, Optional
 
 from PyQt6.QtCore import QThread, pyqtSignal
 
-from finet.core.account import Account
-from finet.core.config import DEFAULT_TCP_PORT, MESH_TOPIC_BAYEVERY, PROTOCOL_SERVER, PROTOCOL_T2T, env_port
+from finet.core.account import Account, account_downloads_dir
+from finet.core.config import DEFAULT_TCP_PORT, MESH_TOPIC_BAYEVERY, PROTOCOL_LOCAL, PROTOCOL_SERVER, PROTOCOL_T2T, env_port
 from finet.network.drop_manager import DropManager
+from finet.network.local_manager import LocalTransferManager
 from finet.network.node import FinetNode
 from finet.network.protocols.drop import PROTOCOL_DROP
 from finet.storage.db import (
@@ -59,6 +60,7 @@ class NetworkThread(QThread):
     #: so the Qt signal hops onto the GUI thread instead of the old in-slot
     #: send loop that froze the window for the whole transfer.
     server_upload_progress = pyqtSignal(dict)
+    t2t_file_progress = pyqtSignal(dict)
     #: A relayed video track for the host to display locally.  Carries the
     #: server id, the broadcaster's nid, and the track (or None).
     screen_track_ready = pyqtSignal(str, str, object)
@@ -100,6 +102,18 @@ class NetworkThread(QThread):
     drop_done = pyqtSignal(dict)
     #: A drop failed; "message" is an i18n key the view resolves.
     drop_error = pyqtSignal(dict)
+    #: Current device was revoked remotely by the account owner.
+    device_revoked_self = pyqtSignal(str)
+    #: Live LAN peer list updated (for the Local direct-transfer tab).
+    lan_peers_changed = pyqtSignal(list)
+    #: Incoming Local LAN transfer offer awaiting Accept/Decline.
+    local_offer = pyqtSignal(dict)
+    #: Local LAN transfer byte/speed progress update.
+    local_progress = pyqtSignal(dict)
+    #: Local LAN transfer completed (send or receive).
+    local_done = pyqtSignal(dict)
+    #: Local LAN transfer failed ("message" / "code" key).
+    local_error = pyqtSignal(dict)
 
     def __init__(self, account: Account, parent=None, identity_secret: bytes | None = None):
         super().__init__(parent)
@@ -125,6 +139,9 @@ class NetworkThread(QThread):
         self._lan_emitted: set[str] = set()
         #: Fi.Drop runs on this thread's loop; the GUI only sees its signals.
         self.drop: Optional[DropManager] = None
+        #: LAN direct transfer engine (`/finet/local/1.0.0`, up to 2.5 GiB).
+        self.local_mgr: Optional[LocalTransferManager] = None
+        self._lan_snapshot_sig: Optional[tuple] = None
         #: Last Fi.Connections snapshot signature, so the status loop only
         #: rebuilds the roster when something actually changed.
         self._connections_sig: Optional[tuple] = None
@@ -162,6 +179,7 @@ class NetworkThread(QThread):
             self.account, port=self.port, identity_secret=self.identity_secret
         )
         self.node.on_status = lambda s: self.status_changed.emit(s)
+        self.node.on_self_revoked = lambda dev_id: self.device_revoked_self.emit(dev_id)
         self.node.on_peer = self._on_node_peer
         self.node.on_peer_lost = lambda pid: self.peer_lost.emit(pid)
         self.node.on_packet = self._on_packet
@@ -174,6 +192,14 @@ class NetworkThread(QThread):
             on_error=self.drop_error.emit,
         )
         self.drop.start()
+        self.local_mgr = LocalTransferManager(
+            self.node,
+            lambda: account_downloads_dir(self.account),
+            on_offer=self.local_offer.emit,
+            on_progress=self.local_progress.emit,
+            on_done=self.local_done.emit,
+            on_error=self.local_error.emit,
+        )
         await self.node.start()
         # Windows Firewall silently drops unsolicited inbound traffic: without
         # these rules the node is unreachable (nobody sees this user), LAN
@@ -259,6 +285,9 @@ class NetworkThread(QThread):
         if self.drop:
             await self.drop.stop()
             self.drop = None
+        if self.local_mgr:
+            await self.local_mgr.stop()
+            self.local_mgr = None
         await self.node.stop()
         await self.db.close()
 
@@ -276,6 +305,10 @@ class NetworkThread(QThread):
             # rest of the app has no business seeing its chunks.
             if self.drop is not None:
                 self.drop.handle_packet(peer_id, packet)
+            return
+        if packet.get("protocol") == PROTOCOL_LOCAL:
+            if self.local_mgr is not None:
+                self.local_mgr.handle_packet(peer_id, packet)
             return
         self.packet_received.emit(peer_id, packet)
 
@@ -439,6 +472,24 @@ class NetworkThread(QThread):
         except Exception:
             logger.debug("LAN peer poll failed", exc_info=True)
             return
+        lan_sig = tuple(
+            sorted(
+                (
+                    str(p.get("peer_key") or ""),
+                    str(p.get("name") or ""),
+                    str(p.get("device_name") or ""),
+                    str(p.get("host") or ""),
+                    int(p.get("port") or 0),
+                )
+                for p in peers
+            )
+        )
+        if lan_sig != getattr(self, "_lan_snapshot_sig", None):
+            self._lan_snapshot_sig = lan_sig
+            try:
+                self.lan_peers_changed.emit(list(peers))
+            except Exception:
+                logger.debug("lan_peers_changed emit failed", exc_info=True)
         for peer in peers:
             key = peer.get("peer_key") or f"{peer.get('linklocal')}|{peer.get('host')}:{peer.get('port')}"
             if key in self._lan_emitted:
@@ -721,13 +772,14 @@ class NetworkThread(QThread):
                 rec.get("joined"),
                 rec.get("role"),
                 (rec.get("caretaker") or {}).get("nid"),
+                (rec.get("caretaker") or {}).get("caretaker_name"),
                 tuple(rec.get("network") or ()),
             )
             for rec in snapshot
         )
         role_signature = tuple(
             (fid, info.get("role"), info.get("caretaker_nid"), info.get("caretaker_peer"),
-             info.get("host"), info.get("port"), info.get("online"), info.get("total"))
+             info.get("caretaker_name"), info.get("host"), info.get("port"), info.get("online"), info.get("total"))
             for fid, info in sorted(roles.items())
         )
         previous = getattr(self, "_fields_sig", None)
@@ -894,6 +946,9 @@ class NetworkThread(QThread):
         elif op == "set_relay_enabled":
             self.node.set_relay_enabled(bool(cmd.get("enabled", True)))
             self._emit_status()
+        elif op == "revoke_device":
+            self.node.revoke_device(str(cmd.get("device_id") or ""))
+            self._emit_status()
         elif op == "refresh_status":
             self._emit_status()
         elif op == "refresh_discovery":
@@ -955,6 +1010,32 @@ class NetworkThread(QThread):
             self._spawn(lambda: self._drop_cancel(cmd))
         elif op == "drop_allow_inbound":
             self._spawn(lambda: self._drop_allow_inbound(cmd))
+        elif op == "refresh_lan_peers":
+            self._lan_snapshot_sig = None
+            self._emit_lan_peers()
+        elif op == "local_send":
+            if self.local_mgr is not None:
+                mgr = self.local_mgr
+                target = dict(cmd.get("target") or {})
+                kind = str(cmd.get("kind") or "file")
+                path = str(cmd.get("path") or "")
+                text = str(cmd.get("text") or "")
+                self._spawn(lambda: mgr.send_offer(target, kind=kind, path=path, text=text))
+        elif op == "local_accept":
+            if self.local_mgr is not None:
+                mgr = self.local_mgr
+                tid = str(cmd.get("transfer_id") or "")
+                self._spawn(lambda: mgr.accept_offer(tid))
+        elif op == "local_decline":
+            if self.local_mgr is not None:
+                mgr = self.local_mgr
+                tid = str(cmd.get("transfer_id") or "")
+                self._spawn(lambda: mgr.decline_offer(tid))
+        elif op == "local_cancel":
+            if self.local_mgr is not None:
+                mgr = self.local_mgr
+                tid = str(cmd.get("transfer_id") or "")
+                self._spawn(lambda: mgr.cancel_transfer(tid))
         elif op == "allow_inbound":
             self._spawn(self._allow_inbound)
         elif op == "save_server_msg":
@@ -1027,12 +1108,18 @@ class NetworkThread(QThread):
         """Read/send a transfer incrementally; never queue an entire file in RAM."""
         assert self.node
         path = cmd["path"]
+        fid = str(cmd.get("file_id") or "")
+        name = str(cmd.get("name") or "")
+        total = int(cmd.get("size") or 0)
+        contact_id = str(cmd.get("contact_id") or "")
         chunk_size = max(16 * 1024, int(cmd.get("chunk_size", 512 * 1024)))
         offset = 0
+        chunks_sent = 0
         try:
             with open(path, "rb") as stream:
                 sent_any = False
                 while chunk := stream.read(chunk_size):
+                    t0 = time.monotonic()
                     sent_any = True
                     packet = cmd["packet_factory"](offset, chunk)
                     if cmd.get("mode") == "locals":
@@ -1040,22 +1127,53 @@ class NetworkThread(QThread):
                     else:
                         sent = await self.node.send_to_nid(cmd["target"], packet)
                     if not sent:
-                        message = f"T2T file transfer {cmd.get('file_id')} failed: peer is offline"
+                        message = f"T2T file transfer {fid} failed: peer is offline"
                         logger.warning(message)
+                        self.t2t_file_progress.emit({
+                            "file_id": fid, "contact_id": contact_id, "name": name,
+                            "got": offset, "total": total, "state": "failed", "error": "peer is offline",
+                        })
                         self.error.emit(message)
                         return
                     offset += len(chunk)
+                    chunks_sent += 1
+                    self.t2t_file_progress.emit({
+                        "file_id": fid, "contact_id": contact_id, "name": name,
+                        "got": offset, "total": total or offset,
+                        "state": "done" if total and offset >= total else "sending",
+                    })
+                    if chunks_sent > 16:
+                        elapsed = time.monotonic() - t0
+                        if elapsed < 0.025:
+                            await asyncio.sleep(0.025 - elapsed)
                 if not sent_any:
                     packet = cmd["packet_factory"](0, b"")
                     if cmd.get("mode") == "locals":
-                        await self.node.send_to_linklocal(cmd["target"], packet)
+                        sent = await self.node.send_to_linklocal(cmd["target"], packet)
                     else:
-                        await self.node.send_to_nid(cmd["target"], packet)
+                        sent = await self.node.send_to_nid(cmd["target"], packet)
+                    if not sent:
+                        message = f"T2T file transfer {fid} failed: peer is offline"
+                        logger.warning(message)
+                        self.t2t_file_progress.emit({
+                            "file_id": fid, "contact_id": contact_id, "name": name,
+                            "got": 0, "total": 0, "state": "failed", "error": "peer is offline",
+                        })
+                        self.error.emit(message)
+                        return
+                self.t2t_file_progress.emit({
+                    "file_id": fid, "contact_id": contact_id, "name": name,
+                    "got": offset, "total": total or offset, "state": "done",
+                })
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            message = f"T2T file transfer {cmd.get('file_id')} failed: {exc}"
+            message = f"T2T file transfer {fid} failed: {exc}"
             logger.warning(message)
+            self.t2t_file_progress.emit({
+                "file_id": fid, "contact_id": contact_id, "name": name,
+                "got": offset, "total": total, "state": "failed", "error": str(exc),
+            })
             self.error.emit(message)
 
     async def _stream_server_file(self, cmd: Dict[str, Any]) -> None:

@@ -439,10 +439,10 @@ def _assert_language(hub, windows, lang: str) -> None:
     # ── t2t, the call window and the compact badge ──────────────────────────
     t2t = hub.t2t_view
     ok(
-        f"[{lang}] the t2t tabs follow",
-        t2t.mode_tabs.tabText(0) == tr(lang, "enet")
-        and t2t.mode_tabs.tabText(1) == tr(lang, "locals"),
-        t2t.mode_tabs.tabText(0),
+        f"[{lang}] the t2t sidebar hides legacy locals tab and updates search placeholder",
+        not hasattr(t2t, "mode_tabs")
+        and t2t.search.placeholderText() == tr(lang, "search_nid"),
+        t2t.search.placeholderText(),
     )
     ok(
         f"[{lang}] the crypto badge follows",

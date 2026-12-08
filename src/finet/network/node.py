@@ -16,7 +16,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional, Set, Tuple
 
-from finet.core import transport_crypto as tcrypto
+from finet.core import devices_mesh, transport_crypto as tcrypto
 from finet.core.account import EMPTY_CLEARS_PROFILE_FIELDS, Account
 from finet.core.config import (
     BOOTSTRAP_PEERS,
@@ -38,6 +38,7 @@ from finet.core.config import (
     MESH_TOPIC_BAYEVERY,
     NAT_MAPPING_LIFETIME,
     PROTOCOL_BOARD,
+    PROTOCOL_LOCAL,
     PROTOCOL_SERVER,
     PROTOCOL_SIGNALING,
     PROTOCOL_T2T,
@@ -229,6 +230,7 @@ class PeerConnection:
         self.reader = reader
         self.writer = writer
         self.profile = profile or {}
+        self.device_id = str(self.profile.get("device_id") or "")
         self.alive = True
         self.outbound = False
         self.listen_port = 0
@@ -564,6 +566,7 @@ class FinetNode:
         self.on_peer: Optional[Callable[[Dict], None]] = None
         self.on_peer_lost: Optional[Callable[[str], None]] = None
         self.on_status: Optional[Callable[[str], None]] = None
+        self.on_self_revoked: Optional[Callable[[str], None]] = None
         # Hosted servers state
         self.hosted_servers: Dict[str, Dict[str, Any]] = {}
         self.server_members: Dict[str, Set[str]] = {}  # server_id -> peer_ids
@@ -694,6 +697,10 @@ class FinetNode:
         return used
 
     def _cache_gossip(self, envelope: Dict[str, Any]) -> None:
+        inner = envelope.get("payload") or {}
+        if isinstance(inner, dict) and inner.get("kind") in ("presence", "leave"):
+            # Do not replay stale BayEvery presence beats to future peers.
+            return
         size = self._byte_size(envelope)
         if size > self.GOSSIP_MAX_BYTES:
             # Normally rejected by ``_accept_gossip`` already; a locally
@@ -1067,6 +1074,20 @@ class FinetNode:
 
     async def stop(self) -> None:
         self._running = False
+        if self.peers and hasattr(self, "gossip"):
+            try:
+                leave_payload = {
+                    "kind": "leave",
+                    "sender_nid": self.account.nid,
+                    "sender_snpid": self.account.snpid,
+                    "msg_id": f"leave-{self.peer_id}-{uuid.uuid4().hex[:10]}",
+                    "ts": time.time(),
+                }
+                env = self.gossip.make_envelope(MESH_TOPIC_BAYEVERY, leave_payload, self.peer_id)
+                leave_pkt = {"action": "gossip", "protocol": "finet/gossip", "payload": env}
+                await asyncio.wait_for(self.broadcast(leave_pkt), timeout=0.4)
+            except Exception:
+                pass
         for p in list(self.peers.values()):
             p.close()
         pending = self._tasks + self._conn_tasks + list(self._bg_tasks)
@@ -1140,6 +1161,9 @@ class FinetNode:
                 port=self.port,
                 on_peer=self._on_lan_peer,
                 udp_port=lan_udp_port(),
+                device_name=str(getattr(self.account, "device_name", "") or ""),
+                device_platform=str(getattr(self.account, "device_platform", "") or ""),
+                device_id=str(getattr(self.account, "device_id", "") or ""),
             )
             self._lan.start()
         except Exception as e:
@@ -2316,11 +2340,150 @@ class FinetNode:
                 )
             except Exception:
                 logger.debug("server cleanup scheduling failed", exc_info=True)
+        # Evict disappeared members from joined Fields right away instead of
+        # waiting 90s for their signed heartbeat to time out.
+        nid = str((getattr(conn, "profile", None) or {}).get("nid") or "")
+        if nid and nid != self.account.nid and self.joined_fields:
+            still_alive = any(
+                getattr(p, "alive", True)
+                and str((getattr(p, "profile", None) or {}).get("nid") or "") == nid
+                for p in self.peers.values()
+            )
+            if not still_alive:
+                for fid in list(self.joined_fields.keys()):
+                    try:
+                        key = field_proto.field_member_key(fid, nid)
+                        if self.dht.get(key) is not None:
+                            self.dht.delete(key)
+                    except Exception:
+                        logger.debug("field member eviction failed", exc_info=True)
+                if loop is not None:
+                    try:
+                        loop.call_soon_threadsafe(self._announce_fields)
+                    except Exception:
+                        pass
         if self.on_peer_lost:
             try:
                 self.on_peer_lost(conn.peer_id)
             except Exception:
                 logger.debug("on_peer_lost failed", exc_info=True)
+
+    def online_device_ids(self) -> List[str]:
+        """Device identifiers of the local installation and live same-account peers."""
+        seen: Set[str] = set()
+        own_dev = str(getattr(self.account, "device_id", "") or "").strip()
+        if own_dev and not self._is_device_revoked(self.account.nid, own_dev, self._sign_public):
+            seen.add(own_dev)
+        for conn in list(self.peers.values()):
+            if not getattr(conn, "alive", True):
+                continue
+            if str(getattr(conn, "nid", "") or "") != str(self.account.nid):
+                continue
+            dev_id = str(
+                getattr(conn, "device_id", "")
+                or (getattr(conn, "profile", None) or {}).get("device_id")
+                or ""
+            ).strip()
+            if dev_id and not self._is_device_revoked(self.account.nid, dev_id, self._sign_public):
+                seen.add(dev_id)
+        return sorted(seen)
+
+    @staticmethod
+    def _device_revoke_key(nid: str, device_id: str) -> str:
+        return f"/finet/device-revoke/{nid}/{device_id}"
+
+    @staticmethod
+    def _verify_device_revoke(rec: Any, expected_nid: str, expected_sign_pub: str) -> bool:
+        if not isinstance(rec, dict) or rec.get("v") != 1:
+            return False
+        nid = str(rec.get("nid") or "")
+        dev_id = str(rec.get("device_id") or "")
+        pub = str(rec.get("sign_pub") or "")
+        sig = str(rec.get("sig") or "")
+        if not nid or not dev_id or not pub or not sig:
+            return False
+        if expected_nid and nid != expected_nid:
+            return False
+        if expected_sign_pub and pub != expected_sign_pub:
+            return False
+        fields = {"v": 1, "nid": nid, "device_id": dev_id, "ts": rec.get("ts"), "sign_pub": pub}
+        raw = b"finet.device.revoke.v1|" + json.dumps(
+            fields, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+        return tcrypto.verify_bytes(raw, sig, pub)
+
+    def _is_device_revoked(self, nid: str, device_id: str, sign_pub: str = "") -> bool:
+        dev_id = str(device_id or "").strip()
+        if not dev_id:
+            return False
+        if nid == self.account.nid:
+            row = devices_mesh.find_device(self.account, dev_id)
+            if row and row.get("revoked"):
+                return True
+        rec = self.dht.get(self._device_revoke_key(nid, dev_id))
+        if rec and self._verify_device_revoke(rec, nid, sign_pub or self._nid_sign_pins.get(nid, "")):
+            if nid == self.account.nid and devices_mesh.find_device(self.account, dev_id):
+                devices_mesh.revoke_device(self.account, dev_id)
+            return True
+        return False
+
+    def _check_own_device_revoked(self) -> None:
+        own_dev = str(getattr(self.account, "device_id", "") or "").strip()
+        if own_dev and self._is_device_revoked(self.account.nid, own_dev, self._sign_public):
+            if callable(self.on_self_revoked):
+                try:
+                    self.on_self_revoked(own_dev)
+                except Exception:
+                    logger.debug("on_self_revoked failed", exc_info=True)
+            if self._loop is not None:
+                self._spawn_bg(self.stop())
+
+    def revoke_device(self, device_id: str) -> bool:
+        """Revoke ``device_id`` locally, publish signed revocation to DHT, and kick live links."""
+        dev_id = str(device_id or "").strip()
+        if not dev_id or dev_id == str(getattr(self.account, "device_id", "") or "").strip():
+            return False
+        devices_mesh.revoke_device(self.account, dev_id)
+        kick_pkt = None
+        if self._sign_private is not None and self._sign_public:
+            fields = {
+                "v": 1,
+                "nid": self.account.nid,
+                "device_id": dev_id,
+                "ts": time.time(),
+                "sign_pub": self._sign_public,
+            }
+            raw = b"finet.device.revoke.v1|" + json.dumps(
+                fields, sort_keys=True, separators=(",", ":")
+            ).encode("utf-8")
+            rec = dict(fields)
+            rec["sig"] = tcrypto.sign_bytes(self._sign_private, raw)
+            if rec["sig"]:
+                self.dht.put(self._device_revoke_key(self.account.nid, dev_id), rec)
+                kick_pkt = {"action": "device_revoked", "protocol": "finet/control", "payload": rec}
+        kicked: List[Tuple[str, PeerConnection]] = []
+        for pid, conn in list(self.peers.items()):
+            cdev = str(
+                getattr(conn, "device_id", "")
+                or (getattr(conn, "profile", None) or {}).get("device_id")
+                or ""
+            ).strip()
+            if str(getattr(conn, "nid", "") or "") == str(self.account.nid) and cdev == dev_id:
+                kicked.append((pid, conn))
+        for pid, conn in kicked:
+            self.peers.pop(pid, None)
+            if kick_pkt and self._loop is not None:
+                async def _kick(c=conn, pkt=kick_pkt):
+                    try:
+                        await c.send(pkt)
+                    except Exception:
+                        pass
+                    c.close()
+                self._spawn_bg(_kick())
+            else:
+                conn.close()
+            self._forget_dead_peer(conn)
+        return True
 
     def network_status(self) -> Dict[str, Any]:
         """A snapshot of how this node is currently reaching the world."""
@@ -2406,6 +2569,7 @@ class FinetNode:
             # peers but nothing connects" has a visible answer.
             "punch_targets": len(self._recent_dht_peers),
             "udp_punched": len(self._udp_punched),
+            "online_device_ids": self.online_device_ids(),
             "networks": [
                 {"id": n.get("id", ""), "name": n.get("name", ""),
                  "online": sum(1 for m in (n.get("members") or []) if m.get("online")),
@@ -2673,6 +2837,7 @@ class FinetNode:
             # The handshake is a direct TCP exchange, so it can afford the
             # pictures; the five-second heartbeat keeps the lean profile.
             "profile": self.profile(include_media=True), "peer_id": self.peer_id,
+            "device_id": str(getattr(self.account, "device_id", "") or ""),
             # Ephemeral X25519 public key.  A peer that answers with one gets an
             # encrypted link; one that does not stays plaintext, so old clients
             # keep working.
@@ -2725,7 +2890,12 @@ class FinetNode:
             logger.warning("Peer limit reached (%d); rejecting %s", MAX_PEERS, conn.peer_id)
             return None
         if old and old.alive:
-            preferred_outbound = self.peer_id < conn.peer_id
+            other_dev = str(getattr(conn, "device_id", "") or "")
+            own_dev = str(getattr(self.account, "device_id", "") or "")
+            if conn.nid == self.account.nid and own_dev and other_dev and own_dev != other_dev:
+                preferred_outbound = own_dev < other_dev
+            else:
+                preferred_outbound = self.peer_id < conn.peer_id
             def rank(peer):
                 endpoints = sorted(str(peer.writer.get_extra_info(k)) for k in ("sockname", "peername"))
                 return (peer.outbound != preferred_outbound, endpoints)
@@ -2755,10 +2925,20 @@ class FinetNode:
             return None
         payload = hello.get("payload") or {}
         remote_id, profile = payload.get("peer_id"), payload.get("profile")
-        if not isinstance(remote_id, str) or not remote_id or len(remote_id) > 256 or remote_id == self.peer_id:
+        if not isinstance(remote_id, str) or not remote_id or len(remote_id) > 256:
             return None
         if not isinstance(profile, dict) or not isinstance(profile.get("nid"), str):
             return None
+        remote_dev_id = str(payload.get("device_id") or profile.get("device_id") or "").strip()
+        own_dev_id = str(getattr(self.account, "device_id", "") or "").strip()
+        if remote_id == self.peer_id:
+            # Same-account multi-device connections share ``peer_id``, so only
+            # allow them when they carry a distinct device identifier.
+            if not (remote_dev_id and own_dev_id and remote_dev_id != own_dev_id):
+                return None
+            link_peer_id = f"{remote_id}:{remote_dev_id[:8]}"
+        else:
+            link_peer_id = remote_id
         signature = payload.get("sig")
         signature_eph = payload.get("sig_eph")
         sign_pub = payload.get("sign_pub")
@@ -2798,7 +2978,7 @@ class FinetNode:
             if not signature_ok:
                 logger.warning("Rejected hello from %s: bad identity signature", remote_id)
                 return None
-            nonce_key = f"{remote_id}:{payload.get('nonce')}"
+            nonce_key = f"{link_peer_id}:{payload.get('nonce')}"
             if nonce_key in self._hello_nonces:
                 logger.warning("Rejected hello from %s: replayed nonce", remote_id)
                 return None
@@ -2812,7 +2992,10 @@ class FinetNode:
             if not claimed_nid or claimed_nid != profile.get("nid"):
                 logger.warning("Rejected hello from %s: profile nID does not match signature", remote_id)
                 return None
-            pinned = self._peer_sign_keys.get(remote_id)
+            if remote_dev_id and self._is_device_revoked(str(claimed_nid or ""), remote_dev_id, str(sign_pub or "")):
+                logger.warning("Rejected hello from revoked device %s", remote_dev_id)
+                return None
+            pinned = self._peer_sign_keys.get(link_peer_id)
             if pinned and pinned != sign_pub:
                 logger.warning("Rejected hello from %s: signing key changed", remote_id)
                 return None
@@ -2823,9 +3006,10 @@ class FinetNode:
             if not pinned:
                 if len(self._peer_sign_keys) >= self.MAX_SIGN_PINS:
                     self._peer_sign_keys.pop(next(iter(self._peer_sign_keys)))
-                self._peer_sign_keys[remote_id] = sign_pub
+                self._peer_sign_keys[link_peer_id] = sign_pub
                 self._mark_pins_dirty()
-        conn = PeerConnection(remote_id, reader, writer, profile)
+        conn = PeerConnection(link_peer_id, reader, writer, profile)
+        conn.device_id = remote_dev_id
         conn.outbound = outbound
         conn.listen_port = int(payload.get("port", 0))
         if not 1 <= conn.listen_port <= 65535:
@@ -3057,6 +3241,8 @@ class FinetNode:
         if protocol == PROTOCOL_T2T:
             if not self._remember_packet(self._packet_id(pkt)):
                 return
+            if pkt.get("action") == "file_chunk":
+                self._rate_credit(conn, 1.0)
             if not self._is_t2t_targeted_to_me(payload):
                 delivered = False
                 if payload.get("to_nid"):
@@ -3969,6 +4155,8 @@ class FinetNode:
             inner = payload.get("packet")
             if not nid or not isinstance(inner, dict):
                 return
+            if inner.get("protocol") == PROTOCOL_T2T and inner.get("action") == "file_chunk":
+                self._rate_credit(conn, 1.0)
             # ``from_peer`` is chosen by whoever sent this packet.  It must not
             # name a peer id that already belongs to somebody else, or the inner
             # packet would be dispatched as that peer (a room host, say).
@@ -4059,6 +4247,10 @@ class FinetNode:
             return
 
         if sub in ("forward", "unregister"):
+            if sub == "forward":
+                inner = payload.get("packet")
+                if isinstance(inner, dict) and inner.get("protocol") == PROTOCOL_T2T and inner.get("action") == "file_chunk":
+                    self._rate_credit(conn, 1.0)
             await self.relay_service.handle(conn, payload)
             return
 
@@ -4085,6 +4277,8 @@ class FinetNode:
                     ):
                         merged[field] = value if value is not None else ""
                 conn.profile = merged
+                if merged.get("device_id"):
+                    conn.device_id = str(merged.get("device_id") or "")
                 # A member who edits their profile sends a rich hello; push the
                 # new card to everyone else in the rooms we host right away.
                 if ("avatar" in incoming or "banner" in incoming) and any(
@@ -4138,12 +4332,29 @@ class FinetNode:
             )
             return
 
+        if action == "device_revoked":
+            if self._verify_device_revoke(payload, self.account.nid, self._sign_public):
+                rev_dev = str(payload.get("device_id") or "")
+                self.dht.put(self._device_revoke_key(self.account.nid, rev_dev), payload)
+                devices_mesh.revoke_device(self.account, rev_dev)
+                if rev_dev == str(getattr(self.account, "device_id", "") or ""):
+                    logger.warning("Current device %s revoked by owner; stopping node", rev_dev)
+                    if callable(self.on_self_revoked):
+                        try:
+                            self.on_self_revoked(rev_dev)
+                        except Exception:
+                            logger.debug("on_self_revoked failed", exc_info=True)
+                    await self.stop()
+            return True
+
         if action == "dht_put":
             key = payload.get("key")
             if key and payload.get("value") is not None:
                 if self._may_publish_key(conn, key):
                     if not self.dht.put_remote(key, payload["value"], payload.get("auth")):
                         logger.debug("Dropped an unsigned or invalid DHT record %s", str(key)[:48])
+                    elif isinstance(key, str) and key.startswith(f"/finet/device-revoke/{self.account.nid}/"):
+                        self._check_own_device_revoked()
                 else:
                     logger.warning(
                         "Refused a DHT write for %s from %s: a peer may publish "
@@ -4177,6 +4388,8 @@ class FinetNode:
         if protocol == PROTOCOL_T2T:
             if not self._remember_packet(self._packet_id(pkt)):
                 return
+            if pkt.get("action") == "file_chunk":
+                self._rate_credit(conn, 1.0)
             if not self._is_t2t_targeted_to_me(payload):
                 delivered = False
                 if payload.get("to_nid"):
@@ -4187,6 +4400,13 @@ class FinetNode:
                     await self.broadcast(pkt, exclude={conn.peer_id})
                     await self._broadcast_udp_known(pkt)
                 return
+            if self.on_packet:
+                self.on_packet(conn.peer_id, pkt)
+            return
+
+        if protocol == PROTOCOL_LOCAL:
+            if action == "chunk":
+                self._rate_credit(conn, 1.0)
             if self.on_packet:
                 self.on_packet(conn.peer_id, pkt)
             return
@@ -4430,10 +4650,15 @@ class FinetNode:
                     return True
                 srv["config"] = cfg
                 notice = notice or {"key": "notice_channel_added", "args": {}}
-                await self.relay_server(server_id, srv_proto.make_server_packet(
+                admin_pkt = srv_proto.make_server_packet(
                     "admin",
                     {"server_id": server_id, "config": cfg, "name": srv.get("name")},
-                ))
+                )
+                await self.relay_server(server_id, admin_pkt)
+                # The caretaker relay does not send packets back to itself, so
+                # push the updated channel list into our own room window too.
+                if self.on_packet:
+                    self.on_packet(self.peer_id, admin_pkt)
                 await self._announce_room(server_id, notice)
                 return True
             if action == "msg":
@@ -4474,7 +4699,9 @@ class FinetNode:
                     if size < 0 or size > self._upload_cap(cfg, attachment):
                         return True
                 is_mod = profile.get("snpid") in (cfg.get("moderators") or {})
-                if cfg.get("chat_mode") == "staff_only" and not is_mod:
+                creator_nid = str(((srv.get("field") or {}).get("creator") or {}).get("nid") or "")
+                is_creator = bool(srv.get("field")) and bool(creator_nid) and creator_nid == str(profile.get("nid") or "")
+                if cfg.get("chat_mode") == "staff_only" and not is_mod and not is_creator:
                     return True
             if action == "voice":
                 # Media is WebRTC/RTP, not PCM/base64 inside server JSON.
@@ -6517,12 +6744,29 @@ class FinetNode:
         entry = self.joined_fields.pop(field_id, None)
         if entry is None:
             return False
-        # Removing our heartbeat record is what tells the others we are gone;
-        # the head record stays, because the field outlives any one member.
+        # Removing our heartbeat record clears the local slot; a separate signed
+        # tombstone propagates via gossip so remote peers evict us right away.
         try:
             self.dht.delete(field_proto.field_member_key(field_id, self.account.nid))
+            tombstone = field_proto.make_member_record(
+                self._sign_private,
+                self._sign_public,
+                field_id,
+                self.account.nid,
+                self.account.name,
+                self.peer_id,
+                "",
+                0,
+            )
+            if tombstone:
+                tombstone["left"] = True
+                self.dht.put(
+                    f"{field_proto.FIELD_PREFIX}{field_id}/left/{self.account.nid}",
+                    tombstone,
+                )
         except Exception:
             logger.debug("field heartbeat removal failed", exc_info=True)
+        self._field_totals.pop(field_id, None)
         self.unhost_server(field_id)
         self._field_roles.pop(field_id, None)
         return True
@@ -6570,6 +6814,35 @@ class FinetNode:
             current = out.get(nid)
             if current is None or ts >= float(current.get("ts") or 0.0):
                 out[nid] = value
+        # Drop any member whose newest signed record or leave tombstone is an exit.
+        left_nids: List[str] = []
+        left_prefix = f"{field_proto.FIELD_PREFIX}{field_id}/left/"
+        for _key, value in self.dht.scan_prefix(left_prefix):
+            if not field_proto.verify_member_record(value):
+                continue
+            nid = str(value.get("nid") or "")
+            if not nid:
+                continue
+            pinned = self._nid_sign_pins.get(nid)
+            if pinned and pinned != str(value.get("sign_pub") or ""):
+                continue
+            try:
+                ts = float(value.get("ts") or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if ts <= 0 or ts > now + 300.0 or now - ts > field_proto.FIELD_TTL:
+                continue
+            current = out.get(nid)
+            if current is not None and ts >= float(current.get("ts") or 0.0):
+                left_nids.append(nid)
+        for nid, rec in list(out.items()):
+            if rec.get("left") or (not str(rec.get("host") or "") and int(rec.get("port") or 0) <= 0):
+                if nid not in left_nids:
+                    left_nids.append(nid)
+        for nid in left_nids:
+            out.pop(nid, None)
+        if left_nids and field_id in self._field_totals:
+            self._field_totals[field_id] = len(out)
         return out
 
     def _field_counts(self, field_id: str) -> tuple[int, int, Dict[str, Dict[str, Any]]]:
@@ -6690,11 +6963,15 @@ class FinetNode:
             # The endpoint comes from the *member heartbeat*, not from the head
             # record: the heartbeat is signed by the caretaker itself, so a
             # stale head cannot send joiners to the wrong machine.
+            caretaker_name = str(caretaker.get("name") or "")
+            if not caretaker_name and caretaker_nid and caretaker_nid == self.account.nid:
+                caretaker_name = str(self.account.name or "")
             record["caretaker"] = {
                 "nid": caretaker_nid,
                 "peer_id": str(caretaker.get("peer_id") or ""),
                 "host": str(caretaker.get("host") or ""),
                 "port": int(caretaker.get("port") or 0),
+                "caretaker_name": caretaker_name,
             }
             record["joined"] = field_id in self.joined_fields
             record["role"] = self._field_role(field_id, caretaker_nid, creator_nid)
@@ -6714,11 +6991,15 @@ class FinetNode:
             creator_nid = self._field_creator_nid(field_id)
             caretaker_nid = field_proto.elect(online_records.keys(), creator_nid)
             caretaker = online_records.get(caretaker_nid) or {}
+            caretaker_name = str(caretaker.get("name") or "")
+            if not caretaker_name and caretaker_nid and caretaker_nid == self.account.nid:
+                caretaker_name = str(self.account.name or "")
             roles[field_id] = {
                 "field_id": field_id,
                 "role": self._field_role(field_id, caretaker_nid, creator_nid),
                 "caretaker_nid": caretaker_nid,
                 "caretaker_peer": str(caretaker.get("peer_id") or ""),
+                "caretaker_name": caretaker_name,
                 "host": str(caretaker.get("host") or ""),
                 "port": int(caretaker.get("port") or 0),
                 "online": online,

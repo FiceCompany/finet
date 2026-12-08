@@ -342,9 +342,21 @@ class ServerService:
         if not srv or not srv.get("field"):
             return
         is_caretaker = str(role.get("role") or "") in ("creator", "caretaker")
+        caretaker_name = str(role.get("caretaker_name") or (self.account.name if is_caretaker else "") or "")
+        field_meta = srv.setdefault("field", {})
+        if caretaker_name and caretaker_name != str(field_meta.get("caretaker_name") or ""):
+            field_meta["caretaker_name"] = caretaker_name
+            self._persist_server(field_id)
         if is_caretaker and not srv.get("is_host"):
             srv["is_host"] = True
-            srv["host_peer"] = self.account.peer_pub[:32] or self.account.nid[:32]
+            host_pid = self.account.peer_pub[:32] or self.account.nid[:32]
+            srv["host_peer"] = host_pid
+            srv.setdefault("members", {})[host_pid] = {
+                "nid": self.account.nid,
+                "name": self.account.name,
+                "snpid": self.account.snpid,
+                "avatar": str(getattr(self.account, "avatar", "") or ""),
+            }
             self.submit({"op": "server_room_key", "server_id": field_id, "room_key": srv.get("room_key")})
             self.submit({"op": "host_server", "server": srv})
             self._persist_server(field_id)
@@ -358,7 +370,12 @@ class ServerService:
                 self.submit({"op": "unhost_server", "server_id": field_id})
                 srv["is_host"] = False
             old_peer = str(srv.get("host_peer") or "")
-            if peer and (peer != old_peer or was_host or host != str(srv.get("ipv4") or "")):
+            if peer and (
+                peer != old_peer
+                or was_host
+                or host != str(srv.get("ipv4") or "")
+                or not srv.get("joined")
+            ):
                 srv["host_peer"] = peer
                 srv["ipv4"] = host or srv.get("ipv4", "")
                 srv["port"] = port or srv.get("port", 0)

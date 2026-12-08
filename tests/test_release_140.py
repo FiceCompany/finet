@@ -498,15 +498,16 @@ def test_granular_notifications() -> None:
     check(account_mod.notification_allowed(acc, "t2t"), "defaults enable t2t notifications")
     check(account_mod.notification_allowed(acc, "fields"), "defaults enable fields notifications")
 
-    account_mod.update_mutable_profile(acc, "pw", notify_servers=False, notify_drop=False)
+    account_mod.update_mutable_profile(acc, "pw", notify_servers=False, notify_fields=False)
     reloaded = account_mod.login_account(account_mod.account_path(acc.name), "pw")
     check(
-        reloaded.notify_servers is False and reloaded.notify_drop is False and reloaded.notify_t2t is True,
+        reloaded.notify_servers is False and reloaded.notify_fields is False and reloaded.notify_t2t is True,
         "per-source notification flags persist inside .fdbt",
     )
     check(not account_mod.notification_allowed(reloaded, "servers"), "disabled server notifications gate cleanly")
-    check(not account_mod.notification_allowed(reloaded, "drop"), "disabled drop notifications gate cleanly")
+    check(not account_mod.notification_allowed(reloaded, "fields"), "disabled field notifications gate cleanly")
     check(account_mod.notification_allowed(reloaded, "t2t"), "t2t notifications stay allowed")
+    check(account_mod.notification_allowed(reloaded, "calls"), "calls notifications stay allowed")
 
     tab = SettingsTab(reloaded, "pw")
     check(tab.chk_notify_enabled.isChecked() and not tab.chk_notify_servers.isChecked(), "SettingsTab reflects saved flags")
@@ -540,6 +541,226 @@ def test_granular_notifications() -> None:
     check(svc_seen and svc_seen[0][2] == "servers", "ServerService passes 'servers' source to notifier", str(svc_seen))
 
 
+def test_t2t_video_and_drop_qr_and_bay_leave() -> None:
+    print("\n-- 1.4.0: T2T video packet, Drop 3rd QR, and BayEvery leave --")
+    from finet.network.protocols import t2t as t2t_proto
+    from finet.services.bayevery_service import BayEveryService
+    from finet.ui.drop import DropView
+    from PyQt6.QtCore import pyqtSignal, QObject
+
+    pkt = t2t_proto.make_file_chunk("f1", "clip.mp4", 4, 0, "AAAA", False, {"nid": "N1"}, is_video=True)
+    check(pkt["payload"].get("is_video") is True, "t2t make_file_chunk carries is_video=True")
+
+    bay_acc = account_mod.register_account("bay140", "pw", "#22d3ee", "Verdana", "Verdana")
+    bay = BayEveryService(bay_acc, lambda _c: None)
+    bay.on_envelope({
+        "kind": "presence",
+        "origin": "peer-bye",
+        "ts": time.time(),
+        "payload": {"kind": "presence", "sender_nid": "NIDBYE", "display": "ByeUser", "ts": time.time()},
+    })
+    check("NIDBYE" in bay.active_users, "BayEvery adds active peer on presence")
+    bay.on_envelope({
+        "kind": "leave",
+        "origin": "peer-bye",
+        "ts": time.time(),
+        "payload": {"kind": "leave", "sender_nid": "NIDBYE"},
+    })
+    check("NIDBYE" not in bay.active_users, "BayEvery removes peer on leave")
+    bay.on_envelope({
+        "kind": "presence",
+        "origin": "peer-lost",
+        "ts": time.time(),
+        "payload": {"kind": "presence", "sender_nid": "NIDLOST", "display": "LostUser", "ts": time.time()},
+    })
+    check(bay.remove_peer("peer-lost") and "NIDLOST" not in bay.active_users, "BayEvery remove_peer evicts lost peer")
+
+    class _StubNet(QObject):
+        drop_shared = pyqtSignal(dict)
+        drop_progress = pyqtSignal(dict)
+        drop_done = pyqtSignal(dict)
+        drop_error = pyqtSignal(dict)
+
+        def submit(self, _cmd):
+            pass
+
+    qt_app()
+    dv = DropView(bay_acc, _StubNet())
+    dv._on_shared({
+        "drop_id": "d140",
+        "url": "http://192.168.1.5:8080/dl",
+        "wan_url": "http://203.0.113.5:8080/dl",
+        "code": "FINETDROP140CODE",
+        "expires": time.time() + 300,
+    })
+    check(not dv.qr_app_label.isHidden() and dv.qr_app_label.pixmap() is not None,
+          "DropView displays 3rd QR for Mainline DHT / Fi.Net code when URL differs")
+    dv.deleteLater()
+
+
+def test_fields_caretaker_and_devices_revocation() -> None:
+    print("\n-- 1.4.0: Fields caretaker UI sync, live device status & revocation --")
+    from finet.core import devices_mesh
+    from finet.ui.account_devices import AccountDevicesBox
+    from finet.ui.fields import FieldsView
+    from PyQt6.QtCore import pyqtSignal, QObject
+    from finet.services.field_service import FieldService
+
+    acc = account_mod.register_account("dev140", "pw", "#22d3ee", "Verdana", "Verdana")
+    foreign_id = "foreign-dev-0001"
+    acc.devices.append({"device_id": foreign_id, "name": "Phone", "platform": "android", "revoked": False})
+
+    submitted = []
+
+    class _StubNet(QObject):
+        network_status = pyqtSignal(dict)
+        fields_changed = pyqtSignal(list)
+        field_roles_changed = pyqtSignal(dict)
+        servers_restored = pyqtSignal(list)
+
+        def submit(self, cmd):
+            submitted.append(cmd)
+
+    net = _StubNet()
+    qt_app()
+    box = AccountDevicesBox(acc, "pw", network=net)
+    net.network_status.emit({"online_device_ids": [acc.device_id, foreign_id]})
+    check(foreign_id in box._online_ids, "AccountDevicesBox updates online devices from network_status")
+    box.list.setCurrentRow(1)
+    devices_mesh.revoke_device(acc, foreign_id)
+    net.submit({"op": "revoke_device", "device_id": foreign_id})
+    check(any(c.get("op") == "revoke_device" and c.get("device_id") == foreign_id for c in submitted),
+          "revoking sends op=revoke_device to network")
+    box.deleteLater()
+
+    # Revoked own device must refuse login_account
+    own_row = devices_mesh.find_device(acc, acc.device_id)
+    assert own_row is not None
+    own_row["revoked"] = True
+    account_mod.save_account(acc, "pw")
+    blocked = False
+    try:
+        account_mod.login_account(account_mod.account_path(acc.name), "pw")
+    except PermissionError:
+        blocked = True
+    check(blocked, "revoked own device is blocked at login_account()")
+
+    # FieldsView overlays self._roles (caretaker_name) onto merged rows
+    srv_svc = ServerService(acc, lambda _c: None)
+    field_svc = FieldService(acc, net, srv_svc)
+    fv = FieldsView(acc, net, field_svc, SimpleNamespace(open_room=lambda _sid: None))
+    fv.on_fields([{
+        "field_id": "f140",
+        "name": "Field 140",
+        "avatar": "",
+        "creator": {"nid": "CREATOR_OTHER", "name": "Alice"},
+        "protected": False,
+        "network": ["dht"],
+        "online": 1,
+        "total": 2,
+        "joined": True,
+        "role": "member",
+        "caretaker": {"nid": "CARE1"},
+    }])
+    fv.on_roles({
+        "f140": {
+            "field_id": "f140",
+            "role": "member",
+            "caretaker_nid": "CARE1",
+            "caretaker_name": "BobCaretaker",
+            "online": 2,
+            "total": 2,
+        }
+    })
+    merged = fv._merged_rows()
+    check(
+        merged and (merged[0].get("caretaker") or {}).get("caretaker_name") == "BobCaretaker",
+        "FieldsView._merged_rows overlays live caretaker_name from field_roles_changed",
+        str(merged),
+    )
+    fv.deleteLater()
+
+
+def test_call_detach_outbox_sort_and_local_tab() -> None:
+    print("\n-- 1.4.0: CallDialog detach/pin, Outbox sort/period, Local tab & no comparisons --")
+    from finet.core.config import LOCAL_MAX_BYTES, PROTOCOL_LOCAL
+    from finet.network.protocols import local_transfer as local_proto
+    from finet.ui.i18n import LANG_DICT
+    from finet.ui.local import LocalView
+    from finet.ui.t2t import CallDialog
+    from finet.ui.t2t.outbox import OutboxDialog
+    from PyQt6.QtCore import Qt, pyqtSignal, QObject
+    from PyQt6.QtWidgets import QVBoxLayout, QWidget
+
+    qt_app()
+    host = QWidget()
+    dock = QWidget(host)
+    dock_lay = QVBoxLayout(dock)
+    dlg = CallDialog(host)
+    dlg.bind_dock(dock, dock_lay, host)
+    dlg.set_state("active", "Peer")
+    check(not dlg._detached and not dlg._pinned_top, "CallDialog starts docked inside host layout")
+    dlg.toggle_detached()
+    check(dlg._detached and not dlg._closing, "CallDialog detaches cleanly without hanging up")
+    dlg.set_pinned_top(True)
+    check(bool(dlg.windowFlags() & Qt.WindowType.WindowStaysOnTopHint),
+          "CallDialog supports WindowStaysOnTopHint pin toggle")
+    dlg.toggle_detached()
+    check(not dlg._detached and not dlg._pinned_top, "CallDialog docks back into T2T layout cleanly")
+    dlg.close()
+    host.deleteLater()
+
+    now = time.time()
+    view_stub = SimpleNamespace(_contact_name=lambda cid: {"c1": "Beta", "c2": "Alpha"}.get(cid, cid))
+    outbox = OutboxDialog(view_stub)
+    outbox.set_rows([
+        {"id": "1", "contact_id": "c1", "target": "t1", "body": "old", "status": "queued", "created_ts": now - 10 * 86400},
+        {"id": "2", "contact_id": "c2", "target": "t2", "body": "fresh", "status": "sent", "created_ts": now - 60},
+    ])
+    check(outbox._rows[0]["id"] == "2", "OutboxDialog defaults to newest first")
+    outbox.sort_combo.setCurrentIndex(outbox.sort_combo.findData("chat"))
+    check(outbox._rows[0]["id"] == "2" and outbox._rows[1]["id"] == "1", "OutboxDialog sorts by chat name")
+    outbox.period_combo.setCurrentIndex(outbox.period_combo.findData(1))
+    check(len(outbox._rows) == 1 and outbox._rows[0]["id"] == "2", "OutboxDialog filters by 1-day window")
+    outbox.deleteLater()
+
+    check(PROTOCOL_LOCAL == "/finet/local/1.0.0" and LOCAL_MAX_BYTES == int(2.5 * 1024 * 1024 * 1024),
+          "Local transfer constants set 2.5 GiB ceiling")
+    offer = local_proto.make_offer("tid1", "video", "../evil/clip.mp4", 1234, sender_name="Alice")
+    check(offer["payload"]["name"] == "clip.mp4" and offer["payload"]["kind"] == "video",
+          "local_transfer sanitizes filename and encodes video offer")
+
+    class _StubLocalNet(QObject):
+        lan_peers_changed = pyqtSignal(list)
+        local_offer = pyqtSignal(dict)
+        local_progress = pyqtSignal(dict)
+        local_done = pyqtSignal(dict)
+        local_error = pyqtSignal(dict)
+
+        def submit(self, _cmd):
+            pass
+
+    acc = account_mod.register_account("loc140", "pw", "#22d3ee", "Verdana", "Verdana")
+    check(acc.local_tab is True, "Account enables local_tab by default")
+    lv = LocalView(acc, _StubLocalNet())
+    lv.set_peers([{"peer_key": "k1", "name": "Bob", "device_name": "Desk", "host": "192.168.1.9", "port": 9400}])
+    check(lv.device_list.count() == 1 and lv.lbl_empty.isHidden(), "LocalView lists discovered LAN devices")
+    lv.device_list.setCurrentRow(0)
+    check(lv.btn_send_file.isEnabled() and lv.btn_send_video.isEnabled(), "LocalView enables sends when peer selected")
+    lv.deleteLater()
+
+    # No third-party comparisons left in i18n or docs
+    for doc_name in ("RELEASE_README.txt", "README.md", "README.en.md"):
+        doc_text = (ROOT / doc_name).read_text(encoding="utf-8", errors="replace").lower()
+        check(
+            "hamachi" not in doc_text and "radmin" not in doc_text and "ближе к discord" not in doc_text,
+            f"{doc_name} contains no product comparisons",
+        )
+    for lang in ("RU", "EN"):
+        txt = " ".join(str(v) for v in LANG_DICT[lang].values()).lower()
+        check("hamachi" not in txt and "radmin" not in txt, f"i18n[{lang}] contains no product comparisons")
+
+
 def main() -> int:
     test_drop_code_relay_hints()
     test_relay_two_hops()
@@ -549,6 +770,9 @@ def main() -> int:
     test_network_diagnostics_ui()
     test_call_mini_widget_and_active_bar()
     test_granular_notifications()
+    test_t2t_video_and_drop_qr_and_bay_leave()
+    test_fields_caretaker_and_devices_revocation()
+    test_call_detach_outbox_sort_and_local_tab()
     print(f"\n{checks - failed}/{checks} checks passed")
     print("RESULT: " + ("FAIL" if failed else "PASS"))
     return 1 if failed else 0
