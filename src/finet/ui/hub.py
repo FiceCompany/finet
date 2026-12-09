@@ -153,6 +153,9 @@ class SettingsTab(QWidget):
         self.theme = QComboBox()
         self.theme.addItems(list(THEME_NAMES))
         self.theme.setCurrentText(normalize_theme(account.theme))
+        self.btn_custom_theme = QPushButton(T("custom_theme_btn"))
+        self.btn_custom_theme.clicked.connect(self._open_custom_theme)
+        theme_row = self._row_with_button(self.theme, self.btn_custom_theme)
         self.lang = QComboBox()
         self.lang.addItems(["RU", "EN"])
         self.lang.setCurrentText(account.lang)
@@ -233,7 +236,7 @@ class SettingsTab(QWidget):
 
         self._add_row("nid_label", self.nid)
         self._add_row("linklocal_label", self.linklocal)
-        self._add_row("theme", self.theme)
+        self._add_row("theme", theme_row)
         self._add_row("lang", self.lang)
         self._add_row("interface_font", self.interface_font)
         self._add_row("app_icon", icon_row)
@@ -546,6 +549,7 @@ class SettingsTab(QWidget):
         self.btn_save.setText(T("save"))
         self.btn_downloads.setText(T("browse"))
         self.btn_icon.setText(T("app_icon_add"))
+        self.btn_custom_theme.setText(T("custom_theme_btn"))
         self.btn_notify_add.setText(T("sound_add"))
         self.btn_call_add.setText(T("sound_add"))
         self.btn_important.setText(T("important_info"))
@@ -733,6 +737,11 @@ class SettingsTab(QWidget):
         )
         icon_changed = icon_token != self._applied_icon
         try:
+            extra_theme = (
+                {"custom_theme": None}
+                if normalize_theme(theme) != self._applied_theme
+                else {}
+            )
             update_mutable_profile(
                 self.account,
                 self.password,
@@ -759,6 +768,7 @@ class SettingsTab(QWidget):
                     if self._cameras_ready
                     else {}
                 ),
+                **extra_theme,
             )
             self.unsaved.set_saved()
             # The key may have been typed and never focused out of.
@@ -789,6 +799,17 @@ class SettingsTab(QWidget):
             QMessageBox.critical(self, T("msg_err"), str(e))
             return False
 
+    def _open_custom_theme(self) -> None:
+        from finet.ui.custom_theme import CustomThemeDialog
+
+        dlg = CustomThemeDialog(
+            self.account,
+            self.password,
+            on_applied=self.look_changed.emit,
+            parent=self,
+        )
+        dlg.exec()
+
     def _apply_look(self) -> None:
         """Reapply the saved font and theme outside any click or modal loop."""
         app = QApplication.instance()
@@ -796,7 +817,12 @@ class SettingsTab(QWidget):
             return
         try:
             apply_interface_font(app, self.account.interface_font)
-            apply_theme(app, self.account.theme, self.account.interface_font)
+            apply_theme(
+                app,
+                self.account.theme,
+                self.account.interface_font,
+                custom_theme=getattr(self.account, "custom_theme", None),
+            )
         except Exception:  # noqa: BLE001 - a failed restyle must not close the app
             logger.exception("applying the interface look failed")
         self.look_changed.emit()

@@ -666,13 +666,23 @@ class T2TService:
         text: str,
         msg_id: str = "",
         reply_to: Optional[Dict[str, Any]] = None,
+        silent: bool = False,
     ) -> Dict[str, Any]:
         profile = self.account.public_profile()
         pkt = self.protect_packet(
-            t2t_proto.make_msg(text, profile, msg_id=msg_id, reply_to=reply_to), mode, target
+            t2t_proto.make_msg(
+                text, profile, msg_id=msg_id, reply_to=reply_to, silent=bool(silent)
+            ),
+            mode,
+            target,
         )
         payload = pkt.get("payload") or {}
         cid = self.contact_id(mode, target if mode != "locals" else "", target if mode == "locals" else "")
+        outbox_meta: Dict[str, Any] = {}
+        if reply_to:
+            outbox_meta["reply_to"] = reply_to
+        if silent:
+            outbox_meta["silent"] = True
         # The persistent outbox is written in the same lane as the send, so a
         # fast "sent" update can never race ahead of the row it describes.
         outbox = {
@@ -682,7 +692,7 @@ class T2TService:
             "target": target,
             "body": text,
             "kind": "text",
-            "meta": {"reply_to": reply_to} if reply_to else {},
+            "meta": outbox_meta,
             "ts": payload.get("ts"),
         }
         if mode == "locals":
@@ -831,7 +841,14 @@ class T2TService:
         sender = payload.get("sender") or {}
         self.remember_profile(sender)
         if action == "msg":
-            return {"kind": "msg", "payload": payload, "sender": sender, "peer_id": peer_id, "transport": payload.get("transport", "enet")}
+            return {
+                "kind": "msg",
+                "payload": payload,
+                "sender": sender,
+                "peer_id": peer_id,
+                "transport": payload.get("transport", "enet"),
+                "silent": bool(payload.get("silent")),
+            }
         if action == "file_chunk":
             return self._assemble_file(payload, peer_id)
         if action == "receipt":

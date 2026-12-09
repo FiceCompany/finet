@@ -909,6 +909,151 @@ def test_six_approved_140_features() -> None:
     st_tab.deleteLater()
 
 
+def test_four_new_140_features() -> None:
+    print("\n-- 1.4.0: Call quality/reconnect, Screen PiP, T2T silent/schedule, Custom Theme Builder --")
+    from PyQt6.QtCore import Qt
+    from finet.network.protocols import t2t as t2t_proto
+    from finet.network.webrtc.session import VoiceSession
+    from finet.services.t2t_service import T2TService
+    from finet.ui.auth import AuthUI
+    from finet.ui.custom_theme import CustomThemeDialog
+    from finet.ui.hub import SettingsTab
+    from finet.ui.screen_share import ScreenViewerWindow
+    from finet.ui.t2t import CallDialog
+    from finet.ui.themes import apply_theme, build_custom_theme_qss, clean_custom_theme
+
+    # #5 VoiceSession.collect_stats + CallDialog quality/reconnect
+    async def check_stats() -> None:
+        fake_report = {
+            "lc": SimpleNamespace(id="lc", type="local-candidate", candidateType="relay"),
+            "rc": SimpleNamespace(id="rc", type="remote-candidate", candidateType="host"),
+            "cp": SimpleNamespace(
+                id="cp", type="candidate-pair", nominated=True, state="succeeded",
+                localCandidateId="lc", remoteCandidateId="rc", currentRoundTripTime=0.042,
+            ),
+            "rtp": SimpleNamespace(id="rtp", type="inbound-rtp", kind="audio", packetsReceived=98, packetsLost=2),
+        }
+
+        class FakePC:
+            async def getStats(self):
+                return fake_report
+
+        fake_sess = SimpleNamespace(pc=FakePC(), _closed=False, state="connected")
+        stats = await VoiceSession.collect_stats(fake_sess)
+        check(
+            stats["route"] == "Relay" and stats["rtt_ms"] == 42 and stats["loss_pct"] == 2.0,
+            "VoiceSession.collect_stats reports Relay route, RTT ms, and loss %",
+            str(stats),
+        )
+
+    asyncio.run(check_stats())
+
+    qt_app()
+    dlg = CallDialog()
+    dlg.set_state("active", "Peer")
+    dlg.set_quality({"route": "P2P", "rtt_ms": 18, "loss_pct": 0.5})
+    check(
+        not dlg.quality_label.isHidden() and "P2P" in dlg.quality_label.text() and not dlg.btn_reconnect.isHidden(),
+        "CallDialog shows live quality telemetry and reconnect button when active",
+        dlg.quality_label.text(),
+    )
+    dlg.close()
+
+    # #6 ScreenViewerWindow PiP mini-window
+    viewer = ScreenViewerWindow("Broadcaster")
+    try:
+        viewer.set_pip_mode(True)
+        check(
+            viewer._pip_mode
+            and viewer.status.isHidden()
+            and viewer.viewers_label.isHidden()
+            and bool(viewer.windowFlags() & Qt.WindowType.WindowStaysOnTopHint),
+            "ScreenViewerWindow enters PiP mode with WindowStaysOnTopHint and collapsed chrome",
+        )
+        viewer.set_pip_mode(False)
+        check(
+            not viewer._pip_mode and not bool(viewer.windowFlags() & Qt.WindowType.WindowStaysOnTopHint),
+            "ScreenViewerWindow cleanly restores normal mode from PiP",
+        )
+    finally:
+        viewer.close()
+
+    # #7 T2T silent send & scheduled outbox defer
+    acc = account_mod.register_account("feat2_user", "pw", "#22d3ee", "Verdana", "Verdana")
+    acc_priv = account_mod.unlock_peer_private(acc, "pw")
+    bob = account_mod.register_account("feat2_peer", "pw", "#00ff41", "Verdana", "Verdana")
+    pkt_silent = t2t_proto.make_msg("quiet", acc.public_profile(), silent=True)
+    pkt_loud = t2t_proto.make_msg("loud", acc.public_profile())
+    check(
+        pkt_silent["payload"].get("silent") is True and "silent" not in pkt_loud["payload"],
+        "t2t make_msg attaches silent=True only when requested",
+    )
+
+    queued_cmds: list[dict] = []
+    t2t_svc = T2TService(acc, lambda cmd: queued_cmds.append(cmd), None, private_material=acc_priv)
+    t2t_svc.remember_profile(bob.public_profile())
+    sent_pkt = t2t_svc.send_text("enet", bob.nid, "hi silently", silent=True)
+    bob_svc = T2TService(bob, lambda cmd: None, None, private_material=account_mod.unlock_peer_private(bob, "pw"))
+    bob_svc.remember_profile(acc.public_profile())
+    handled_msg = bob_svc.handle_packet("peer-alice", sent_pkt)
+    check(
+        bool(queued_cmds)
+        and (queued_cmds[-1].get("outbox") or {}).get("meta", {}).get("silent") is True
+        and bool(handled_msg and handled_msg.get("silent") is True),
+        "T2TService.send_text(silent=True) seals silent flag and receiver decodes silent=True",
+    )
+
+    with tempfile.TemporaryDirectory() as td:
+        async def check_sched() -> None:
+            db = Database(Path(td) / "sched.db", secret=b"sched-sec")
+            await db.open()
+            try:
+                future_ts = time.time() + 600.0
+                await db.outbox_enqueue(
+                    "sched-1", "enet:PEER", "enet", "PEER", "later",
+                    meta={"silent": True, "scheduled_at": future_ts},
+                    next_try_ts=future_ts,
+                )
+                due_now = await db.outbox_pending(now=time.time())
+                due_later = await db.outbox_pending(now=future_ts + 1.0)
+                check(
+                    due_now == [] and len(due_later) == 1 and due_later[0]["id"] == "sched-1",
+                    "Scheduled message waits until next_try_ts in encrypted outbox",
+                )
+            finally:
+                await db.close()
+
+        asyncio.run(check_sched())
+
+    # #10 Custom theme builder (post-account only)
+    spec = clean_custom_theme({"bg": "#101820", "surface": "#1c2633", "text": "#f1f5f9", "accent": "badhex", "radius": 99, "dark": True})
+    qss = build_custom_theme_qss(spec)
+    check(
+        spec["bg"] == "#101820" and spec["radius"] == 16 and spec["accent"] == "#22d3ee" and "border-radius: 16px" in qss,
+        "clean_custom_theme validates colors, clamps radius, and generates valid QSS",
+    )
+    auth = AuthUI()
+    check(not hasattr(auth, "btn_custom_theme"), "AuthUI exposes no custom theme builder before account creation")
+    auth.deleteLater()
+
+    st = SettingsTab(acc, "pw")
+    check(hasattr(st, "btn_custom_theme"), "SettingsTab exposes Create custom theme button after sign-in")
+    st.deleteLater()
+
+    custom_dlg = CustomThemeDialog(acc, "pw")
+    try:
+        custom_dlg.spin_radius.setValue(10)
+        custom_dlg._apply_and_save()
+        reloaded = account_mod.login_account(account_mod.account_path("feat2_user"), "pw")
+        check(
+            isinstance(reloaded.custom_theme, dict) and reloaded.custom_theme.get("radius") == 10,
+            "CustomThemeDialog persists custom theme palette inside encrypted account",
+        )
+    finally:
+        apply_theme(qt_app(), "Modern-like", "", custom_theme=None)
+        custom_dlg.deleteLater()
+
+
 def main() -> int:
     test_drop_code_relay_hints()
     test_relay_two_hops()
@@ -922,6 +1067,7 @@ def main() -> int:
     test_fields_caretaker_and_devices_revocation()
     test_call_detach_outbox_sort_and_no_comparisons()
     test_six_approved_140_features()
+    test_four_new_140_features()
     print(f"\n{checks - failed}/{checks} checks passed")
     print("RESULT: " + ("FAIL" if failed else "PASS"))
     return 1 if failed else 0

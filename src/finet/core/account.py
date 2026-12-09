@@ -241,6 +241,8 @@ class Account:
     minimize_to_tray: bool = True
     #: Optional user-configured TURN/STUN relays (`turn:user:pass@host:port`).
     turn_servers: List[str] = field(default_factory=list)
+    #: Optional user-created UI theme palette overrides (post-login only).
+    custom_theme: Optional[Dict[str, Any]] = None
     #: Set once the user has picked a connection method in Network settings, so
     #: the method chooser is shown first only until then.
     network_setup_done: bool = False
@@ -355,6 +357,7 @@ class Account:
         filtered.setdefault("favorite_games", [])
         filtered.setdefault("devices", [])
         filtered.setdefault("turn_servers", [])
+        filtered.setdefault("custom_theme", None)
         return cls(**filtered)
 
 
@@ -860,6 +863,7 @@ def update_mutable_profile(
     connections_tab: Optional[bool] = None,
     minimize_to_tray: Optional[bool] = None,
     turn_servers: Optional[List[str]] = None,
+    custom_theme: Any = _UNSET,
     network_setup_done: Optional[bool] = None,
     input_device: Any = _UNSET,
     output_device: Any = _UNSET,
@@ -950,6 +954,8 @@ def update_mutable_profile(
         account.minimize_to_tray = bool(minimize_to_tray)
     if turn_servers is not None:
         account.turn_servers = [str(s).strip() for s in turn_servers if str(s).strip()]
+    if custom_theme is not _UNSET:
+        account.custom_theme = dict(custom_theme) if isinstance(custom_theme, dict) else None
     if network_setup_done is not None:
         account.network_setup_done = bool(network_setup_done)
     # Devices use a sentinel rather than ``None``: ``None`` is itself a

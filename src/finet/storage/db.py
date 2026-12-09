@@ -754,6 +754,7 @@ class Database:
         meta: Optional[Dict] = None,
         ts: Optional[float] = None,
         status: str = "queued",
+        next_try_ts: float = 0.0,
     ) -> None:
         """Remember a message until its recipient acknowledges it.
 
@@ -766,13 +767,13 @@ class Database:
             INSERT OR IGNORE INTO outbox
                 (id, contact_id, mode, target, kind, body, meta_json, status,
                  created_ts, updated_ts, attempts, next_try_ts)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
             """,
             (
                 msg_id, contact_id, mode, target, kind,
                 self._seal(body, _BODY_AAD),
                 self._seal(json.dumps(meta or {}), _META_AAD),
-                status, ts or now, now,
+                status, ts or now, now, float(next_try_ts or 0.0),
             ),
         )
         await self.db.commit()

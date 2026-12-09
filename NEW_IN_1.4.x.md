@@ -35,6 +35,7 @@
 - **Адаптивное качество демонстрации экрана:** автоматическое снижение частоты кадров и разрешения при ухудшении канала с уведомлением зрителей («Качество связи ухудшилось») и автоматическим восстановлением при стабилизации связи.
 - **Раздельные уведомления:** общий тумблер уведомлений и отдельные переключатели для `Fi.t2t`, `Звонков`, `Fi.Servers` и `Fi.Fields` (уведомления Fi.Drop убраны).
 - **Фоновый режим и расширенный трей:** опция сворачивания в системный трей при закрытии окна (`minimize_to_tray`), а в ПКМ-меню трея — живой статус, «Открыть» / «Скрыть», быстрый переход по вкладкам, копирование `Fi.nID`, переключатель уведомлений и «Выход».
+- **Качество связи, PiP, тихие/отложенные сообщения и своя тема:** живой индикатор (`P2P` / `Relay`, пинг, потери) + переподключение ICE в звонках и ГЧ, мини-окно «Картинка в картинке» (PiP) при просмотре экрана, тихая отправка и отложенные сообщения в Fi.t2t, а также конструктор собственной темы в Настройках после входа в аккаунт.
 
 ---
 
@@ -69,3 +70,4 @@ Release **1.4.0** is scheduled for **December 17, 2026**. Below is a summary of 
 - **Adaptive Screen-Share Quality:** automatic FPS and resolution step-down under sustained lag with a viewer notification banner (“Connection quality degraded” / «Качество связи ухудшилось») and automatic recovery.
 - **Granular Notifications:** master notification toggle plus per-source switches for `Fi.t2t`, `Calls`, `Fi.Servers`, and `Fi.Fields` (with Fi.Drop notifications removed).
 - **Background Tray Mode & Rich Context Menu:** optional minimize-to-tray on close (`minimize_to_tray`), plus live status, Show/Hide, quick tab jumps, `Copy Fi.nID`, Notifications toggle, and Quit in the tray right-click menu.
+- **Link Quality, PiP, Silent/Scheduled Fi.t2t & Custom Theme Builder:** live `P2P`/`Relay` route + RTT + packet loss telemetry and ICE reconnect in calls & voice rooms, Picture-in-Picture (PiP) mini-window for screen share, silent/scheduled delivery in Fi.t2t, and a post-login custom theme builder with JSON export/import.

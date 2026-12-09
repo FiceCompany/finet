@@ -1326,6 +1326,8 @@ class ScreenViewerWindow(QDialog):
         self.resize(960, 580)
         self._closed_by_user = False
         self._is_broadcaster = False
+        self._pip_mode = False
+        self._normal_geometry = None
         #: The captions are built from this state, so a language switch can redo
         #: them without asking the room for a fresh snapshot.
         self._broadcaster = str(broadcaster or "")
@@ -1374,6 +1376,11 @@ class ScreenViewerWindow(QDialog):
         self.drawers_label = QLabel("")
         self.drawers_label.setStyleSheet("color: palette(mid);")
         draw_row.addWidget(self.drawers_label, 1)
+        self.btn_pip = QPushButton(T("screen_pip"))
+        self.btn_pip.setCheckable(True)
+        self.btn_pip.setToolTip(T("screen_pip_hint"))
+        self.btn_pip.toggled.connect(self.set_pip_mode)
+        draw_row.addWidget(self.btn_pip)
         layout.addLayout(draw_row)
         # Shown only to somebody the broadcaster has forbidden to draw.
         self.blocked_notice = QLabel("")
@@ -1589,6 +1596,46 @@ class ScreenViewerWindow(QDialog):
     def set_quality_degraded(self, degraded: bool) -> None:
         self.quality_banner.setVisible(bool(degraded))
 
+    def set_pip_mode(self, enabled: bool) -> None:
+        """Toggle compact Picture-in-Picture mini-window pinned on top."""
+        enabled = bool(enabled)
+        if enabled == self._pip_mode:
+            return
+        self._pip_mode = enabled
+        self.btn_pip.blockSignals(True)
+        self.btn_pip.setChecked(enabled)
+        self.btn_pip.blockSignals(False)
+        self.btn_pip.setText(T("screen_pip_exit") if enabled else T("screen_pip"))
+        was_visible = self.isVisible()
+        if enabled:
+            self._normal_geometry = self.geometry()
+            for w in (
+                self.status, self.viewers_label, self.btn_draw, self.btn_clear,
+                self.btn_repick, self.btn_block, self.drawers_label, self.blocked_notice,
+            ):
+                w.setVisible(False)
+            self.stage.setMinimumSize(240, 135)
+            self.setMinimumSize(260, 180)
+            self.resize(380, 240)
+            self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+        else:
+            for w in (self.status, self.viewers_label, self.btn_draw, self.btn_clear, self.drawers_label):
+                w.setVisible(True)
+            self.btn_repick.setVisible(self._is_broadcaster)
+            self.btn_block.setVisible(self._is_broadcaster)
+            self.blocked_notice.setVisible(self._blocked_self)
+            self.stage.setMinimumSize(320, 180)
+            self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, False)
+            if self._normal_geometry is not None:
+                self.setGeometry(self._normal_geometry)
+        if was_visible:
+            self.show()
+            if enabled:
+                self.raise_()
+
+    def toggle_pip(self) -> None:
+        self.set_pip_mode(not self._pip_mode)
+
     def set_viewers(self, count: int, names: Optional[List[str]] = None) -> None:
         """Show how many people are watching, and who.
 
@@ -1624,6 +1671,8 @@ class ScreenViewerWindow(QDialog):
         self.btn_clear.setToolTip(T("screen_clear_mine_hint"))
         self.btn_repick.setText(T("screen_change_source"))
         self.btn_repick.setToolTip(T("screen_change_source_hint"))
+        self.btn_pip.setText(T("screen_pip_exit") if self._pip_mode else T("screen_pip"))
+        self.btn_pip.setToolTip(T("screen_pip_hint"))
         self.quality_banner.setText(T("screen_quality_degraded"))
         self.set_annotators(self._members, self._blocked)
         self.set_blocked_self(self._blocked_self)

@@ -319,6 +319,7 @@ class VoiceDialog(QDialog):
     joined_changed = pyqtSignal(bool)
     mic_level_changed = pyqtSignal(float, bool)
     session_state_changed = pyqtSignal(str, str)
+    _voice_stats_sig = pyqtSignal(dict)
 
     #: Preview ticks (100 ms each) a camera is allowed to stay silent before the
     #: dialog calls it broken and turns the button back off.
@@ -367,6 +368,10 @@ class VoiceDialog(QDialog):
         self.voice_signal.connect(self._emit_voice_signal)
         self.mic_level_changed.connect(self._on_mic_level)
         self.session_state_changed.connect(self._on_session_state)
+        self._voice_stats_sig.connect(self._on_voice_stats)
+        self._stats_timer = QTimer(self)
+        self._stats_timer.setInterval(2000)
+        self._stats_timer.timeout.connect(self._poll_voice_stats)
 
         self.setWindowTitle(T("voice_window_title"))
         self.resize(540, 420)
@@ -407,6 +412,9 @@ class VoiceDialog(QDialog):
         # close the window — and once joined, "Подключено" did nothing at all.
         self.btn_leave.setEnabled(False)
         self.btn_leave.clicked.connect(self._leave_voice)
+        self.btn_reconnect = QPushButton(T("call_reconnect"))
+        self.btn_reconnect.setEnabled(False)
+        self.btn_reconnect.clicked.connect(self._reconnect_voice)
         self.btn_camera = QPushButton(T("voice_camera"))
         self.btn_camera.setCheckable(True)
         self.btn_camera.setToolTip(T("voice_camera_hint"))
@@ -446,15 +454,20 @@ class VoiceDialog(QDialog):
         controls.addWidget(self.btn_camera)
         controls.addWidget(self.btn_join)
         controls.addWidget(self.btn_leave)
+        controls.addWidget(self.btn_reconnect)
         controls.addStretch()
 
         self.lbl_voice_status = QLabel(T("voice_status_title"))
+        self.quality_label = QLabel("")
+        self.quality_label.setStyleSheet("font-size:11px; color:#7dd3fc;")
+        self.quality_label.setVisible(False)
         self.lbl_device_in = QLabel(T("device_microphone"))
         self.lbl_device_out = QLabel(T("device_output"))
         self.lbl_device_cam = QLabel(T("device_camera"))
         self.lbl_participants = QLabel(T("voice_participants"))
         layout.addWidget(self.lbl_voice_status)
         layout.addWidget(self.status_label)
+        layout.addWidget(self.quality_label)
         # "Use as default" saves the pick on the account, so the same device is
         # used by every later session — and by the screen share, which opens a
         # microphone of its own.
@@ -600,6 +613,7 @@ class VoiceDialog(QDialog):
         self.btn_fx.setText(T("voice_fx_on") if self.btn_fx.isChecked() else T("voice_fx"))
         self.btn_fx.setToolTip(T("voice_fx_hint"))
         self.btn_leave.setText(T("voice_leave"))
+        self.btn_reconnect.setText(T("call_reconnect"))
         self.btn_camera.setToolTip(T("voice_camera_hint"))
         # Mute, join and camera read differently depending on their state.
         self.btn_mute.setText(
@@ -841,6 +855,8 @@ class VoiceDialog(QDialog):
         self.joined_changed.emit(True)
         self._set_join("voice_connected")
         self.btn_leave.setEnabled(True)
+        self.btn_reconnect.setEnabled(True)
+        self._stats_timer.start()
         # The camera rides on the broadcast transport this room window owns, so
         # it becomes available exactly when the voice session does.
         self.btn_camera.setEnabled(True)
@@ -1105,6 +1121,62 @@ class VoiceDialog(QDialog):
         if self._joined:
             self._publish_state()
 
+    def _poll_voice_stats(self) -> None:
+        if not self._joined or not self._sessions:
+            self.quality_label.setVisible(False)
+            return
+        sessions = [s for s in self._sessions.values() if s and not getattr(s, "_closed", False)]
+        if not sessions:
+            return
+
+        async def gather() -> dict:
+            best: dict = {"route": "—", "rtt_ms": None, "loss_pct": None}
+            rtts: list[int] = []
+            losses: list[float] = []
+            for sess in sessions:
+                st = await sess.collect_stats()
+                if st.get("route") == "Relay":
+                    best["route"] = "Relay"
+                elif st.get("route") == "P2P" and best["route"] == "—":
+                    best["route"] = "P2P"
+                if st.get("rtt_ms") is not None:
+                    rtts.append(int(st["rtt_ms"]))
+                if st.get("loss_pct") is not None:
+                    losses.append(float(st["loss_pct"]))
+            if rtts:
+                best["rtt_ms"] = max(rtts)
+            if losses:
+                best["loss_pct"] = round(max(losses), 1)
+            return best
+
+        fut = self._run_async(gather())
+        if fut is not None:
+            fut.add_done_callback(
+                lambda f: (
+                    not f.cancelled()
+                    and f.exception() is None
+                    and self._voice_stats_sig.emit(f.result())
+                )
+            )
+
+    def _on_voice_stats(self, stats: dict) -> None:
+        if not self._joined or not isinstance(stats, dict):
+            self.quality_label.setVisible(False)
+            return
+        route = str(stats.get("route") or "—")
+        rtt = f"{stats['rtt_ms']} ms" if stats.get("rtt_ms") is not None else "—"
+        loss = f"{stats['loss_pct']}%" if stats.get("loss_pct") is not None else "0%"
+        self.quality_label.setText(T("call_quality_line", route=route, rtt=rtt, loss=loss))
+        self.quality_label.setVisible(True)
+
+    def _reconnect_voice(self) -> None:
+        if not self._joined:
+            return
+        self._set_status("connecting")
+        for sess in list(self._sessions.values()):
+            if sess and not getattr(sess, "_closed", False):
+                self._run_async(sess.reconnect_ice())
+
     def _leave_voice(self) -> None:
         """Hang up the voice chat and leave the window usable.
 
@@ -1112,6 +1184,9 @@ class VoiceDialog(QDialog):
         the user had been reading; leaving tears the mesh down and puts the Join
         button back in its place.
         """
+        self._stats_timer.stop()
+        self.quality_label.setVisible(False)
+        self.btn_reconnect.setEnabled(False)
         self._shut_camera()
         if not self._joined:
             return

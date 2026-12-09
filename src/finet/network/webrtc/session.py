@@ -908,6 +908,75 @@ class VoiceSession:
     def set_volume(self, volume: float) -> None:
         self.volume = max(0.0, min(2.0, volume))
 
+    async def collect_stats(self) -> Dict[str, Any]:
+        """Sample live WebRTC route (P2P/Relay), RTT (ms), and packet loss (%)."""
+        out: Dict[str, Any] = {
+            "state": self.state,
+            "route": "—",
+            "rtt_ms": None,
+            "loss_pct": None,
+        }
+        pc = self.pc
+        if pc is None or self._closed:
+            return out
+        try:
+            report = await pc.getStats()
+        except Exception:
+            return out
+        candidates: Dict[str, Any] = {}
+        pairs: list[Any] = []
+        recv_pkts = 0
+        lost_pkts = 0
+        saw_rtp = False
+        for stat in report.values():
+            stype = str(getattr(stat, "type", "") or "")
+            if stype in ("local-candidate", "remote-candidate"):
+                sid = str(getattr(stat, "id", "") or "")
+                if sid:
+                    candidates[sid] = stat
+            elif stype == "candidate-pair":
+                pairs.append(stat)
+            elif stype == "inbound-rtp" and str(getattr(stat, "kind", "") or getattr(stat, "mediaType", "") or "") == "audio":
+                saw_rtp = True
+                recv_pkts += max(0, int(getattr(stat, "packetsReceived", 0) or 0))
+                lost_pkts += max(0, int(getattr(stat, "packetsLost", 0) or 0))
+        chosen = None
+        for pair in pairs:
+            if getattr(pair, "nominated", False) or str(getattr(pair, "state", "") or "") == "succeeded":
+                chosen = pair
+                if getattr(pair, "nominated", False):
+                    break
+        if chosen is not None:
+            lc = candidates.get(str(getattr(chosen, "localCandidateId", "") or ""))
+            rc = candidates.get(str(getattr(chosen, "remoteCandidateId", "") or ""))
+            types = {
+                str(getattr(lc, "candidateType", "") or "").lower(),
+                str(getattr(rc, "candidateType", "") or "").lower(),
+            }
+            out["route"] = "Relay" if "relay" in types else "P2P"
+            rtt = getattr(chosen, "currentRoundTripTime", None)
+            if isinstance(rtt, (int, float)) and rtt >= 0:
+                out["rtt_ms"] = int(round(float(rtt) * 1000.0))
+        if saw_rtp and (recv_pkts + lost_pkts) > 0:
+            out["loss_pct"] = round(lost_pkts * 100.0 / (recv_pkts + lost_pkts), 1)
+        return out
+
+    async def reconnect_ice(self) -> bool:
+        """Renegotiate ICE/audio on the active session without tearing it down."""
+        pc = self.pc
+        if pc is None or self._closed:
+            return False
+        try:
+            self._ensure_media_senders()
+            offer = await pc.createOffer()
+            await pc.setLocalDescription(offer)
+            sdp = pc.localDescription.sdp
+            self.on_signal({"kind": "call_offer", "call_id": self.call_id, "sdp": sdp})
+            return True
+        except Exception as exc:
+            logger.warning("ICE renegotiation failed for %s: %s", self.call_id, exc)
+            return False
+
     def _teardown(self, send_signal: bool = True) -> bool:
         """Release everything except the peer connection.  Returns True if it ran.
 

@@ -12,6 +12,7 @@ def make_msg(
     attachments: Optional[List[Dict]] = None,
     msg_id: str = "",
     reply_to: Optional[Dict[str, Any]] = None,
+    silent: bool = False,
 ) -> Dict[str, Any]:
     payload: Dict[str, Any] = {
         "id": msg_id or str(uuid.uuid4()),
@@ -20,6 +21,8 @@ def make_msg(
         "attachments": attachments or [],
         "sender": sender_profile,
     }
+    if silent:
+        payload["silent"] = True
     # Only a real quote is carried: an absent or empty one would make every
     # receiver show an empty line, and older builds would see a field they
     # cannot fill.

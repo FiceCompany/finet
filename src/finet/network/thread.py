@@ -613,6 +613,7 @@ class NetworkThread(QThread):
             cmd.get("meta") or {},
             cmd.get("ts"),
             str(cmd.get("status") or "queued"),
+            next_try_ts=float(cmd.get("next_try_ts") or 0.0),
         )
         await self._outbox_snapshot()
 

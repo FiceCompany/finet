@@ -18,6 +18,7 @@ from PyQt6.QtWidgets import (
     QFileDialog,
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -170,6 +171,7 @@ class CallDialog(QDialog):
         self.on_hangup = None
         self.on_mute = None
         self.on_deafen = None
+        self.on_reconnect = None
 
         self._host_parent = parent
         self._dock_container = None
@@ -222,8 +224,12 @@ class CallDialog(QDialog):
         self.remote_state_label.setWordWrap(True)
         self.remote_state_label.setStyleSheet("font-size:11px; color:#f2a33c; border:none; background:transparent;")
         self.remote_state_label.setVisible(False)
+        self.quality_label = QLabel("")
+        self.quality_label.setStyleSheet("font-size:11px; color:#7dd3fc; border:none; background:transparent;")
+        self.quality_label.setVisible(False)
         info_col.addWidget(self.name_label)
         info_col.addWidget(self.status_label)
+        info_col.addWidget(self.quality_label)
         info_col.addWidget(self.remote_state_label)
 
         win_ctrl = QVBoxLayout()
@@ -267,18 +273,28 @@ class CallDialog(QDialog):
         self.btn_deafen.setCheckable(True)
         self.btn_deafen.setIcon(finet_icons.icon("headset_off", finet_icons.NEUTRAL, 15))
         self.btn_deafen.setToolTip(T("call_mute_all_hint"))
+        self.btn_reconnect = QPushButton(T("call_reconnect"))
+        self.btn_reconnect.setToolTip(T("call_reconnect"))
         self.btn_hangup = QPushButton(T("hangup"))
         self.btn_hangup.setIcon(finet_icons.icon("phone_off", "#ffffff", 15))
         self.btn_hangup.setStyleSheet(
             "background:#d93025; color:white; font-weight:600; padding:7px 14px; border-radius:8px;"
         )
-        for b in (self.btn_answer, self.btn_reject, self.btn_mute, self.btn_deafen, self.btn_hangup):
+        for b in (
+            self.btn_answer,
+            self.btn_reject,
+            self.btn_mute,
+            self.btn_deafen,
+            self.btn_reconnect,
+            self.btn_hangup,
+        ):
             b.setIconSize(QSize(15, 15))
             b.setAutoDefault(False)
             b.setDefault(False)
             btns.addWidget(b)
         self.btn_answer.clicked.connect(lambda: self.on_answer and self.on_answer())
         self.btn_reject.clicked.connect(lambda: self.on_reject and self.on_reject())
+        self.btn_reconnect.clicked.connect(lambda: self.on_reconnect and self.on_reconnect())
         self.btn_hangup.clicked.connect(lambda: self.on_hangup and self.on_hangup())
         self.btn_mute.toggled.connect(self._on_mute_toggled)
         self.btn_deafen.toggled.connect(self._on_deafen_toggled)
@@ -391,6 +407,8 @@ class CallDialog(QDialog):
         self.btn_deafen.setText(T("call_mute_all_on") if self.btn_deafen.isChecked() else T("call_mute_all"))
         self.btn_detach.setText(T("call_dock") if self._detached else T("call_detach"))
         self.btn_pin_top.setText(T("call_pin_top"))
+        self.btn_reconnect.setText(T("call_reconnect"))
+        self.btn_reconnect.setToolTip(T("call_reconnect"))
 
     def bind_dock(self, container: QWidget, layout: QVBoxLayout, host_parent: QWidget) -> None:
         self._dock_container = container
@@ -471,6 +489,8 @@ class CallDialog(QDialog):
         if not active:
             self.remote_state_label.clear()
             self.remote_state_label.setVisible(False)
+            self.quality_label.clear()
+            self.quality_label.setVisible(False)
             self._remote_flags = None
         if state in ("idle", "incoming", "ringing", "outgoing"):
             # A new call always starts with microphone and speakers on.
@@ -479,6 +499,7 @@ class CallDialog(QDialog):
         self.btn_reject.setVisible(incoming)
         self.btn_mute.setVisible(active)
         self.btn_deafen.setVisible(active)
+        self.btn_reconnect.setVisible(active)
         self.btn_hangup.setVisible(active or dialing)
         if incoming:
             self._stop_timer()
@@ -502,6 +523,16 @@ class CallDialog(QDialog):
             )
             self.avatar.setPixmap(finet_icons.pixmap("phone", finet_icons.ACCENT, 20))
         self._render_captions()
+
+    def set_quality(self, stats: dict) -> None:
+        if self._state != "active" or not isinstance(stats, dict):
+            self.quality_label.setVisible(False)
+            return
+        route = str(stats.get("route") or "—")
+        rtt = f"{stats['rtt_ms']} ms" if stats.get("rtt_ms") is not None else "—"
+        loss = f"{stats['loss_pct']}%" if stats.get("loss_pct") is not None else "0%"
+        self.quality_label.setText(T("call_quality_line", route=route, rtt=rtt, loss=loss))
+        self.quality_label.setVisible(True)
 
     def _start_timer(self) -> None:
         if not self._timer.isActive():
@@ -542,6 +573,7 @@ class CallDialog(QDialog):
 
 class T2TView(QWidget):
     _call_state_sig = pyqtSignal(str)
+    _call_stats_sig = pyqtSignal(dict)
     #: A message the user is not looking at ("from", "text"); the hub shows it
     #: in the system tray.
     message_notice = pyqtSignal(str, str)
@@ -613,6 +645,10 @@ class T2TView(QWidget):
         #: ringtone: until somebody answers there is nothing to customise.
         self._ringback = RingbackTone(self)
         self._call_state_sig.connect(self._on_call_state)
+        self._call_stats_sig.connect(self._on_call_stats)
+        self._call_stats_timer = QTimer(self)
+        self._call_stats_timer.setInterval(2000)
+        self._call_stats_timer.timeout.connect(self._poll_call_stats)
         # Messages written before the recipient's key arrived are re-requested
         # on this cadence until the key comes (the person may simply be offline).
         self._outbox_timer = QTimer(self)
@@ -693,11 +729,22 @@ class T2TView(QWidget):
         # inside it (attach, photo, call) and the send arrow at its right edge.
         self.input = ChatInput()
         self.input.setPlaceholderText(T("t2t_input_hint"))
-        self.input.returnPressed.connect(self._send)
+        self.input.returnPressed.connect(lambda: self._send(False))
         self.input.image_pasted.connect(self._attach_path)
         self.composer = Composer(self.input, actions=("attach", "photo", "video", "call"))
         self.btn_send = self.composer.btn_send
-        self.btn_send.clicked.connect(self._send)
+        self.btn_send.clicked.connect(lambda: self._send(False))
+        self.btn_send.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.btn_send.customContextMenuRequested.connect(self._open_send_options_menu)
+        self.btn_send_opts = QPushButton(T("t2t_send_opts"))
+        self.btn_send_opts.setFixedWidth(34)
+        self.btn_send_opts.setToolTip(T("t2t_send_opts_hint"))
+        self.btn_send_opts.clicked.connect(self._open_send_options_menu)
+        comp_row = QHBoxLayout()
+        comp_row.setContentsMargins(0, 0, 0, 0)
+        comp_row.setSpacing(6)
+        comp_row.addWidget(self.composer, 1)
+        comp_row.addWidget(self.btn_send_opts)
         self.btn_photo = self.composer.action("photo")
         self.btn_photo.clicked.connect(lambda: self._send_file(True))
         self.btn_video = self.composer.action("video")
@@ -757,7 +804,7 @@ class T2TView(QWidget):
         right_l.addWidget(self.chat, 1)
         right_l.addWidget(self.transfer_banner)
         right_l.addWidget(self.reply_bar)
-        right_l.addWidget(self.composer)
+        right_l.addLayout(comp_row)
         right_l.addLayout(hist_row)
 
         splitter.addWidget(left)
@@ -818,6 +865,8 @@ class T2TView(QWidget):
     def retranslate(self) -> None:
         self.search.setPlaceholderText(T("search_nid"))
         self.btn_send.setText(T("send"))
+        self.btn_send_opts.setText(T("t2t_send_opts"))
+        self.btn_send_opts.setToolTip(T("t2t_send_opts_hint"))
         self.btn_photo.setText(T("photo"))
         self.btn_video.setText(T("video"))
         self.btn_file.setText(T("attach"))
@@ -891,6 +940,7 @@ class T2TView(QWidget):
         self._set_call_status("call_idle" if state == "idle" else f"call_{state}")
         self.btn_call.setEnabled(state == "idle")
         if state == "idle":
+            self._call_stats_timer.stop()
             self._call_peer_display = ""
             self._close_call_dialog()
             self._emit_call_activity()
@@ -902,6 +952,10 @@ class T2TView(QWidget):
         self._call_peer_display = display
         dlg = self._ensure_call_dialog()
         dlg.set_state(state, display)
+        if state == "active":
+            self._call_stats_timer.start()
+        else:
+            self._call_stats_timer.stop()
         if not dlg._detached:
             self._call_dock.setVisible(True)
             dlg.show()
@@ -921,8 +975,31 @@ class T2TView(QWidget):
             dlg.on_hangup = self._hangup
             dlg.on_mute = self._on_call_mute
             dlg.on_deafen = self._on_call_deafen
+            dlg.on_reconnect = self._reconnect_call
             self._call_dialog = dlg
         return self._call_dialog
+
+    def _poll_call_stats(self) -> None:
+        if self._call is None or self._call_ui_state != "active":
+            self._call_stats_timer.stop()
+            return
+        fut = self._post_coroutine(self._call.collect_stats())
+        if fut is not None:
+            fut.add_done_callback(
+                lambda f: (
+                    not f.cancelled()
+                    and f.exception() is None
+                    and self._call_stats_sig.emit(f.result())
+                )
+            )
+
+    def _on_call_stats(self, stats: dict) -> None:
+        if self._call_dialog is not None and self._call_ui_state == "active":
+            self._call_dialog.set_quality(stats)
+
+    def _reconnect_call(self) -> None:
+        if self._call is not None:
+            self._post_coroutine(self._call.reconnect_ice())
 
     def _close_call_dialog(self) -> None:
         dlg = self._call_dialog
@@ -1994,7 +2071,62 @@ class T2TView(QWidget):
             self.input.insert(data.text())
             self.input.setFocus()
 
-    def _send(self) -> None:
+    def _open_send_options_menu(self, _pos=None) -> None:
+        menu = QMenu(self)
+        menu.addAction(T("t2t_send_silent"), lambda: self._send(silent=True))
+        menu.addSeparator()
+        menu.addAction(T("t2t_schedule_5m"), lambda: self._schedule_send(5 * 60))
+        menu.addAction(T("t2t_schedule_15m"), lambda: self._schedule_send(15 * 60))
+        menu.addAction(T("t2t_schedule_1h"), lambda: self._schedule_send(60 * 60))
+        menu.addAction(T("t2t_schedule_custom"), self._prompt_custom_schedule)
+        menu.exec(self.btn_send_opts.mapToGlobal(self.btn_send_opts.rect().bottomLeft()))
+
+    def _prompt_custom_schedule(self) -> None:
+        mins, ok = QInputDialog.getInt(
+            self, T("t2t_schedule_title"), T("t2t_schedule_minutes_prompt"), 10, 1, 10080, 1
+        )
+        if ok and mins > 0:
+            self._schedule_send(int(mins) * 60)
+
+    def _schedule_send(self, delay_seconds: int, silent: bool = False) -> None:
+        text = str(self.input.text() or "").strip()
+        if not text or not self.current_target or not self.network._loop:
+            return
+        if not self.svc.can_encrypt():
+            QMessageBox.warning(self, T("msg_err"), T("t2t_no_own_key"))
+            return
+        mode, target, cid = self.current_mode, self.current_target, self.current_contact_id
+        reply = self._active_reply()
+        msg_id = str(uuid.uuid4())
+        send_at = time.time() + max(10, int(delay_seconds))
+        meta: dict = {"scheduled_at": send_at}
+        if reply:
+            meta["reply_to"] = reply
+        if silent:
+            meta["silent"] = True
+        self.network.submit(
+            {
+                "op": "outbox_enqueue",
+                "msg_id": msg_id,
+                "contact_id": cid,
+                "mode": mode,
+                "target": target,
+                "body": text,
+                "kind": "text",
+                "meta": meta,
+                "ts": send_at,
+                "next_try_ts": send_at,
+            }
+        )
+        self.input.clear()
+        self._persist_contact(cid)
+        self._replies.pop(cid, None)
+        self._show_reply_bar()
+        hhmm = time.strftime("%H:%M", time.localtime(send_at))
+        self.chat.append(system_html(T("t2t_scheduled_notice", time=hhmm)))
+
+    def _send(self, silent: bool = False) -> None:
+        silent = bool(silent)
         text = str(self.input.text() or "").strip()
         if not text or not self.current_target:
             return
@@ -2014,7 +2146,11 @@ class T2TView(QWidget):
             # history, so a restart does not throw away what was typed to an
             # offline person; the retry loop picks it up on the next launch.
             if self.network._loop and cid:
-                meta = {"reply_to": reply} if reply else {}
+                meta: dict = {}
+                if reply:
+                    meta["reply_to"] = reply
+                if silent:
+                    meta["silent"] = True
                 self.network.submit(
                     {
                         "op": "outbox_enqueue",
@@ -2043,10 +2179,11 @@ class T2TView(QWidget):
             self.input.clear()
             self._mark_rendered(cid, msg_id)
             self._note_line(msg_id, "You", text)
+            silent_hint = f" <span style='color:#94a3b8'>{html.escape(T('t2t_silent_tag'))}</span>" if silent else ""
             self.chat.append(
                 f'<a name="{html.escape(str(msg_id), quote=True)}"></a>'
                 + quote_html(reply)
-                + f"<b>You:</b> {html.escape(text)} "
+                + f"<b>You:</b> {html.escape(text)}{silent_hint} "
                 f"<span style='color:#ffab00' title='{html.escape(T('t2t_queued'))}'>⏳</span>"
             )
             if first:
@@ -2057,7 +2194,7 @@ class T2TView(QWidget):
             self._show_reply_bar()
             return
         try:
-            pkt = self.svc.send_text(mode, target, text, reply_to=reply)
+            pkt = self.svc.send_text(mode, target, text, reply_to=reply, silent=silent)
         except Exception as e:
             QMessageBox.warning(self, T("msg_err"), T("send_failed", error=str(e)))
             return
@@ -2066,12 +2203,18 @@ class T2TView(QWidget):
         self._persist_contact(cid)
         self._mark_rendered(cid, payload.get("id"))
         self._note_line(str(payload.get("id") or ""), "You", text)
+        silent_hint = f" <span style='color:#94a3b8'>{html.escape(T('t2t_silent_tag'))}</span>" if silent else ""
         self.chat.append(
             f'<a name="{html.escape(str(payload.get("id") or ""), quote=True)}"></a>'
             + quote_html(reply)
-            + f"<b>You:</b> {html.escape(text)}"
+            + f"<b>You:</b> {html.escape(text)}{silent_hint}"
         )
         if self.network._loop and cid:
+            save_meta: dict = {}
+            if reply:
+                save_meta["reply_to"] = reply
+            if silent:
+                save_meta["silent"] = True
             self.network.submit(
                 {
                     "op": "save_t2t_msg",
@@ -2080,7 +2223,7 @@ class T2TView(QWidget):
                     "direction": "out",
                     "body": text,
                     "kind": "text",
-                    "meta": {"reply_to": reply} if reply else {},
+                    "meta": save_meta,
                     "ts": payload.get("ts"),
                 }
             )
@@ -2220,6 +2363,7 @@ class T2TView(QWidget):
                 str(row.get("body") or ""),
                 msg_id=msg_id,
                 reply_to=self.svc.clean_reply(meta.get("reply_to")),
+                silent=bool(meta.get("silent")),
             )
         except Exception as exc:  # noqa: BLE001 - one row must not stop the rest
             logger.warning("Outbox resend failed for %s: %s", msg_id[:8], exc)
@@ -2374,8 +2518,11 @@ class T2TView(QWidget):
             if not duplicate:
                 if cid:
                     seen.add(msg_id)
-                self._play_notify()
+                silent = bool(handled.get("silent") or payload.get("silent"))
+                if not silent:
+                    self._play_notify()
                 reply = self.svc.clean_reply(payload.get("reply_to"))
+                silent_hint = f" <span style='color:#94a3b8'>{html.escape(T('t2t_silent_tag'))}</span>" if silent else ""
                 line = (
                     f'<a name="{html.escape(msg_id, quote=True)}"></a>'
                     + quote_html(reply)
@@ -2385,7 +2532,7 @@ class T2TView(QWidget):
                         sender.get("n_font", "Verdana"),
                         nid=str(sender.get("nid") or ""),
                     )
-                    + f": {html.escape(text)}"
+                    + f": {html.escape(text)}{silent_hint}"
                 )
                 live = cid == self.current_contact_id
                 auto_open = not self.current_contact_id
@@ -2967,6 +3114,7 @@ class T2TView(QWidget):
         self.chat.append("<i>Call rejected</i>")
 
     def _hangup(self, announce: bool = True) -> None:
+        self._call_stats_timer.stop()
         self._call_timeout.stop()
         self._ringback.stop()
         self._stop_ringtone()

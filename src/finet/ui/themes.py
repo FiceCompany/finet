@@ -250,6 +250,91 @@ THEMES["Dark Blue"] = THEMES["Side Black"]
 THEME_NAMES = ("GrayClassic", "Toxic Green", "Darkness", "Sunshine", "Side Black", "Modern-like")
 DEFAULT_THEME = "Modern-like"
 
+DEFAULT_CUSTOM_THEME: dict = {
+    "bg": "#0c0f14",
+    "surface": "#161b24",
+    "text": "#e6edf3",
+    "accent": "#22d3ee",
+    "radius": 8,
+    "dark": True,
+}
+_HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+_active_custom_theme: dict | None = None
+
+
+def _safe_hex(value: object, fallback: str) -> str:
+    txt = str(value or "").strip()
+    return txt.lower() if _HEX_COLOR_RE.match(txt) else fallback
+
+
+def _mix_hex(c1: str, c2: str, t: float) -> str:
+    """Linear RGB blend between two #RRGGBB colors."""
+    a = int(c1[1:3], 16), int(c1[3:5], 16), int(c1[5:7], 16)
+    b = int(c2[1:3], 16), int(c2[3:5], 16), int(c2[5:7], 16)
+    r = max(0, min(255, int(round(a[0] + (b[0] - a[0]) * t))))
+    g = max(0, min(255, int(round(a[1] + (b[1] - a[1]) * t))))
+    bl = max(0, min(255, int(round(a[2] + (b[2] - a[2]) * t))))
+    return f"#{r:02x}{g:02x}{bl:02x}"
+
+
+def clean_custom_theme(spec: object) -> dict:
+    """Validate and normalize a user-created custom theme specification."""
+    src = spec if isinstance(spec, dict) else {}
+    try:
+        radius = max(0, min(16, int(src.get("radius", DEFAULT_CUSTOM_THEME["radius"]))))
+    except (TypeError, ValueError):
+        radius = DEFAULT_CUSTOM_THEME["radius"]
+    return {
+        "bg": _safe_hex(src.get("bg"), DEFAULT_CUSTOM_THEME["bg"]),
+        "surface": _safe_hex(src.get("surface"), DEFAULT_CUSTOM_THEME["surface"]),
+        "text": _safe_hex(src.get("text"), DEFAULT_CUSTOM_THEME["text"]),
+        "accent": _safe_hex(src.get("accent"), DEFAULT_CUSTOM_THEME["accent"]),
+        "radius": radius,
+        "dark": bool(src.get("dark", DEFAULT_CUSTOM_THEME["dark"])),
+    }
+
+
+def build_custom_theme_qss(spec: object) -> str:
+    """Build a complete Qt stylesheet from a validated custom theme dict."""
+    s = clean_custom_theme(spec)
+    bg = s["bg"]
+    surf = s["surface"]
+    text = s["text"]
+    acc = s["accent"]
+    rad = int(s["radius"])
+    border = _mix_hex(surf, text, 0.22)
+    hover = _mix_hex(surf, acc, 0.20)
+    header = _mix_hex(bg, surf, 0.55)
+    muted = _mix_hex(surf, text, 0.55)
+    btn_text = "#061018" if s["dark"] else "#ffffff"
+    return f"""
+        QMainWindow, QWidget, QDialog, QMessageBox {{ background-color: {bg}; color: {text}; font-family: 'Segoe UI', 'Inter', sans-serif; }}
+        QTextBrowser, QTextEdit, QLineEdit, QListWidget, QPlainTextEdit {{
+            background-color: {surf}; border: 1px solid {border}; color: {text};
+            border-radius: {rad}px; padding: 5px;
+            selection-background-color: {acc}; selection-color: {btn_text};
+        }}
+        QTextBrowser a {{ color: {acc}; text-decoration: none; }}
+        QPushButton {{
+            background-color: {surf}; border: 1px solid {border}; color: {text};
+            padding: 5px 12px; border-radius: {rad}px;
+        }}
+        QPushButton:hover {{ background-color: {hover}; border-color: {acc}; }}
+        QPushButton:checked {{ background-color: {acc}; color: {btn_text}; border-color: {acc}; }}
+        QPushButton:disabled {{ color: {muted}; border-color: {border}; }}
+        QGroupBox {{ border: 1px solid {border}; margin-top: 16px; color: {text}; border-radius: {rad}px; }}
+        QGroupBox::title {{ subcontrol-origin: margin; subcontrol-position: top left; left: 8px; padding: 0 4px; }}
+        QComboBox, QSpinBox {{ background-color: {surf}; color: {text}; border: 1px solid {border}; border-radius: {rad}px; padding: 3px 6px; }}
+        QTabWidget::pane {{ border: 1px solid {border}; border-radius: {rad}px; }}
+        QTabBar::tab {{ background: {surf}; border: 1px solid {border}; color: {muted}; padding: 6px 12px; border-radius: {max(0, rad - 2)}px; margin-right: 2px; }}
+        QTabBar::tab:selected {{ background: {hover}; color: {text}; border-bottom: 2px solid {acc}; }}
+        QLabel {{ color: {text}; }}
+        QProgressBar {{ border: 1px solid {border}; border-radius: {rad}px; text-align: center; color: {text}; background: {surf}; }}
+        QProgressBar::chunk {{ background-color: {acc}; border-radius: {max(0, rad - 2)}px; }}
+        QFrame.HubSessionCard {{ border: 1px solid {border}; border-radius: {rad}px; background-color: {surf}; margin-bottom: 10px; }}
+        QFrame#HubHeader {{ background-color: {header}; border-bottom: 1px solid {border}; }}
+    """
+
 # Sakura accent colors
 ACCENT_JOIN = "#6bc1f7"
 ACCENT_CREATE = "#4CAF50"
@@ -308,6 +393,8 @@ def current_theme() -> str:
 
 
 def is_dark_theme(name: str = "") -> bool:
+    if not name and _active_custom_theme is not None:
+        return bool(_active_custom_theme.get("dark", True))
     return normalize_theme(name or _current_theme) in DARK_THEMES
 
 
@@ -329,6 +416,8 @@ def avatars_enabled() -> bool:
 
 
 def is_modern_theme(name: str = "") -> bool:
+    if not name and _active_custom_theme is not None:
+        return False
     return normalize_theme(name or _current_theme) in MODERN_THEMES
 
 
@@ -342,15 +431,28 @@ _last_font_family: str | None = None
 _default_font: QFont | None = None
 
 
-def apply_theme(app, theme_name: str, font_family: str = "") -> None:
-    global _last_stylesheet, _current_theme
-    key = normalize_theme(theme_name or DEFAULT_THEME)
-    _current_theme = key
-    sheet = _with_font(THEMES.get(key, THEMES[DEFAULT_THEME]), font_family)
-    # Motion is part of the look, not part of the sheet: Qt animations cannot
-    # be expressed in QSS.  It is applied before the early return so a theme
-    # whose sheet is already on screen still gains (or loses) its motion.
-    motion.set_theme(app, key)
+def apply_theme(
+    app,
+    theme_name: str,
+    font_family: str = "",
+    custom_theme: dict | None = None,
+) -> None:
+    global _last_stylesheet, _current_theme, _active_custom_theme
+    if isinstance(custom_theme, dict) and custom_theme:
+        spec = clean_custom_theme(custom_theme)
+        _active_custom_theme = spec
+        _current_theme = normalize_theme(theme_name or DEFAULT_THEME)
+        sheet = _with_font(build_custom_theme_qss(spec), font_family)
+        motion.set_theme(app, "Darkness" if spec["dark"] else "GrayClassic")
+    else:
+        _active_custom_theme = None
+        key = normalize_theme(theme_name or DEFAULT_THEME)
+        _current_theme = key
+        sheet = _with_font(THEMES.get(key, THEMES[DEFAULT_THEME]), font_family)
+        # Motion is part of the look, not part of the sheet: Qt animations cannot
+        # be expressed in QSS.  It is applied before the early return so a theme
+        # whose sheet is already on screen still gains (or loses) its motion.
+        motion.set_theme(app, key)
     if sheet == _last_stylesheet and app.styleSheet() == sheet:
         return
     app.setStyleSheet(sheet)

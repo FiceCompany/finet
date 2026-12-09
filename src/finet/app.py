@@ -195,6 +195,7 @@ def main() -> int:
                         app,
                         account.theme,
                         getattr(account, "interface_font", ""),
+                        custom_theme=getattr(account, "custom_theme", None),
                     )
                     from finet.ui.app_icon import apply_app_icon
 
