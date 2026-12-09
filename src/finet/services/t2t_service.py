@@ -683,6 +683,10 @@ class T2TService:
         path: Path,
         is_photo: bool = False,
         is_video: bool = False,
+        is_audio: bool = False,
+        audio_title: str = "",
+        duration: float = 0.0,
+        is_voice: bool = False,
     ) -> Optional[str]:
         if not path.is_file():
             raise ValueError("file_missing")
@@ -706,6 +710,10 @@ class T2TService:
                 is_photo,
                 profile,
                 is_video=bool(is_video),
+                is_audio=bool(is_audio),
+                audio_title=audio_title,
+                duration=duration,
+                is_voice=bool(is_voice),
             )
             pkt["payload"]["chunk_sha256"] = hashlib.sha256(part).hexdigest()
             return self.protect_packet(pkt, mode, target)
@@ -730,7 +738,36 @@ class T2TService:
         )
         return file_id
 
-    ENCRYPTED_ACTIONS = frozenset({"msg", "file_chunk", "receipt"})
+    def send_pin(
+        self,
+        mode: str,
+        target: str,
+        msg_id: str,
+        text: str,
+        sender_name: str,
+        pinned: bool = True,
+    ) -> Optional[Dict[str, Any]]:
+        if not target or not self.has_key(mode, target):
+            return None
+        pkt = self.protect_packet(
+            t2t_proto.make_pin_msg(
+                msg_id,
+                text,
+                sender_name,
+                pinned,
+                self.account.public_profile(),
+                transport=mode,
+            ),
+            mode,
+            target,
+        )
+        if mode == "locals":
+            self.submit({"op": "send_linklocal", "linklocal": target, "packet": pkt})
+        else:
+            self.submit({"op": "send_nid", "nid": target, "packet": pkt})
+        return pkt
+
+    ENCRYPTED_ACTIONS = frozenset({"msg", "file_chunk", "receipt", "pin_msg"})
 
     MAX_INCOMING_TRANSFERS = 32
 
@@ -788,6 +825,14 @@ class T2TService:
             )
             return {
                 "kind": "receipt",
+                "payload": payload,
+                "sender": sender,
+                "peer_id": peer_id,
+                "transport": payload.get("transport", "enet"),
+            }
+        if action == "pin_msg":
+            return {
+                "kind": "pin_msg",
                 "payload": payload,
                 "sender": sender,
                 "peer_id": peer_id,
@@ -881,6 +926,10 @@ class T2TService:
                 "expected": 0, "part_path": part_path,
                 "is_photo": bool(payload.get("is_photo")),
                 "is_video": bool(payload.get("is_video")),
+                "is_audio": bool(payload.get("is_audio")),
+                "audio_title": str(payload.get("audio_title") or ""),
+                "duration": float(payload.get("duration") or 0.0),
+                "is_voice": bool(payload.get("is_voice")),
                 "owner": owner,
                 "transport": payload.get("transport", "enet"), "updated": time.monotonic(),
             }
@@ -926,6 +975,10 @@ class T2TService:
             "path": str(path),
             "is_photo": entry["is_photo"],
             "is_video": bool(entry.get("is_video")),
+            "is_audio": bool(entry.get("is_audio")),
+            "audio_title": str(entry.get("audio_title") or ""),
+            "duration": float(entry.get("duration") or 0.0),
+            "is_voice": bool(entry.get("is_voice")),
             "name": entry["name"],
             "size": entry.get("total", 0),
             "sender": payload.get("sender") or {},

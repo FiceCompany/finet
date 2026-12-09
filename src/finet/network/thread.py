@@ -59,6 +59,9 @@ class NetworkThread(QThread):
     drop_progress = pyqtSignal(dict)
     drop_done = pyqtSignal(dict)
     drop_error = pyqtSignal(dict)
+    media_history_changed = pyqtSignal(list, list)
+    drop_history_changed = pyqtSignal(list)
+    t2t_pin_changed = pyqtSignal(str, object)
     device_revoked_self = pyqtSignal(str)
     device_sync = pyqtSignal(dict)
 
@@ -117,8 +120,8 @@ class NetworkThread(QThread):
             self.account,
             on_shared=self.drop_shared.emit,
             on_progress=self.drop_progress.emit,
-            on_done=self.drop_done.emit,
-            on_error=self.drop_error.emit,
+            on_done=self._on_drop_done,
+            on_error=self._on_drop_error,
         )
         self.drop.start()
         await self.node.start()
@@ -548,7 +551,47 @@ class NetworkThread(QThread):
                 rec = None
         self.nid_lookup.emit(nid, rec)
 
-    # ── Fi.Drop ──────────────────────────────────────────────────────────────
+    def _on_drop_done(self, ev: Dict[str, Any]) -> None:
+        self.drop_done.emit(ev)
+        if isinstance(ev, dict) and self._loop and self.db:
+            self._spawn(lambda row=dict(ev): self._record_drop_event(row, "done"), key=("history",))
+
+    def _on_drop_error(self, ev: Dict[str, Any]) -> None:
+        self.drop_error.emit(ev)
+        if isinstance(ev, dict) and self._loop and self.db:
+            self._spawn(lambda row=dict(ev): self._record_drop_event(row, "failed"), key=("history",))
+
+    async def _record_drop_event(self, ev: Dict[str, Any], default_status: str) -> None:
+        try:
+            did = str(ev.get("drop_id") or ev.get("id") or f"drop-{int(time.time() * 1000)}")
+            await self.db.drop_history_add(
+                did,
+                str(ev.get("direction") or "in"),
+                str(ev.get("name") or ""),
+                int(ev.get("size") or 0),
+                str(ev.get("transport") or ""),
+                str(ev.get("state") or default_status),
+                str(ev.get("path") or ev.get("local_path") or ""),
+                str(ev.get("peer") or ""),
+                time.time(),
+            )
+            self.drop_history_changed.emit(await self.db.drop_history_list())
+        except Exception:
+            logger.debug("record drop history failed", exc_info=True)
+
+    async def _emit_media_history(self) -> None:
+        try:
+            sent = await self.db.media_history_list("out")
+            recv = await self.db.media_history_list("in")
+            self.media_history_changed.emit(sent, recv)
+        except Exception:
+            logger.debug("emit media history failed", exc_info=True)
+
+    async def _emit_drop_history(self) -> None:
+        try:
+            self.drop_history_changed.emit(await self.db.drop_history_list())
+        except Exception:
+            logger.debug("emit drop history failed", exc_info=True)
     async def _drop_share(self, cmd: Dict[str, Any]) -> None:
         if self.drop is None:
             return
@@ -978,6 +1021,49 @@ class NetworkThread(QThread):
                 return
             rows = await self.db.get_messages(cid, limit=FULL_HISTORY_ROWS)
             self.history_loaded.emit(cid, rows)
+        elif op == "media_history_add":
+            await self.db.media_history_add(
+                str(cmd.get("entry_id") or ""),
+                str(cmd.get("direction") or "in"),
+                str(cmd.get("name") or ""),
+                int(cmd.get("size") or 0),
+                str(cmd.get("peer") or ""),
+                str(cmd.get("location") or ""),
+                str(cmd.get("local_path") or ""),
+                str(cmd.get("kind") or "file"),
+                cmd.get("ts"),
+            )
+            await self._emit_media_history()
+        elif op == "media_history_list":
+            await self._emit_media_history()
+        elif op == "media_history_clear":
+            await self.db.media_history_clear()
+            await self._emit_media_history()
+        elif op == "drop_history_list":
+            await self._emit_drop_history()
+        elif op == "drop_history_clear":
+            await self.db.drop_history_clear()
+            await self._emit_drop_history()
+        elif op == "t2t_pin_set":
+            cid = str(cmd.get("contact_id") or "")
+            if cid:
+                await self.db.t2t_pin_set(
+                    cid,
+                    str(cmd.get("msg_id") or ""),
+                    str(cmd.get("text") or ""),
+                    str(cmd.get("sender_name") or ""),
+                    cmd.get("ts"),
+                )
+                self.t2t_pin_changed.emit(cid, await self.db.t2t_pin_get(cid))
+        elif op == "t2t_pin_clear":
+            cid = str(cmd.get("contact_id") or "")
+            if cid:
+                await self.db.t2t_pin_clear(cid)
+                self.t2t_pin_changed.emit(cid, None)
+        elif op == "t2t_pin_get":
+            cid = str(cmd.get("contact_id") or "")
+            if cid:
+                self.t2t_pin_changed.emit(cid, await self.db.t2t_pin_get(cid))
 
     async def _stream_t2t_file(self, cmd: Dict[str, Any]) -> None:
         """Read/send a transfer incrementally; never queue an entire file in RAM."""

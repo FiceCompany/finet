@@ -117,6 +117,7 @@ logger = logging.getLogger("finet.ui.hub")
 class SettingsTab(QWidget):
     icon_changed = pyqtSignal()
     look_changed = pyqtSignal()
+    settings_saved = pyqtSignal()
 
     def __init__(
         self,
@@ -165,6 +166,14 @@ class SettingsTab(QWidget):
         self.connections_tab.toggled.connect(self._on_connections_tab_toggled)
         self.chk_minimize_to_tray = QCheckBox(T("minimize_to_tray_toggle"))
         self.chk_minimize_to_tray.setChecked(bool(getattr(account, "minimize_to_tray", True)))
+        self.chk_show_media_history = QCheckBox(T("show_media_history_toggle"))
+        self.chk_show_media_history.setChecked(bool(getattr(account, "show_media_history", True)))
+        self.chk_t2t_status_tabs = QCheckBox(T("t2t_status_tabs_toggle"))
+        self.chk_t2t_status_tabs.setChecked(bool(getattr(account, "t2t_status_tabs", True)))
+        self.chk_compacted_mode = QCheckBox(T("compacted_mode_toggle"))
+        self.chk_compacted_mode.setChecked(bool(getattr(account, "compacted_mode", False)))
+        self.voice_note_key = QLineEdit(str(getattr(account, "voice_note_key", "V") or "V"))
+        self.voice_note_key.setMaxLength(12)
         self.app_icon = QComboBox()
         self.app_icon.setIconSize(QSize(20, 20))
         self.btn_icon = QPushButton(T("app_icon_add"))
@@ -222,6 +231,10 @@ class SettingsTab(QWidget):
         self._add_row("app_icon", icon_row)
         self._layout.addRow(self.connections_tab)
         self._layout.addRow(self.chk_minimize_to_tray)
+        self._layout.addRow(self.chk_show_media_history)
+        self._layout.addRow(self.chk_t2t_status_tabs)
+        self._layout.addRow(self.chk_compacted_mode)
+        self._add_row("voice_note_key_label", self.voice_note_key)
         self._add_row("notify_sound", notify_row)
         self._add_row("call_sound", call_row)
         self._layout.addRow(self.notify_box)
@@ -235,7 +248,8 @@ class SettingsTab(QWidget):
 
         self.unsaved.watch(
             self.theme, self.lang, self.interface_font, self.app_icon,
-            self.chk_minimize_to_tray,
+            self.chk_minimize_to_tray, self.chk_show_media_history,
+            self.chk_t2t_status_tabs, self.chk_compacted_mode, self.voice_note_key,
             self.notify, self.call_sound,
             self.chk_notify_enabled, self.chk_notify_t2t, self.chk_notify_calls,
             self.chk_notify_servers, self.chk_notify_fields,
@@ -244,6 +258,7 @@ class SettingsTab(QWidget):
         )
         self._applied_theme = normalize_theme(account.theme)
         self._applied_font = str(getattr(account, "interface_font", "") or "")
+        self._applied_compacted = bool(getattr(account, "compacted_mode", False))
         self._applied_icon = (
             str(getattr(account, "app_icon", "") or "") or DEFAULT_ICON_TOKEN
         )
@@ -512,10 +527,14 @@ class SettingsTab(QWidget):
         self.btn_notify_add.setText(T("sound_add"))
         self.btn_call_add.setText(T("sound_add"))
         self.btn_important.setText(T("important_info"))
+        self.btn_media_history.setText(T("media_history_btn"))
         self.btn_about.setText(T("about_us"))
         self.connections_tab.setText(T("connections_tab_toggle"))
         self.connections_tab.setToolTip(T("connections_tab_hint"))
         self.chk_minimize_to_tray.setText(T("minimize_to_tray_toggle"))
+        self.chk_show_media_history.setText(T("show_media_history_toggle"))
+        self.chk_t2t_status_tabs.setText(T("t2t_status_tabs_toggle"))
+        self.chk_compacted_mode.setText(T("compacted_mode_toggle"))
         self.notify_box.setTitle(T("notify_group"))
         self.chk_notify_enabled.setText(T("notify_enable_all"))
         self.chk_notify_t2t.setText(T("notify_src_t2t"))
@@ -687,6 +706,7 @@ class SettingsTab(QWidget):
         restyle = (
             normalize_theme(theme) != self._applied_theme
             or font != self._applied_font
+            or self.chk_compacted_mode.isChecked() != self._applied_compacted
         )
         icon_changed = icon_token != self._applied_icon
         try:
@@ -710,6 +730,10 @@ class SettingsTab(QWidget):
                 notify_servers=self.chk_notify_servers.isChecked(),
                 notify_fields=self.chk_notify_fields.isChecked(),
                 minimize_to_tray=self.chk_minimize_to_tray.isChecked(),
+                show_media_history=self.chk_show_media_history.isChecked(),
+                t2t_status_tabs=self.chk_t2t_status_tabs.isChecked(),
+                compacted_mode=self.chk_compacted_mode.isChecked(),
+                voice_note_key=(self.voice_note_key.text().strip() or "V").upper(),
                 downloads_dir=self.downloads_dir.text().strip(),
                 connections_tab=self.connections_tab.isChecked(),
                 gif_api_key=self.gif_key.text().strip(),
@@ -739,6 +763,8 @@ class SettingsTab(QWidget):
                     self.icon_changed.emit()
             self._applied_theme = normalize_theme(self.account.theme)
             self._applied_font = str(getattr(self.account, "interface_font", "") or "")
+            self._applied_compacted = bool(getattr(self.account, "compacted_mode", False))
+            self.settings_saved.emit()
             QMessageBox.information(self, T("save"), T("ok"))
             if restyle:
                 QTimer.singleShot(0, self._apply_look)
@@ -770,6 +796,7 @@ class SettingsTab(QWidget):
                 self.account.theme,
                 self.account.interface_font,
                 custom_theme=getattr(self.account, "custom_theme", None),
+                compacted=bool(getattr(self.account, "compacted_mode", False)),
             )
         except Exception:  # noqa: BLE001 - a failed restyle must not close the app
             logger.exception("applying the interface look failed")
@@ -1147,6 +1174,10 @@ class MainHub(QWidget):
         head.addWidget(self.profile, 1)
         head.addWidget(self.net_pulse)
         head.addWidget(self.net_status)
+        self.btn_media_history = QPushButton(T("media_history_btn"))
+        self.btn_media_history.clicked.connect(self._open_media_history)
+        self.btn_media_history.setVisible(bool(getattr(account, "show_media_history", True)))
+        head.addWidget(self.btn_media_history)
         self.btn_about = QPushButton(T("about_us"))
         self.btn_about.setObjectName("AppAbout")
         self.btn_about.clicked.connect(lambda: AboutDialog(self).exec())
@@ -1262,6 +1293,7 @@ class MainHub(QWidget):
         self._tray = self._make_tray()
         self.settings.icon_changed.connect(self._refresh_app_icon)
         self.settings.look_changed.connect(self._apply_tab_icons)
+        self.settings.settings_saved.connect(self._on_settings_saved)
         self.t2t_view.message_notice.connect(lambda who, text: self._notify_tray(who, text, "t2t"))
         self.t2t_view.call_notice.connect(lambda who, text: self._notify_tray(who, text, "calls"))
         self.t2t_view.call_activity_changed.connect(self._on_call_activity)
@@ -1754,6 +1786,7 @@ class MainHub(QWidget):
             if index >= 0:
                 self.tabs.setTabText(index, T(key))
         self._apply_tab_icons()
+        self.btn_media_history.setText(T("media_history_btn"))
         self.btn_about.setText(T("about_us"))
         self.settings.retranslate()
         self.profile_settings.retranslate()
@@ -1837,6 +1870,17 @@ class MainHub(QWidget):
             self.servers_view.on_packet(peer_id, packet)
         except Exception:
             logger.exception("servers on_packet failed for %s", peer_id)
+
+    def _on_settings_saved(self) -> None:
+        self.btn_media_history.setVisible(bool(getattr(self.account, "show_media_history", True)))
+        refresh = getattr(self.t2t_view, "refresh_settings", None)
+        if refresh:
+            refresh()
+
+    def _open_media_history(self) -> None:
+        from finet.ui.media_history import MediaHistoryDialog
+
+        MediaHistoryDialog(self.network, self).exec()
 
     def _on_bay(self, envelope: dict) -> None:
         try:

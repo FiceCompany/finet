@@ -406,11 +406,20 @@ _last_font_family: str | None = None
 _default_font: QFont | None = None
 
 
+COMPACTED_QSS = """
+QPushButton { padding: 2px 7px; }
+QLineEdit, QTextEdit, QTextBrowser, QPlainTextEdit { padding: 2px 4px; }
+QListWidget::item { padding: 2px 4px; }
+QTabBar::tab { padding: 3px 8px; }
+"""
+
+
 def apply_theme(
     app,
     theme_name: str,
     font_family: str = "",
     custom_theme: dict | None = None,
+    compacted: bool = False,
 ) -> None:
     global _last_stylesheet, _current_theme, _active_custom_theme
     if isinstance(custom_theme, dict) and custom_theme:
@@ -425,6 +434,8 @@ def apply_theme(
         _current_theme = key
         sheet = _with_font(THEMES.get(key, THEMES[DEFAULT_THEME]), font_family)
         motion.set_theme(app, key)
+    if compacted:
+        sheet = sheet + "\n" + COMPACTED_QSS
     if sheet == _last_stylesheet and app.styleSheet() == sheet:
         return
     app.setStyleSheet(sheet)

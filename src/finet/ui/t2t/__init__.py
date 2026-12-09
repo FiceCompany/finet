@@ -10,7 +10,7 @@ import uuid
 from pathlib import Path
 from urllib.parse import unquote
 
-from PyQt6.QtCore import QSize, Qt, QTimer, QUrl, pyqtSignal
+from PyQt6.QtCore import QEvent, QSize, Qt, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QDesktopServices, QIcon, QImage, QKeySequence, QTextCursor
 from PyQt6.QtWidgets import (
     QApplication,
@@ -27,6 +27,7 @@ from PyQt6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QSplitter,
+    QTabBar,
     QTabWidget,
     QTextBrowser,
     QVBoxLayout,
@@ -48,11 +49,17 @@ from finet.ui import dsstyle, icons as finet_icons, motion
 from finet.ui.composer import Composer
 from finet.ui.i18n import T
 from finet.ui.media import (
+    AUDIO_SUFFIXES,
+    AudioMiniPlayer,
     MULTIMEDIA_AVAILABLE,
     VIDEO_DIALOG_FILTER,
     VIDEO_SUFFIXES,
     VideoPlayerDialog,
+    VoiceNoteRecorder,
+    format_time,
+    is_audio_name,
     is_video_name,
+    probe_audio_duration,
 )
 from finet.ui.widgets.audio import RingbackTone, play_audio_file, stop_all_audio, stop_channel
 from finet.ui.widgets import (
@@ -562,6 +569,46 @@ class CallDialog(QDialog):
         event.accept()
 
 
+class DetachedT2TChatWindow(QDialog):
+    """Standalone floating window synced live with one T2T conversation."""
+
+    def __init__(self, cid: str, title: str, on_send, on_closed=None, parent=None) -> None:
+        super().__init__(parent)
+        self.cid = str(cid or "")
+        self._on_send = on_send
+        self._on_closed = on_closed
+        self.setWindowTitle(title or "Fi.t2t")
+        self.resize(520, 480)
+        lay = QVBoxLayout(self)
+        self.chat = QTextBrowser()
+        self.chat.setOpenExternalLinks(False)
+        self.chat.setOpenLinks(False)
+        lay.addWidget(self.chat, 1)
+        row = QHBoxLayout()
+        self.input = QLineEdit()
+        self.input.setPlaceholderText(T("t2t_input_hint"))
+        self.input.returnPressed.connect(self._send_now)
+        self.btn_send = QPushButton(T("send"))
+        self.btn_send.clicked.connect(self._send_now)
+        row.addWidget(self.input, 1)
+        row.addWidget(self.btn_send)
+        lay.addLayout(row)
+
+    def _send_now(self) -> None:
+        txt = str(self.input.text() or "").strip()
+        if txt and callable(self._on_send):
+            self.input.clear()
+            self._on_send(self.cid, txt)
+
+    def append_html(self, line_html: str) -> None:
+        self.chat.append(line_html)
+
+    def closeEvent(self, event) -> None:
+        if callable(self._on_closed):
+            self._on_closed(self.cid)
+        super().closeEvent(event)
+
+
 class T2TView(QWidget):
     _call_state_sig = pyqtSignal(str)
     _call_stats_sig = pyqtSignal(dict)
@@ -636,7 +683,18 @@ class T2TView(QWidget):
         search_row.addWidget(self.search)
         search_row.addWidget(self.btn_find)
 
+        self.status_tabs = QTabBar()
+        self.status_tabs.addTab(T("t2t_tab_all"))
+        self.status_tabs.setTabData(0, "all")
+        self.status_tabs.addTab(T("t2t_tab_online"))
+        self.status_tabs.setTabData(1, "online")
+        self.status_tabs.addTab(T("t2t_tab_offline"))
+        self.status_tabs.setTabData(2, "offline")
+        self.status_tabs.setVisible(bool(getattr(account, "t2t_status_tabs", True)))
+        self.status_tabs.currentChanged.connect(lambda _i: self._apply_contact_filter())
+
         left_l.addLayout(search_row)
+        left_l.addWidget(self.status_tabs)
         left_l.addWidget(self.list_enet)
 
         right = QWidget()
@@ -649,6 +707,21 @@ class T2TView(QWidget):
         self.delivery_status = QLabel("")
         self.delivery_status.setStyleSheet("color:#8fa1b3;")
         self._delivery_recipe: tuple[str, dict] | None = None
+        self.pin_banner = QFrame()
+        self.pin_banner.setStyleSheet(
+            "QFrame { background: rgba(34, 211, 238, 0.10); border: 1px solid rgba(34, 211, 238, 0.30); border-radius: 6px; }"
+        )
+        pin_lay = QHBoxLayout(self.pin_banner)
+        pin_lay.setContentsMargins(8, 3, 6, 3)
+        self.pin_banner_label = QLabel("")
+        self.pin_banner_label.setTextFormat(Qt.TextFormat.RichText)
+        self.pin_banner_label.linkActivated.connect(lambda href: self.chat.scrollToAnchor(href.lstrip("#")))
+        self.btn_unpin_banner = QPushButton("✕")
+        self.btn_unpin_banner.setFixedWidth(24)
+        self.btn_unpin_banner.clicked.connect(self._unpin_current_chat)
+        pin_lay.addWidget(self.pin_banner_label, 1)
+        pin_lay.addWidget(self.btn_unpin_banner)
+        self.pin_banner.setVisible(False)
         self._call_dock = QWidget()
         self._call_dock_layout = QVBoxLayout(self._call_dock)
         self._call_dock_layout.setContentsMargins(0, 0, 0, 0)
@@ -687,10 +760,15 @@ class T2TView(QWidget):
         self.btn_send_opts.setFixedWidth(34)
         self.btn_send_opts.setToolTip(T("t2t_send_opts_hint"))
         self.btn_send_opts.clicked.connect(self._open_send_options_menu)
+        self.btn_voice_note = QPushButton(T("t2t_voice_note"))
+        self.btn_voice_note.setToolTip(T("t2t_voice_hint", hotkey=self._voice_key_name()))
+        self.btn_voice_note.pressed.connect(self._start_voice_rec)
+        self.btn_voice_note.released.connect(self._stop_and_send_voice_rec)
         comp_row = QHBoxLayout()
         comp_row.setContentsMargins(0, 0, 0, 0)
         comp_row.setSpacing(6)
         comp_row.addWidget(self.composer, 1)
+        comp_row.addWidget(self.btn_voice_note)
         comp_row.addWidget(self.btn_send_opts)
         self.btn_photo = self.composer.action("photo")
         self.btn_photo.clicked.connect(lambda: self._send_file(True))
@@ -738,14 +816,19 @@ class T2TView(QWidget):
         right_l.addWidget(self.crypto_status)
         right_l.addWidget(self.call_status)
         right_l.addWidget(self.delivery_status)
+        right_l.addWidget(self.pin_banner)
         right_l.addWidget(self._call_dock)
         right_l.addLayout(hist_row_q)
         right_l.addWidget(self.hist_results)
         right_l.addWidget(self.chat, 1)
+        self.audio_player = AudioMiniPlayer(self)
+        right_l.addWidget(self.audio_player)
         right_l.addWidget(self.transfer_banner)
         right_l.addWidget(self.reply_bar)
         right_l.addLayout(comp_row)
         right_l.addLayout(hist_row)
+        for watched in (self, self.input, self.chat, self.list_enet):
+            watched.installEventFilter(self)
 
         splitter.addWidget(left)
         splitter.addWidget(right)
@@ -767,6 +850,16 @@ class T2TView(QWidget):
         self.input.textChanged.connect(lambda _t: self._draft_timer.start())
         self._sent_file_paths: set[Path] = set()
         self._pending_files: dict[tuple[str, str], list[tuple[Path, bool, bool]]] = {}
+        self._audio_meta: dict[str, tuple[str, float]] = {}
+        self._pinned_msgs: dict[str, dict] = {}
+        self._online_nids: set[str] = set()
+        self._detached_chats: dict[str, DetachedT2TChatWindow] = {}
+        self._voice_recorder: VoiceNoteRecorder | None = None
+        self._voice_recording = False
+        self._voice_hold_timer = QTimer(self)
+        self._voice_hold_timer.setSingleShot(True)
+        self._voice_hold_timer.setInterval(1000)
+        self._voice_hold_timer.timeout.connect(self._on_voice_hold_elapsed)
         try:
             self.network.chat_states_ready.connect(self.on_chat_states)
             self.network.chat_unread_changed.connect(self.on_chat_unread)
@@ -777,6 +870,7 @@ class T2TView(QWidget):
             self.network.outbox_changed.connect(self.on_outbox_changed)
             self.network.outbox_retry.connect(self.on_outbox_retry)
             self.network.t2t_file_progress.connect(self._on_t2t_file_progress)
+            self.network.t2t_pin_changed.connect(self._on_t2t_pin_loaded)
         except Exception:
             pass
         self._jump_target: tuple[str, str] = ("", "")
@@ -785,9 +879,15 @@ class T2TView(QWidget):
 
     def retranslate(self) -> None:
         self.search.setPlaceholderText(T("search_nid"))
+        self.status_tabs.setTabText(0, T("t2t_tab_all"))
+        self.status_tabs.setTabText(1, T("t2t_tab_online"))
+        self.status_tabs.setTabText(2, T("t2t_tab_offline"))
         self.btn_send.setText(T("send"))
         self.btn_send_opts.setText(T("t2t_send_opts"))
         self.btn_send_opts.setToolTip(T("t2t_send_opts_hint"))
+        self.btn_voice_note.setText(T("t2t_voice_note"))
+        self.btn_voice_note.setToolTip(T("t2t_voice_hint", hotkey=self._voice_key_name()))
+        self.audio_player.retranslate()
         self.btn_photo.setText(T("photo"))
         self.btn_video.setText(T("video"))
         self.btn_file.setText(T("attach"))
@@ -1144,6 +1244,9 @@ class T2TView(QWidget):
         self._update_crypto_status()
         self._refresh_pin_button()
         self._show_reply_bar()
+        self._refresh_pin_banner(cid)
+        if self.network._loop and cid:
+            self.network.submit({"op": "t2t_pin_get", "contact_id": cid})
         self._load_history()
         self._restore_draft(cid)
         self.mark_current_read()
@@ -1241,6 +1344,9 @@ class T2TView(QWidget):
         self._update_crypto_status()
         self._refresh_pin_button()
         self._show_reply_bar()
+        self._refresh_pin_banner(cid)
+        if self.network._loop and cid:
+            self.network.submit({"op": "t2t_pin_get", "contact_id": cid})
         self._load_history()
         self._restore_draft(cid)
         self.mark_current_read()
@@ -1466,6 +1572,160 @@ class T2TView(QWidget):
                 font = item.font()
                 font.setBold(pinned)
                 item.setFont(font)
+        self._apply_contact_filter()
+
+    def _voice_key_name(self) -> str:
+        return str(getattr(self.account, "voice_note_key", "V") or "V").strip().upper() or "V"
+
+    def refresh_settings(self) -> None:
+        self.status_tabs.setVisible(bool(getattr(self.account, "t2t_status_tabs", True)))
+        self.btn_voice_note.setToolTip(T("t2t_voice_hint", hotkey=self._voice_key_name()))
+        self._apply_contact_filter()
+
+    def _refresh_online_cache(self) -> set[str]:
+        node = getattr(self.network, "node", None)
+        if node is not None:
+            for peer in (getattr(node, "peers", {}) or {}).values():
+                nid = str(((peer or {}).get("profile") or {}).get("nid") or (peer or {}).get("nid") or "")
+                if nid:
+                    self._online_nids.add(nid)
+        return self._online_nids
+
+    def _apply_contact_filter(self) -> None:
+        show_tabs = bool(getattr(self.account, "t2t_status_tabs", True))
+        mode = "all"
+        if show_tabs and self.status_tabs.count() > 0:
+            mode = str(self.status_tabs.tabData(self.status_tabs.currentIndex()) or "all")
+        online_nids = self._refresh_online_cache() if mode != "all" else set()
+        lw = self.list_enet
+        for i in range(lw.count()):
+            item = lw.item(i)
+            if item is None:
+                continue
+            if mode == "all":
+                item.setHidden(False)
+                continue
+            data = item.data(Qt.ItemDataRole.UserRole) or {}
+            nid = str(data.get("nid") or "")
+            is_on = bool(nid) and nid in online_nids
+            item.setHidden((not is_on) if mode == "online" else is_on)
+
+    def _refresh_pin_banner(self, cid: str = "") -> None:
+        cid = cid or self.current_contact_id
+        pin = self._pinned_msgs.get(cid) if cid else None
+        if not pin or not pin.get("msg_id"):
+            self.pin_banner.setVisible(False)
+            return
+        mid = html.escape(str(pin.get("msg_id") or ""), quote=True)
+        who = html.escape(str(pin.get("sender_name") or T("member_unknown")))
+        snippet = html.escape(str(pin.get("text") or "")[:90])
+        self.pin_banner_label.setText(
+            f"<b>{html.escape(T('t2t_pinned_prefix'))}</b> <a href='#{mid}'>{who}: {snippet}</a>"
+        )
+        self.pin_banner.setVisible(True)
+
+    def _on_t2t_pin_loaded(self, cid: str, pin: object) -> None:
+        cid = str(cid or "")
+        if isinstance(pin, dict) and pin.get("msg_id"):
+            self._pinned_msgs[cid] = dict(pin)
+        else:
+            self._pinned_msgs.pop(cid, None)
+        if cid == self.current_contact_id:
+            self._refresh_pin_banner(cid)
+
+    def _pin_message_for_both(self, mid: str) -> None:
+        cid = self.current_contact_id
+        line = self._lines.get(str(mid)) or {}
+        if not cid or not mid or not line:
+            return
+        text = str(line.get("text") or "")[:200]
+        who = str(line.get("name") or self.account.name)
+        pin = {"msg_id": mid, "text": text, "sender_name": who, "ts": time.time()}
+        self._pinned_msgs[cid] = pin
+        self._refresh_pin_banner(cid)
+        if self.network._loop:
+            self.network.submit({"op": "t2t_pin_set", "contact_id": cid, **pin})
+        if self.current_target:
+            self.svc.send_pin(self.current_mode, self.current_target, mid, text, who, pinned=True)
+
+    def _unpin_current_chat(self) -> None:
+        cid = self.current_contact_id
+        if not cid:
+            return
+        self._pinned_msgs.pop(cid, None)
+        self._refresh_pin_banner(cid)
+        if self.network._loop:
+            self.network.submit({"op": "t2t_pin_clear", "contact_id": cid})
+        if self.current_target:
+            self.svc.send_pin(self.current_mode, self.current_target, "", "", "", pinned=False)
+
+    def eventFilter(self, obj, event) -> bool:
+        if not self._voice_key_matches(event):
+            return super().eventFilter(obj, event)
+        if event.type() == QEvent.Type.KeyPress and not event.isAutoRepeat():
+            if not self._voice_recording and not self._voice_hold_timer.isActive():
+                self._voice_hold_timer.start(1000)
+        elif event.type() == QEvent.Type.KeyRelease and not event.isAutoRepeat():
+            self._voice_hold_timer.stop()
+            if self._voice_recording:
+                self._stop_and_send_voice_rec()
+                return True
+        return super().eventFilter(obj, event)
+
+    def _voice_key_matches(self, event) -> bool:
+        if event.type() not in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease):
+            return False
+        want = self._voice_key_name()
+        key_code = event.key()
+        try:
+            key_text = QKeySequence(key_code).toString().upper()
+        except Exception:
+            key_text = ""
+        return bool(want) and (key_text == want or str(event.text() or "").strip().upper() == want)
+
+    def _on_voice_hold_elapsed(self) -> None:
+        if self.current_target and not self._voice_recording:
+            self._start_voice_rec()
+
+    def _start_voice_rec(self) -> None:
+        if self._voice_recording or not self.current_target:
+            return
+        rec = VoiceNoteRecorder(device=getattr(self.account, "input_device", None))
+        try:
+            rec.start()
+        except Exception as exc:
+            QMessageBox.warning(self, T("msg_err"), f"{T('voice_mic_unavailable')}: {exc}")
+            return
+        self._voice_recorder = rec
+        self._voice_recording = True
+        self.btn_voice_note.setText(T("t2t_voice_recording"))
+
+    def _stop_and_send_voice_rec(self) -> None:
+        self._voice_hold_timer.stop()
+        if not self._voice_recording or self._voice_recorder is None:
+            return
+        self._voice_recording = False
+        self.btn_voice_note.setText(T("t2t_voice_note"))
+        out_path, dur = self._voice_recorder.stop()
+        self._voice_recorder = None
+        if out_path is None or not self.current_target:
+            return
+        try:
+            size = out_path.stat().st_size
+        except OSError:
+            return
+        self._dispatch_file(
+            self.current_mode,
+            self.current_target,
+            out_path,
+            size,
+            is_photo=False,
+            is_video=False,
+            is_audio=True,
+            audio_title=T("t2t_voice_title"),
+            duration=dur,
+            is_voice=True,
+        )
 
     # -- unread badges and drafts -------------------------------------------
     def on_chat_states(self, rows: list) -> None:
@@ -1737,6 +1997,7 @@ class T2TView(QWidget):
             menu.addAction(T("t2t_copy"), lambda: QApplication.clipboard().setText(text))
         if line and self.current_contact_id:
             menu.addAction(T("t2t_reply"), lambda: self._start_reply(mid))
+            menu.addAction(T("t2t_pin_msg"), lambda: self._pin_message_for_both(mid))
         if menu.actions():
             menu.exec(self.chat.mapToGlobal(pos))
 
@@ -1747,9 +2008,60 @@ class T2TView(QWidget):
         cid = str((item.data(Qt.ItemDataRole.UserRole) or {}).get("id") or "")
         if not cid:
             return
+        mode = "enet" if lw is self.list_enet else "locals"
         menu = QMenu(self)
+        menu.addAction(T("t2t_open_window"), lambda: self._open_detached_chat(cid, mode))
         menu.addAction(T("t2t_delete_contact"), lambda: self._delete_contact(lw, item, cid))
         menu.exec(lw.mapToGlobal(pos))
+
+    def _open_detached_chat(self, cid: str, mode: str) -> None:
+        win = self._detached_chats.get(cid)
+        if win is not None:
+            win.show()
+            win.raise_()
+            win.activateWindow()
+            return
+        prof = dict(self._contacts.get(mode, {}).get(cid) or {})
+        name = str(prof.get("name") or cid)
+        win = DetachedT2TChatWindow(
+            cid,
+            name,
+            on_send=lambda target_cid, txt: self._send_from_detached(target_cid, mode, txt),
+            on_closed=lambda closed_cid: self._detached_chats.pop(closed_cid, None),
+            parent=None,
+        )
+        if cid == self.current_contact_id:
+            win.chat.setHtml(self.chat.toHtml())
+        elif self._chat_cache.get(cid):
+            win.chat.setHtml(self._chat_cache[cid])
+        self._detached_chats[cid] = win
+        win.show()
+
+    def _send_from_detached(self, cid: str, mode: str, text: str) -> None:
+        prof = dict(self._contacts.get(mode, {}).get(cid) or {})
+        target = str(prof.get("nid") if mode == "enet" else prof.get("linklocal") or "")
+        if not target or not self.svc.has_key(mode, target):
+            return
+        pkt = self.svc.send_text(mode, target, text)
+        payload = pkt["payload"]
+        line_html = f'<a name="{html.escape(str(payload.get("id") or ""), quote=True)}"></a><b>You:</b> {html.escape(text)}'
+        if cid == self.current_contact_id:
+            self.chat.append(line_html)
+        if cid in self._detached_chats:
+            self._detached_chats[cid].append_html(line_html)
+        if self.network._loop:
+            self.network.submit(
+                {
+                    "op": "save_t2t_msg",
+                    "msg_id": payload["id"],
+                    "contact_id": cid,
+                    "direction": "out",
+                    "body": text,
+                    "kind": "text",
+                    "meta": {},
+                    "ts": payload.get("ts"),
+                }
+            )
 
     def _delete_contact(self, lw, item, cid: str) -> None:
         """Forget a conversation: the row, its thread and its saved contact.
@@ -1837,6 +2149,18 @@ class T2TView(QWidget):
             size = src.stat().st_size
         except OSError:
             return
+        is_audio = (not is_photo and not is_video and is_audio_name(src.name))
+        audio_title = ""
+        duration = 0.0
+        if is_audio:
+            duration = probe_audio_duration(src)
+            if self.isVisible():
+                picked_title, ok = QInputDialog.getText(
+                    self, T("t2t_audio_title_hdr"), T("t2t_audio_title_prompt"), text=src.stem
+                )
+                audio_title = str(picked_title or src.stem).strip() if ok else src.stem
+            else:
+                audio_title = src.stem
         mode, target = self.current_mode, self.current_target
         if not self.svc.has_key(mode, target):
             self.svc.request_key(mode, target)
@@ -1845,7 +2169,10 @@ class T2TView(QWidget):
                 q.append((src, bool(is_photo), bool(is_video)))
             QMessageBox.information(self, T("msg_err"), T("t2t_file_waiting_key"))
             return
-        self._dispatch_file(mode, target, src, size, bool(is_photo), bool(is_video))
+        self._dispatch_file(
+            mode, target, src, size, bool(is_photo), bool(is_video),
+            is_audio=is_audio, audio_title=audio_title, duration=duration,
+        )
 
     def _dispatch_file(
         self,
@@ -1855,9 +2182,17 @@ class T2TView(QWidget):
         size: int,
         is_photo: bool,
         is_video: bool,
+        is_audio: bool = False,
+        audio_title: str = "",
+        duration: float = 0.0,
+        is_voice: bool = False,
     ) -> None:
         try:
-            file_id = self.svc.send_file(mode, target, src, is_photo, is_video=is_video)
+            file_id = self.svc.send_file(
+                mode, target, src, is_photo, is_video=is_video,
+                is_audio=is_audio, audio_title=audio_title,
+                duration=duration, is_voice=is_voice,
+            )
         except Exception as e:
             QMessageBox.warning(self, T("msg_err"), T(str(e)))
             return
@@ -1865,13 +2200,21 @@ class T2TView(QWidget):
             self._sent_file_paths.add(src.resolve())
         except (OSError, ValueError):
             pass
-        url = html.escape(QUrl.fromLocalFile(str(src)).toString(), quote=True)
+        url_str = QUrl.fromLocalFile(str(src)).toString()
+        if is_audio:
+            self._audio_meta[url_str] = (audio_title or src.name, float(duration or 0.0))
+        url = html.escape(url_str, quote=True)
         name = html.escape(src.name)
         anchor = f'<a name="{html.escape(str(file_id or ""), quote=True)}"></a>' if file_id else ""
         if is_photo:
             line = f"{anchor}<b>{T('your_photo')}</b><br><img src='{url}' width='400'><br><i>{name}</i>"
         elif is_video:
             line = f"{anchor}<b>{T('your_video')}</b> <a href='{url}'>{name}</a>"
+        elif is_audio:
+            lbl = html.escape(audio_title or src.name)
+            dur_s = f" ({format_time(int(duration * 1000))})" if duration and duration > 0 else ""
+            prefix = T("t2t_voice_title") if is_voice else T("t2t_audio_label")
+            line = f"{anchor}<b>{prefix}:</b> <a href='{url}'>{lbl}</a>{dur_s}"
         else:
             line = f"{anchor}<b>{T('your_file')}</b> <a href='{url}'>{name}</a>"
         cid = self.svc.contact_id(
@@ -1881,11 +2224,13 @@ class T2TView(QWidget):
         )
         if cid == self.current_contact_id:
             self.chat.append(line)
+        if cid in self._detached_chats:
+            self._detached_chats[cid].append_html(line)
         self._persist_contact(cid)
         if file_id:
             self._mark_rendered(cid, file_id)
-            self._note_line(file_id, "You", src.name)
-        kind_name = "photo" if is_photo else ("video" if is_video else "file")
+            self._note_line(file_id, "You", audio_title or src.name)
+        kind_name = "photo" if is_photo else ("video" if is_video else ("audio" if is_audio else "file"))
         if self.network._loop and cid and file_id:
             self.network.submit(
                 {
@@ -1901,7 +2246,25 @@ class T2TView(QWidget):
                         "local_path": str(src),
                         "is_photo": bool(is_photo),
                         "is_video": bool(is_video),
+                        "is_audio": bool(is_audio),
+                        "audio_title": audio_title,
+                        "duration": duration,
+                        "is_voice": bool(is_voice),
                     },
+                    "ts": time.time(),
+                }
+            )
+            self.network.submit(
+                {
+                    "op": "media_history_add",
+                    "entry_id": file_id,
+                    "direction": "out",
+                    "name": audio_title or src.name,
+                    "size": size,
+                    "peer": self._display_name_for(mode, target),
+                    "location": "Fi.t2t",
+                    "local_path": str(src),
+                    "kind": kind_name,
                     "ts": time.time(),
                 }
             )
@@ -2055,11 +2418,14 @@ class T2TView(QWidget):
         self._mark_rendered(cid, payload.get("id"))
         self._note_line(str(payload.get("id") or ""), "You", text)
         silent_hint = f" <span style='color:#94a3b8'>{html.escape(T('t2t_silent_tag'))}</span>" if silent else ""
-        self.chat.append(
+        out_html = (
             f'<a name="{html.escape(str(payload.get("id") or ""), quote=True)}"></a>'
             + quote_html(reply)
             + f"<b>You:</b> {html.escape(text)}{silent_hint}"
         )
+        self.chat.append(out_html)
+        if cid in self._detached_chats:
+            self._detached_chats[cid].append_html(out_html)
         if self.network._loop and cid:
             save_meta: dict = {}
             if reply:
@@ -2311,6 +2677,9 @@ class T2TView(QWidget):
         row.  Fi.Connections shows who is nearby; a private chat is started by
         the user or by a message.
         """
+        if nid := str((peer.get("profile") or {}).get("nid") or peer.get("nid") or ""):
+            self._online_nids.add(nid)
+            self._apply_contact_filter()
         if peer.get("mode") != "locals" and not peer.get("linklocal"):
             return
         profile = peer.get("profile") or {
@@ -2372,6 +2741,8 @@ class T2TView(QWidget):
                     self._mark_rendered(cid, msg_id)
                     self._note_line(msg_id, str(sender.get("name") or T("member_unknown")), text)
                     self.chat.append(line)
+                if cid in self._detached_chats:
+                    self._detached_chats[cid].append_html(line)
                 elif auto_open:
                     self._note_line(msg_id, str(sender.get("name") or T("member_unknown")), text)
                 if self.network._loop:
@@ -2391,6 +2762,8 @@ class T2TView(QWidget):
                     self._adopt_chat(mode, cid, target, sender)
                     self._mark_rendered(cid, msg_id)
                     self.chat.append(line)
+                if cid in self._detached_chats:
+                    self._detached_chats[cid].append_html(line)
                 if not self._reader_present(cid):
                     if self.network._loop:
                         self.network.submit({"op": "bump_unread", "chat_id": cid})
@@ -2413,6 +2786,26 @@ class T2TView(QWidget):
                         T("t2t_incoming_file", sender=who, name=fname, size=size_str, pct=pct)
                     )
                     self.transfer_banner.setVisible(True)
+        elif kind == "pin_msg":
+            payload = handled["payload"]
+            mode, _target = self._resolve_mode_and_target(sender, handled.get("transport", ""))
+            cid = self.svc.contact_id(mode, sender.get("nid", ""), sender.get("linklocal", ""))
+            if payload.get("pinned"):
+                pin = {
+                    "msg_id": str(payload.get("msg_id") or ""),
+                    "text": str(payload.get("text") or ""),
+                    "sender_name": str(payload.get("sender_name") or sender.get("name") or ""),
+                    "ts": float(payload.get("ts") or time.time()),
+                }
+                self._pinned_msgs[cid] = pin
+                if self.network._loop and cid:
+                    self.network.submit({"op": "t2t_pin_set", "contact_id": cid, **pin})
+            else:
+                self._pinned_msgs.pop(cid, None)
+                if self.network._loop and cid:
+                    self.network.submit({"op": "t2t_pin_clear", "contact_id": cid})
+            if cid == self.current_contact_id:
+                self._refresh_pin_banner(cid)
         elif kind == "file_done":
             if self.transfer_banner.isVisible():
                 self.transfer_banner.setVisible(False)
@@ -2423,17 +2816,31 @@ class T2TView(QWidget):
                 self._add_contact_ui(mode, sender, peer_id)
                 cid = self.svc.contact_id(mode, sender.get("nid", ""), sender.get("linklocal", ""))
             path = handled.get("path", "")
-            url = html.escape(QUrl.fromLocalFile(path).toString(), quote=True) if path else ""
+            raw_url = QUrl.fromLocalFile(path).toString() if path else ""
+            url = html.escape(raw_url, quote=True) if raw_url else ""
             raw_name = str(handled.get("name") or Path(path).name or T("attach_kind_file"))
             name = html.escape(raw_name)
             fid = str(handled.get("file_id") or "")
             anchor = f'<a name="{html.escape(fid, quote=True)}"></a>' if fid else ""
             is_photo = bool(handled.get("is_photo"))
             is_video = bool(handled.get("is_video")) or (not is_photo and is_video_name(raw_name))
+            is_audio = bool(handled.get("is_audio")) or (not is_photo and not is_video and is_audio_name(raw_name))
+            audio_title = str(handled.get("audio_title") or "")
+            duration = float(handled.get("duration") or 0.0)
+            is_voice = bool(handled.get("is_voice"))
+            if is_audio and raw_url:
+                if duration <= 0 and path:
+                    duration = probe_audio_duration(path)
+                self._audio_meta[raw_url] = (audio_title or raw_name, duration)
             if is_photo and url:
                 line = f"{anchor}<b>{T('peer_photo')}</b><br><img src='{url}' width='400'><br><i>{name}</i>"
             elif is_video and url:
                 line = f"{anchor}<b>{T('peer_video')}</b> <a href='{url}'>{name}</a>"
+            elif is_audio and url:
+                lbl = html.escape(audio_title or raw_name)
+                dur_s = f" ({format_time(int(duration * 1000))})" if duration and duration > 0 else ""
+                prefix = T("t2t_voice_title") if is_voice else T("t2t_audio_label")
+                line = f"{anchor}<b>{prefix}:</b> <a href='{url}'>{lbl}</a>{dur_s}"
             elif url:
                 line = f"{anchor}<b>{T('peer_file')}</b> <a href='{url}'>{name}</a>"
             else:
@@ -2441,13 +2848,15 @@ class T2TView(QWidget):
             live = bool(cid) and cid == self.current_contact_id
             auto_open = bool(cid) and not self.current_contact_id
             if (live or auto_open) and line:
-                self._note_line(fid, str(sender.get("name") or T("member_unknown")), raw_name)
+                self._note_line(fid, str(sender.get("name") or T("member_unknown")), audio_title or raw_name)
             if live and line:
                 if fid:
                     self._mark_rendered(cid, fid)
                 self.chat.append(line)
                 self._refresh_delivery_status()
-            kind_name = "photo" if is_photo else ("video" if is_video else "file")
+            if line and cid in self._detached_chats:
+                self._detached_chats[cid].append_html(line)
+            kind_name = "photo" if is_photo else ("video" if is_video else ("audio" if is_audio else "file"))
             if self.network._loop and cid and fid:
                 self.network.submit(
                     {
@@ -2463,7 +2872,25 @@ class T2TView(QWidget):
                             "local_path": path,
                             "is_photo": is_photo,
                             "is_video": is_video,
+                            "is_audio": is_audio,
+                            "audio_title": audio_title,
+                            "duration": duration,
+                            "is_voice": is_voice,
                         },
+                        "ts": time.time(),
+                    }
+                )
+                self.network.submit(
+                    {
+                        "op": "media_history_add",
+                        "entry_id": fid,
+                        "direction": "in",
+                        "name": audio_title or raw_name,
+                        "size": int(handled.get("size") or 0),
+                        "peer": str(sender.get("name") or target or cid),
+                        "location": "Fi.t2t",
+                        "local_path": path,
+                        "kind": kind_name,
                         "ts": time.time(),
                     }
                 )
@@ -2473,6 +2900,8 @@ class T2TView(QWidget):
                     if fid:
                         self._mark_rendered(cid, fid)
                     self.chat.append(line)
+                if cid in self._detached_chats:
+                    self._detached_chats[cid].append_html(line)
             if cid and not self._reader_present(cid):
                 if self.network._loop:
                     self.network.submit({"op": "bump_unread", "chat_id": cid})
@@ -2725,6 +3154,10 @@ class T2TView(QWidget):
             roots = [TEMP_DIR.resolve(), account_downloads_dir(self.account).resolve()]
             allowed = target in self._sent_file_paths or any(target.is_relative_to(root) for root in roots)
             if not allowed:
+                return
+            if is_audio_name(target.name) and target.is_file():
+                title, dur = self._audio_meta.get(url.toString(), (target.stem, probe_audio_duration(target)))
+                self.audio_player.play_file(target, title=title, duration_sec=dur)
                 return
             if is_video_name(target.name) and MULTIMEDIA_AVAILABLE and target.is_file():
                 try:

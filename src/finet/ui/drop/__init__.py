@@ -21,14 +21,18 @@ from PyQt6.QtCore import Qt, QTimer, QUrl
 from PyQt6.QtGui import QColor, QDesktopServices, QImage, QPainter, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
+    QDialog,
     QFileDialog,
     QGroupBox,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QTableWidget,
+    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -143,6 +147,80 @@ def _default_dir() -> str:
     return str(home)
 
 
+class DropsHistoryDialog(QDialog):
+    """Displays completed and failed Fi.Drop transfers with open-folder & clear."""
+
+    def __init__(self, network, parent=None) -> None:
+        super().__init__(parent)
+        self.network = network
+        self._rows: list[dict] = []
+        self.setWindowTitle(T("drop_history_title"))
+        self.resize(740, 420)
+        lay = QVBoxLayout(self)
+        top = QHBoxLayout()
+        self.btn_refresh = QPushButton(T("conn_refresh"))
+        self.btn_refresh.clicked.connect(self.request_refresh)
+        self.btn_clear = QPushButton(T("drop_history_clear"))
+        self.btn_clear.clicked.connect(self._clear_all)
+        top.addStretch(1)
+        top.addWidget(self.btn_refresh)
+        top.addWidget(self.btn_clear)
+        lay.addLayout(top)
+
+        self.table = QTableWidget(0, 6)
+        self.table.setHorizontalHeaderLabels(
+            [
+                T("media_history_col_file"),
+                T("drop_hist_col_dir"),
+                T("media_history_col_size"),
+                T("drop_hist_col_via"),
+                T("drop_hist_col_status"),
+                T("media_history_col_date"),
+            ]
+        )
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        lay.addWidget(self.table, 1)
+
+        bot = QHBoxLayout()
+        bot.addStretch(1)
+        self.btn_close = QPushButton(T("close"))
+        self.btn_close.clicked.connect(self.accept)
+        bot.addWidget(self.btn_close)
+        lay.addLayout(bot)
+
+        if hasattr(network, "drop_history_changed"):
+            try:
+                network.drop_history_changed.connect(self.set_rows)
+            except Exception:
+                pass
+        self.request_refresh()
+
+    def request_refresh(self) -> None:
+        if getattr(self.network, "_loop", None):
+            self.network.submit({"op": "drop_history_list"})
+
+    def _clear_all(self) -> None:
+        if getattr(self.network, "_loop", None):
+            self.network.submit({"op": "drop_history_clear"})
+        self.set_rows([])
+
+    def set_rows(self, rows: list) -> None:
+        self._rows = list(rows or [])
+        self.table.setRowCount(0)
+        for i, row in enumerate(self._rows):
+            self.table.insertRow(i)
+            ts = float(row.get("ts") or 0.0)
+            stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(ts)) if ts else "—"
+            dkey = "drop_hist_out" if row.get("direction") == "out" else "drop_hist_in"
+            self.table.setItem(i, 0, QTableWidgetItem(str(row.get("name") or "")))
+            self.table.setItem(i, 1, QTableWidgetItem(T(dkey)))
+            self.table.setItem(i, 2, QTableWidgetItem(_human_bytes(int(row.get("size") or 0))))
+            self.table.setItem(i, 3, QTableWidgetItem(str(row.get("transport") or "—")))
+            self.table.setItem(i, 4, QTableWidgetItem(str(row.get("status") or "—")))
+            self.table.setItem(i, 5, QTableWidgetItem(stamp))
+
+
 class DropView(QWidget):
     def __init__(self, account, network, parent=None):
         super().__init__(parent)
@@ -187,9 +265,12 @@ class DropView(QWidget):
         self.btn_folder.clicked.connect(self._pick_folder)
         self.btn_text = QPushButton(T("drop_send_text"))
         self.btn_text.clicked.connect(self._send_text)
+        self.btn_history = QPushButton(T("drop_history_btn"))
+        self.btn_history.clicked.connect(self.open_history)
         row.addWidget(self.btn_file)
         row.addWidget(self.btn_folder)
         row.addWidget(self.btn_text)
+        row.addWidget(self.btn_history)
         row.addStretch(1)
         layout.addLayout(row)
 
@@ -709,6 +790,7 @@ class DropView(QWidget):
         self.btn_file.setText(T("drop_send_file"))
         self.btn_folder.setText(T("drop_send_folder"))
         self.btn_text.setText(T("drop_send_text"))
+        self.btn_history.setText(T("drop_history_btn"))
         self.text_edit.setPlaceholderText(T("drop_text_placeholder"))
         self.lbl_code_title.setText(T("drop_code_title"))
         self.lbl_code_hint.setText(T("drop_code_hint"))
@@ -733,4 +815,7 @@ class DropView(QWidget):
         self.btn_receive.setText(T("drop_receive_btn"))
         self.btn_open.setText(T("drop_open_folder"))
         self.lbl_text_result.setText(T("drop_text_received"))
+
+    def open_history(self) -> None:
+        DropsHistoryDialog(self.network, self).exec()
         self._refresh_expiry()

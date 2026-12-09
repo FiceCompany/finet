@@ -31,6 +31,7 @@ from PyQt6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QTextBrowser,
     QVBoxLayout,
@@ -101,6 +102,7 @@ from finet.ui.widgets import (
     PROFILE_HREF_PREFIX,
     ProfileDialog,
     nick_html,
+    role_dot_html,
     system_html,
 )
 
@@ -380,6 +382,9 @@ class VoiceDialog(QDialog):
         self.participants = QListWidget()
         dsstyle.apply_ds_list(self.participants, 24)
         dsstyle.style_list(self.participants)
+        self._locally_muted: set[str] = set()
+        self.participants.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.participants.customContextMenuRequested.connect(self._participant_menu)
         self.btn_mute = QPushButton(T("voice_mute_mic"))
         self.btn_mute.setCheckable(True)
         self.btn_mute.clicked.connect(self._toggle_mute)
@@ -909,6 +914,8 @@ class VoiceDialog(QDialog):
                 markers.append(T("voice_marker_camera"))
             if profile.get("speaking"):
                 markers.append(T("voice_marker_speaking"))
+            if nid in self._locally_muted:
+                markers.append(T("voice_marker_local_muted"))
             if markers:
                 label += " [" + ", ".join(markers) + "]"
             item = QListWidgetItem(label)
@@ -950,6 +957,7 @@ class VoiceDialog(QDialog):
         out_dev = self._device_id(self.output_device)
         async def create_offer():
             session = VoiceSession(call_id, self._signal_sender(peer_nid, call_id), True, local_track_factory=self._microphone.subscribe, output_device=out_dev, on_state=lambda s, p=peer_nid: self.session_state_changed.emit(p, s))
+            session.set_remote_muted(peer_nid in self._locally_muted)
             self._sessions[peer_nid] = session
             await session.create_offer()
         future = self._run_async(create_offer())
@@ -979,6 +987,7 @@ class VoiceDialog(QDialog):
                 nonlocal session
                 if session is None:
                     session = VoiceSession(call_id, self._signal_sender(peer_nid, call_id), False, local_track_factory=self._microphone.subscribe, output_device=out_dev, on_state=lambda s, p=peer_nid: self.session_state_changed.emit(p, s))
+                    session.set_remote_muted(peer_nid in self._locally_muted)
                     self._sessions[peer_nid] = session
                 await session.handle_offer(payload.get("sdp", ""))
                 for candidate in self._pending_ice.pop(peer_nid, []):
@@ -1059,6 +1068,31 @@ class VoiceDialog(QDialog):
         self._refresh_participants()
         if self._joined:
             self._publish_state()
+
+    def _participant_menu(self, pos) -> None:
+        item = self.participants.itemAt(pos)
+        if item is None:
+            return
+        nid = str(item.data(Qt.ItemDataRole.UserRole) or "")
+        if not nid or nid == self.account.nid:
+            return
+        menu = QMenu(self)
+        muted = nid in self._locally_muted
+        act = menu.addAction(T("voice_local_unmute") if muted else T("voice_local_mute"))
+        chosen = menu.exec(self.participants.mapToGlobal(pos))
+        if chosen == act:
+            self._toggle_local_mute(nid)
+
+    def _toggle_local_mute(self, nid: str) -> None:
+        muted = nid not in self._locally_muted
+        if muted:
+            self._locally_muted.add(nid)
+        else:
+            self._locally_muted.discard(nid)
+        sess = self._sessions.get(nid)
+        if sess is not None and not getattr(sess, "_closed", False):
+            self._call_soon(sess.set_remote_muted, muted)
+        self._refresh_participants()
 
     def _poll_voice_stats(self) -> None:
         if not self._joined or not self._sessions:
@@ -3233,8 +3267,12 @@ class ServerWindow(QDialog):
         file_path = None
         if self._actions_open():
             return False
+        orig_path = ""
         if isinstance(attachment, dict):
             attachment = dict(attachment)
+            orig_path = str(
+                attachment.pop("local_path", None) or attachment.get("file_path") or ""
+            )
             raw_bytes = attachment.pop("raw_bytes", None)
             file_path = attachment.pop("file_path", None)
         payload = self.svc.send_chat(
@@ -3245,6 +3283,7 @@ class ServerWindow(QDialog):
             QMessageBox.warning(self, T("msg_err"), T("chat_or_limit"))
             return False
         self._render_msg(payload, is_own=True)
+        self._log_media_history(payload, "out", local_path=orig_path)
         return True
 
     def _read_picked_file(self, path: Path, inline: bool) -> Optional[bytes]:
@@ -3296,7 +3335,7 @@ class ServerWindow(QDialog):
         raw = self._read_picked_file(file_path, inline)
         if inline and raw is None:
             return
-        self._pending_attach = {"name": file_path.name, "size": size, "is_photo": False}
+        self._pending_attach = {"name": file_path.name, "size": size, "is_photo": False, "local_path": str(path)}
         if inline:
             self._pending_attach["raw_bytes"] = raw
         else:
@@ -3330,7 +3369,7 @@ class ServerWindow(QDialog):
         if is_gif and not cfg.get("gifs_enabled", True):
             QMessageBox.warning(self, T("msg_err"), T("gif_disabled"))
             return
-        att = {"name": file_path.name, "size": size}
+        att = {"name": file_path.name, "size": size, "local_path": str(path)}
         if is_gif:
             att["is_gif"] = True
             att["is_photo"] = False
@@ -3368,7 +3407,7 @@ class ServerWindow(QDialog):
                 self, T("msg_err"), T("video_too_large", mb=effective_max // (1024 ** 2))
             )
             return
-        att: dict = {"name": file_path.name, "size": size, "is_photo": False, "is_video": True}
+        att: dict = {"name": file_path.name, "size": size, "is_photo": False, "is_video": True, "local_path": str(path)}
         info = probe_video(path=file_path)
         if not info:
             QMessageBox.warning(self, T("msg_err"), T("video_failed"))
@@ -3579,8 +3618,65 @@ class ServerWindow(QDialog):
         profile.setdefault("nid", nid)
         return profile
 
+    def _member_role(self, nid: str, snpid: str = "") -> str:
+        if not getattr(self, "_is_field", False):
+            return ""
+        nid_s = str(nid or "").strip()
+        if nid_s and nid_s == self._field_creator():
+            return "creator"
+        cfg = self.server_data.get("config") or {}
+        mods = cfg.get("moderators") or {}
+        snp = str(snpid or "").strip()
+        if snp and snp in mods:
+            return "moderator"
+        if nid_s:
+            prof = self._member_profiles.get(nid_s) or {}
+            prof_snp = str(prof.get("snpid") or "").strip()
+            if prof_snp and prof_snp in mods:
+                return "moderator"
+            for cand in (self.server_data.get("members") or {}).values():
+                if str(cand.get("nid") or "") == nid_s:
+                    c_snp = str(cand.get("snpid") or "").strip()
+                    if c_snp and c_snp in mods:
+                        return "moderator"
+        return "member"
+
+    def _log_media_history(self, payload: dict, direction: str, local_path: str = "") -> None:
+        att = payload.get("attachment")
+        if not isinstance(att, dict) or attachment_kind(att) == "gif":
+            return
+        name = str(att.get("name") or "")
+        if not name:
+            return
+        net = getattr(self, "network", None)
+        if not net or not getattr(net, "_loop", None):
+            return
+        sid = str(self.server_data.get("id") or "")
+        room_name = str(self.server_data.get("name") or sid)
+        peer = f"{room_name} · {payload.get('sender')}" if (direction == "in" and payload.get("sender")) else room_name
+        resolved_path = str(local_path or att.get("local_path") or att.get("file_path") or "")
+        try:
+            net.submit({
+                "op": "media_history_add",
+                "entry_id": str(payload.get("id") or f"srv:{sid}:{direction}:{int(time.time() * 1000)}:{name}"),
+                "direction": direction,
+                "name": name,
+                "size": int(att.get("size") or 0),
+                "peer": peer,
+                "location": "Fi.Fields" if self._is_field else "Fi.Servers",
+                "local_path": resolved_path,
+                "kind": str(attachment_kind(att) or "file"),
+                "ts": float(payload.get("ts") or time.time()),
+            })
+        except Exception:
+            pass
+
     def _open_profile(self, nid: str) -> None:
-        ProfileDialog(self._profile_for(nid), self).exec()
+        prof = self._profile_for(nid)
+        if getattr(self, "_is_field", False):
+            prof = dict(prof)
+            prof["field_role"] = self._member_role(nid, str(prof.get("snpid") or ""))
+        ProfileDialog(prof, self).exec()
 
     def _open_profile_link(self, link: str) -> None:
         link = str(link or "")
@@ -3631,8 +3727,12 @@ class ServerWindow(QDialog):
                     cached[field] = str(payload.get(field) or default)
         body = str(payload.get("body") or "")
         if body:
+            role_dot = role_dot_html(
+                self._member_role(sender_nid, str(payload.get("sender_snpid") or ""))
+            )
             self.chat.append(
-                nick_html(
+                role_dot
+                + nick_html(
                     payload.get("sender", "?"),
                     payload.get("color", "#fff"),
                     payload.get("n_font", "Verdana"),
@@ -3692,6 +3792,11 @@ class ServerWindow(QDialog):
         })
         label = _member_label(profile, is_self=nid == self.account.nid)
         bare = _member_label(profile)
+        role = self._member_role(nid, str(cached.get("snpid") or profile.get("snpid") or ""))
+        if role == "creator":
+            label = f"🟡 {label}"
+        elif role == "moderator":
+            label = f"🔵 {label}"
         avatar = str(cached.get("avatar") or profile.get("avatar") or "")
         who = str(profile.get("name") or cached.get("name") or nid)
         for i in range(self.members.count()):
@@ -3732,6 +3837,8 @@ class ServerWindow(QDialog):
                 self.incoming_upload_label.setVisible(False)
                 self._incoming_upload_timer.stop()
             self._render_msg(payload)
+            if payload.get("attachment") and str(payload.get("sender_nid") or "") != str(self.account.nid):
+                self._log_media_history(payload, "in")
         elif kind == "file_uploading":
             if payload.get("done"):
                 self.incoming_upload_label.setVisible(False)
@@ -3903,11 +4010,19 @@ class FieldAdminPanel(QDialog):
         self.sid = str(server_id or "")
         self.window_ref = parent
         self.setWindowTitle(T("admin_title"))
-        self.resize(460, 520)
-        layout = QVBoxLayout(self)
+        self.resize(520, 620)
+        outer = QVBoxLayout(self)
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        body = QWidget()
+        layout = QVBoxLayout(body)
+        scroll.setWidget(body)
+        outer.addWidget(scroll, 1)
+
         layout.addWidget(QLabel(T("chan_chats")))
         self.channels = QListWidget()
-        layout.addWidget(self.channels, 1)
+        self.channels.setMinimumHeight(130)
+        layout.addWidget(self.channels)
         row = QHBoxLayout()
         self.btn_chat = QPushButton(T("chan_add_chat"))
         self.btn_voice = QPushButton(T("chan_add_voice"))
@@ -3933,13 +4048,80 @@ class FieldAdminPanel(QDialog):
         self.actions_enabled.toggled.connect(self.actions_admin_only.setEnabled)
         layout.addWidget(self.actions_enabled)
         layout.addWidget(self.actions_admin_only)
+
+        form = QFormLayout()
+        self.msg_limit = QSpinBox()
+        self.msg_limit.setRange(1, 10000)
+        self.msg_limit.setValue(int(cfg.get("max_msg_len", 500) or 500))
+        self.file_limit = QSpinBox()
+        self.file_limit.setRange(0, 100)
+        self.file_limit.setValue(int(cfg.get("max_file_bytes", 0) or 0) // (1024 ** 3))
+        self.enable_voice = QCheckBox()
+        self.enable_voice.setChecked(bool(cfg.get("voice_enabled", True)))
+        self.enable_screen = QCheckBox()
+        self.enable_screen.setChecked(bool(cfg.get("screen_share_enabled", True)))
+        self.screen_mode = QComboBox()
+        self.screen_mode.addItem(T("admin_screen_mode_all"), "all")
+        self.screen_mode.addItem(T("admin_screen_mode_admins"), "admins")
+        self.screen_mode.setCurrentIndex(
+            max(0, self.screen_mode.findData(screen_svc.screen_mode(cfg)))
+        )
+        self.screen_mode.setEnabled(self.enable_screen.isChecked())
+        self.enable_screen.toggled.connect(self.screen_mode.setEnabled)
+        self.enable_files = QCheckBox()
+        self.enable_files.setChecked(bool(cfg.get("files_enabled", True)))
+        self.enable_photos = QCheckBox()
+        self.enable_photos.setChecked(bool(cfg.get("photos_enabled", True)))
+        self.enable_videos = QCheckBox()
+        self.enable_videos.setChecked(bool(cfg.get("videos_enabled", True)))
+        self.video_limit = QSpinBox()
+        self.video_limit.setRange(0, SERVER_MAX_VIDEO_MB)
+        self.video_limit.setSuffix(" MB")
+        self.video_limit.setValue(int(cfg.get("max_video_bytes", 0) or 0) // (1024 ** 2))
+        self.video_seconds = QSpinBox()
+        self.video_seconds.setRange(0, SERVER_MAX_VIDEO_SECONDS)
+        self.video_seconds.setSuffix(" s")
+        self.video_seconds.setValue(int(cfg.get("max_video_seconds", 0) or 0))
+        self.enable_gifs = QCheckBox()
+        self.enable_gifs.setChecked(bool(cfg.get("gifs_enabled", True)))
+        self.welcome_edit = QLineEdit(str(cfg.get("welcome_message") or ""))
+        self.welcome_edit.setMaxLength(300)
+        self.welcome_edit.setPlaceholderText(T("admin_welcome_placeholder"))
+        self.antiflood_spin = QSpinBox()
+        self.antiflood_spin.setRange(0, 60)
+        self.antiflood_spin.setValue(int(cfg.get("antiflood_limit", 0) or 0))
+        self.announce_text = QLineEdit(str(cfg.get("announce_text") or ""))
+        self.announce_text.setMaxLength(300)
+        self.announce_text.setPlaceholderText(T("admin_announce_placeholder"))
+        self.announce_interval = QSpinBox()
+        self.announce_interval.setRange(0, 1440)
+        self.announce_interval.setSuffix(" min")
+        self.announce_interval.setValue(int(cfg.get("announce_interval_min", 0) or 0))
+
+        form.addRow(T("admin_max_msg"), self.msg_limit)
+        form.addRow(T("admin_max_file_gb"), self.file_limit)
+        form.addRow(T("admin_voice"), self.enable_voice)
+        form.addRow(T("admin_screen_share"), self.enable_screen)
+        form.addRow(T("admin_screen_mode"), self.screen_mode)
+        form.addRow(T("admin_files"), self.enable_files)
+        form.addRow(T("admin_photos"), self.enable_photos)
+        form.addRow(T("admin_videos"), self.enable_videos)
+        form.addRow(T("admin_video_max_mb"), self.video_limit)
+        form.addRow(T("admin_video_max_sec"), self.video_seconds)
+        form.addRow(T("admin_gifs"), self.enable_gifs)
+        form.addRow(T("admin_welcome_msg"), self.welcome_edit)
+        form.addRow(T("admin_antiflood"), self.antiflood_spin)
+        form.addRow(T("admin_announce_text"), self.announce_text)
+        form.addRow(T("admin_announce_interval"), self.announce_interval)
+        layout.addLayout(form)
+
         self.btn_settings = QPushButton(T("admin_save"))
         self.btn_settings.clicked.connect(self._save_actions)
-        layout.addWidget(self.btn_settings)
+        outer.addWidget(self.btn_settings)
 
         close_btn = QPushButton(T("close"))
         close_btn.clicked.connect(self.accept)
-        layout.addWidget(close_btn)
+        outer.addWidget(close_btn)
         self.btn_chat.clicked.connect(lambda: self._add("text"))
         self.btn_voice.clicked.connect(lambda: self._add("voice"))
         self.btn_rename.clicked.connect(self._rename)
@@ -3975,11 +4157,26 @@ class FieldAdminPanel(QDialog):
         self.btn_delete.setEnabled(has and not locked)
 
     def _save_actions(self) -> None:
-        ok = self.svc.set_field_actions(
-            self.actions_enabled.isChecked(),
-            self.actions_admin_only.isChecked(),
-            server_id=self.sid,
-        )
+        updates = {
+            "actions_enabled": self.actions_enabled.isChecked(),
+            "actions_admin_only": self.actions_admin_only.isChecked(),
+            "max_msg_len": self.msg_limit.value(),
+            "max_file_gb": self.file_limit.value(),
+            "voice_enabled": self.enable_voice.isChecked(),
+            "screen_share_enabled": self.enable_screen.isChecked(),
+            "screen_share_mode": str(self.screen_mode.currentData() or "all"),
+            "files_enabled": self.enable_files.isChecked(),
+            "photos_enabled": self.enable_photos.isChecked(),
+            "videos_enabled": self.enable_videos.isChecked(),
+            "max_video_mb": self.video_limit.value(),
+            "max_video_seconds": self.video_seconds.value(),
+            "gifs_enabled": self.enable_gifs.isChecked(),
+            "welcome_message": self.welcome_edit.text().strip(),
+            "antiflood_limit": self.antiflood_spin.value(),
+            "announce_text": self.announce_text.text().strip(),
+            "announce_interval_min": self.announce_interval.value(),
+        }
+        ok = self.svc.update_field_config(updates, server_id=self.sid)
         if not ok:
             QMessageBox.warning(self, T("msg_err"), T("admin_apply_failed"))
             return
@@ -4036,8 +4233,14 @@ class AdminPanel(QDialog):
         self.svc = server_service
         self.sid = str(server_id or getattr(server_service, "current_id", "") or "")
         self.setWindowTitle(T("admin_title"))
-        self.resize(580, 520)
-        layout = QFormLayout(self)
+        self.resize(580, 620)
+        outer = QVBoxLayout(self)
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        body = QWidget()
+        layout = QFormLayout(body)
+        scroll.setWidget(body)
+        outer.addWidget(scroll, 1)
         current = (self.svc.active.get(self.sid) if self.sid else None) or self.svc.current_data
         config = current.get("config", {})
 
@@ -4084,6 +4287,19 @@ class AdminPanel(QDialog):
         self.is_public.setChecked(bool(config.get("public", False)))
         self.guests_see_fms = QCheckBox()
         self.guests_see_fms.setChecked(bool(config.get("guests_see_fms", True)))
+        self.welcome_edit = QLineEdit(str(config.get("welcome_message") or ""))
+        self.welcome_edit.setMaxLength(300)
+        self.welcome_edit.setPlaceholderText(T("admin_welcome_placeholder"))
+        self.antiflood_spin = QSpinBox()
+        self.antiflood_spin.setRange(0, 60)
+        self.antiflood_spin.setValue(int(config.get("antiflood_limit", 0) or 0))
+        self.announce_text = QLineEdit(str(config.get("announce_text") or ""))
+        self.announce_text.setMaxLength(300)
+        self.announce_text.setPlaceholderText(T("admin_announce_placeholder"))
+        self.announce_interval = QSpinBox()
+        self.announce_interval.setRange(0, 1440)
+        self.announce_interval.setSuffix(" min")
+        self.announce_interval.setValue(int(config.get("announce_interval_min", 0) or 0))
 
         save_btn = QPushButton(T("admin_save"))
         save_btn.clicked.connect(self._save)
@@ -4108,16 +4324,22 @@ class AdminPanel(QDialog):
         layout.addRow(T("admin_boards_admin_only"), self.boards_admin_only)
         layout.addRow(T("admin_public"), self.is_public)
         layout.addRow(T("admin_guests_see_fms"), self.guests_see_fms)
+        layout.addRow(T("admin_welcome_msg"), self.welcome_edit)
+        layout.addRow(T("admin_antiflood"), self.antiflood_spin)
+        layout.addRow(T("admin_announce_text"), self.announce_text)
+        layout.addRow(T("admin_announce_interval"), self.announce_interval)
         self.unsaved = UnsavedBar(self._save)
-        layout.addRow(self.unsaved)
-        layout.addRow(export_btn)
-        layout.addRow(save_btn)
+        outer.addWidget(self.unsaved)
+        outer.addWidget(export_btn)
+        outer.addWidget(save_btn)
         self.unsaved.watch(
             self.name_edit, self.msg_limit, self.file_limit, self.enable_voice,
             self.enable_files, self.enable_photos, self.enable_videos,
             self.video_limit, self.video_seconds, self.enable_gifs,
             self.enable_boards, self.boards_admin_only, self.enable_screen,
             self.screen_mode, self.is_public, self.guests_see_fms,
+            self.welcome_edit, self.antiflood_spin,
+            self.announce_text, self.announce_interval,
         )
 
     def closeEvent(self, a0) -> None:
@@ -4144,6 +4366,10 @@ class AdminPanel(QDialog):
             "boards_admin_only": self.boards_admin_only.isChecked(),
             "public": self.is_public.isChecked(),
             "guests_see_fms": self.guests_see_fms.isChecked(),
+            "welcome_message": self.welcome_edit.text().strip(),
+            "antiflood_limit": self.antiflood_spin.value(),
+            "announce_text": self.announce_text.text().strip(),
+            "announce_interval_min": self.announce_interval.value(),
         }
         notices = self.svc.apply_admin(updates, server_id=self.sid)
         if not notices:

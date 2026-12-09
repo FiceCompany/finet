@@ -965,6 +965,24 @@ class ServerService:
         if "actions_admin_only" in updates:
             cfg["actions_admin_only"] = bool(updates["actions_admin_only"])
             note_flag("actions_admin_only", "feat_actions_admin_only")
+        if "welcome_message" in updates:
+            cfg["welcome_message"] = str(updates.get("welcome_message") or "").strip()[:300]
+            note("notice_set", what_key="feat_welcome_message", value=cfg["welcome_message"] or "-")
+        if "antiflood_limit" in updates:
+            try:
+                cfg["antiflood_limit"] = max(0, min(60, int(updates["antiflood_limit"] or 0)))
+            except (TypeError, ValueError):
+                cfg["antiflood_limit"] = 0
+            note("notice_set", what_key="feat_antiflood_limit", value=cfg["antiflood_limit"])
+        if "announce_text" in updates:
+            cfg["announce_text"] = str(updates.get("announce_text") or "").strip()[:300]
+            note("notice_set", what_key="feat_announce_text", value=cfg["announce_text"] or "-")
+        if "announce_interval_min" in updates:
+            try:
+                cfg["announce_interval_min"] = max(0, min(1440, int(updates["announce_interval_min"] or 0)))
+            except (TypeError, ValueError):
+                cfg["announce_interval_min"] = 0
+            note("notice_set", what_key="feat_announce_interval", value=cfg["announce_interval_min"])
         if "add_channel" in updates:
             asked = updates["add_channel"] or {}
             made = srv_proto.make_channel(asked.get("name"), asked.get("kind"))
@@ -1143,6 +1161,26 @@ class ServerService:
             return bool(notices)
         pkt = srv_proto.make_server_packet(
             "channel", {"server_id": sid, "op": "actions", **update}
+        )
+        self.submit({"op": "send_peer", "peer_id": srv.get("host_peer"), "packet": pkt})
+        return True
+
+    def update_field_config(
+        self, updates: Dict[str, Any], server_id: Optional[str] = None
+    ) -> bool:
+        """Apply room rules/features on a Field (by its creator, even on a caretaker)."""
+        sid = str(server_id or self.current_id or "") or None
+        srv = self.active.get(sid) if sid else None
+        if not srv or not srv.get("field"):
+            return False
+        creator_nid = str(((srv.get("field") or {}).get("creator") or {}).get("nid") or "")
+        if creator_nid != self.account.nid:
+            return False
+        if srv.get("is_host"):
+            self.apply_admin(updates, server_id=sid)
+            return True
+        pkt = srv_proto.make_server_packet(
+            "channel", {"server_id": sid, "op": "config", "updates": dict(updates or {})}
         )
         self.submit({"op": "send_peer", "peer_id": srv.get("host_peer"), "packet": pkt})
         return True

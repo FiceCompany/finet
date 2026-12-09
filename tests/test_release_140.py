@@ -1054,6 +1054,171 @@ def test_four_new_140_features() -> None:
         custom_dlg.deleteLater()
 
 
+def test_eleven_140_wave_features() -> None:
+    print("\n-- 1.4.0: Voice notes, pins, media/drop history, audio, tabs, local mute, admin parity, detached chat, compacted --")
+    from finet.network.protocols import server as srv_proto
+    from finet.network.protocols import t2t as t2t_proto
+    from finet.network.webrtc.session import VoiceSession
+    from finet.services.server_service import ServerService
+    from finet.services.t2t_service import T2TService
+    from finet.storage.db import Database
+    from finet.ui.hub import SettingsTab
+    from finet.ui.i18n import T, set_lang
+    from finet.ui.media_history import MAX_DOWNLOAD_BYTES, MediaHistoryDialog
+    from finet.ui.themes import COMPACTED_QSS, apply_theme
+    from finet.ui.widgets import ProfileDialog, role_dot_html
+
+    app = qt_app()
+
+    # 1. Account preferences persistence
+    acc = account_mod.register_account("wave11_user", "pw", "#38bdf8", "Verdana", "Verdana")
+    account_mod.update_mutable_profile(
+        acc,
+        "pw",
+        voice_note_key="b",
+        show_media_history=False,
+        t2t_status_tabs=False,
+        compacted_mode=True,
+    )
+    reloaded = account_mod.login_account(account_mod.account_path("wave11_user"), "pw")
+    check(
+        reloaded.voice_note_key == "B"
+        and reloaded.show_media_history is False
+        and reloaded.t2t_status_tabs is False
+        and reloaded.compacted_mode is True,
+        "Account persists voice_note_key, show_media_history, t2t_status_tabs, compacted_mode",
+    )
+
+    # 2. DB CRUD for media_history, drop_history, t2t_pins
+    with tempfile.TemporaryDirectory() as td:
+        async def check_db() -> None:
+            db = Database(Path(td) / "wave11.db", secret=b"wave11-sec")
+            await db.open()
+            try:
+                await db.media_history_add("mh1", "out", "track.mp3", 1234, "Bob", "Fi.t2t", td + "/track.mp3", "audio")
+                await db.media_history_add("mh2", "in", "big.iso", 2 * MAX_DOWNLOAD_BYTES, "Bob", "Fi.t2t", "", "file")
+                out_rows = await db.media_history_list("out")
+                in_rows = await db.media_history_list("in")
+                check(
+                    len(out_rows) == 1 and out_rows[0]["name"] == "track.mp3"
+                    and len(in_rows) == 1 and in_rows[0]["name"] == "big.iso",
+                    "Database stores & lists sent/received media_history separately",
+                )
+                await db.media_history_clear()
+                check(await db.media_history_list("out") == [] and await db.media_history_list("in") == [], "media_history_clear wipes both directions")
+
+                await db.drop_history_add("dh1", "out", "pack.zip", 4096, "Relay", "done")
+                dh = await db.drop_history_list()
+                check(len(dh) == 1 and dh[0]["transport"] == "Relay", "Database stores & lists drop_history")
+                await db.drop_history_clear()
+                check(await db.drop_history_list() == [], "drop_history_clear wipes rows")
+
+                await db.t2t_pin_set("enet:BOB", "m1", "Pinned note", "Alice")
+                pin = await db.t2t_pin_get("enet:BOB")
+                check(pin is not None and pin["msg_id"] == "m1" and pin["text"] == "Pinned note", "Database sets & retrieves t2t_pins")
+                await db.t2t_pin_clear("enet:BOB")
+                check(await db.t2t_pin_get("enet:BOB") is None, "t2t_pin_clear removes pin")
+            finally:
+                await db.close()
+
+        asyncio.run(check_db())
+
+    # 3. T2T pin protocol + audio/voice metadata + E2EE
+    pin_pkt = t2t_proto.make_pin_msg("msg42", "Important", "Alice", True, acc.public_profile())
+    chunk_pkt = t2t_proto.make_file_chunk(
+        "fid1", "song.mp3", 0, "AQID", 3, False, acc.public_profile(),
+        is_audio=True, audio_title="My Song", duration=12.5, is_voice=False,
+    )
+    check(
+        pin_pkt["action"] == "pin_msg"
+        and "pin_msg" in T2TService.ENCRYPTED_ACTIONS
+        and chunk_pkt["payload"]["is_audio"] is True
+        and chunk_pkt["payload"]["audio_title"] == "My Song"
+        and chunk_pkt["payload"]["duration"] == 12.5,
+        "T2T protocol includes encrypted pin_msg and audio/voice file metadata",
+    )
+
+    # 4. Server/Field admin rules + notices
+    cfg = srv_proto.default_server_config()
+    check(
+        "welcome_message" in cfg and "antiflood_limit" in cfg
+        and "announce_text" in cfg and "announce_interval_min" in cfg,
+        "default_server_config includes welcome/antiflood/announce keys",
+    )
+    ssvc = ServerService(acc, lambda cmd: None)
+    ssvc.active["srv1"] = {"id": "srv1", "name": "Room", "is_host": True, "config": dict(cfg)}
+    ssvc.current_id = "srv1"
+    notices = ssvc.apply_admin({
+        "welcome_message": "Welcome!",
+        "antiflood_limit": 5,
+        "announce_text": "Rules reminder",
+        "announce_interval_min": 15,
+    }, server_id="srv1")
+    check(len(notices) == 4 and ssvc.active["srv1"]["config"]["antiflood_limit"] == 5, "apply_admin updates welcome/antiflood/announce with notices")
+
+    # 5. VoiceSession local mute
+    vs = VoiceSession("call1", lambda _s: None, True)
+    vs.set_remote_muted(True)
+    check(vs.remote_muted is True, "VoiceSession.set_remote_muted toggles remote_muted")
+    vs.set_remote_muted(False)
+    check(vs.remote_muted is False, "VoiceSession.set_remote_muted unmutes cleanly")
+
+    # 6. Role dots HTML & ProfileDialog field_role
+    c_dot = role_dot_html("creator")
+    m_dot = role_dot_html("moderator")
+    u_dot = role_dot_html("member")
+    check("#fbbf24" in c_dot and "#38bdf8" in m_dot and u_dot == "", "role_dot_html renders glowing dot for creator/moderator only")
+    pdlg = ProfileDialog({"nid": "NID1", "name": "ModUser", "field_role": "moderator"})
+    check(pdlg is not None, "ProfileDialog accepts field_role without error")
+    pdlg.deleteLater()
+
+    # 7. MediaHistory button label unchanged in RU & EN + < 1 GB download rule
+    old_lang = T("lang")
+    try:
+        set_lang("RU")
+        ru_lbl = T("media_history_btn")
+        set_lang("EN")
+        en_lbl = T("media_history_btn")
+        check(ru_lbl == "Media History" and en_lbl == "Media History", "Media History label stays 'Media History' in RU and EN")
+    finally:
+        set_lang("RU" if "Язык" in str(old_lang) or str(old_lang) == "RU" else "EN")
+
+    with tempfile.TemporaryDirectory() as td:
+        small = Path(td) / "ok.txt"
+        small.write_text("hi", encoding="utf-8")
+        dlg = MediaHistoryDialog(SimpleNamespace())
+        try:
+            dlg.set_rows(
+                [{"name": "ok.txt", "size": 2, "peer": "Bob", "location": "Fi.t2t", "ts": 1000, "local_path": str(small)}],
+                [{"name": "huge.bin", "size": MAX_DOWNLOAD_BYTES, "peer": "Bob", "location": "Fi.t2t", "ts": 1000, "local_path": str(small)}],
+            )
+            sent_btn = dlg.sent_table.cellWidget(0, 5)
+            recv_btn = dlg.recv_table.cellWidget(0, 5)
+            check(
+                sent_btn is not None and sent_btn.isEnabled()
+                and recv_btn is not None and not recv_btn.isEnabled(),
+                "MediaHistoryDialog enables Download for <1 GB existing files and disables >=1 GB",
+            )
+        finally:
+            dlg.deleteLater()
+
+    # 8. Compacted QSS & SettingsTab controls
+    apply_theme(app, "Modern-like", "", compacted=True)
+    check(COMPACTED_QSS.strip() in app.styleSheet(), "apply_theme(compacted=True) appends COMPACTED_QSS")
+    apply_theme(app, "Modern-like", "", compacted=False)
+    st = SettingsTab(acc, "pw")
+    try:
+        check(
+            hasattr(st, "voice_note_key")
+            and hasattr(st, "chk_show_media_history")
+            and hasattr(st, "chk_t2t_status_tabs")
+            and hasattr(st, "chk_compacted_mode"),
+            "SettingsTab exposes voice key, Media History, T2T tabs, and Compacted toggles",
+        )
+    finally:
+        st.deleteLater()
+
+
 def main() -> int:
     test_drop_code_relay_hints()
     test_relay_two_hops()
@@ -1068,6 +1233,7 @@ def main() -> int:
     test_call_detach_outbox_sort_and_no_comparisons()
     test_six_approved_140_features()
     test_four_new_140_features()
+    test_eleven_140_wave_features()
     print(f"\n{checks - failed}/{checks} checks passed")
     print("RESULT: " + ("FAIL" if failed else "PASS"))
     return 1 if failed else 0

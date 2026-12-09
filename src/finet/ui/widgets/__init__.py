@@ -52,6 +52,22 @@ def profile_href(nid: str) -> str:
     return f"{PROFILE_HREF_PREFIX}{html.escape(str(nid or ''), quote=True)}"
 
 
+def role_dot_html(role: str) -> str:
+    """Render a glowing colored role circle next to a Field member's nickname."""
+    r = str(role or "").strip().lower()
+    if r == "creator":
+        return (
+            f'<span style="color:#fbbf24; text-shadow:0 0 8px #fbbf24; font-size:13px;" '
+            f'title="{html.escape(T("fields_role_creator"))}">●</span> '
+        )
+    if r == "moderator":
+        return (
+            f'<span style="color:#38bdf8; text-shadow:0 0 8px #38bdf8; font-size:13px;" '
+            f'title="{html.escape(T("fields_role_moderator"))}">●</span> '
+        )
+    return ""
+
+
 def nick_html(name: str, color: str, font: str, snpid: str = "", *, nid: str = "") -> str:
     safe_name = html.escape(name or "?")
     safe_snpid = html.escape(snpid or "")
@@ -229,6 +245,16 @@ class ProfileDialog(QDialog):
             label = QLabel(value)
             label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
             form.addRow(T(key), label)
+
+        frole = str(profile.get("field_role") or "").strip().lower()
+        if frole in ("creator", "moderator", "member"):
+            role_key = {
+                "creator": "fields_role_creator",
+                "moderator": "fields_role_moderator",
+                "member": "fields_role_member",
+            }[frole]
+            role_lbl = QLabel(T(role_key))
+            form.addRow(T("field_role_label"), role_lbl)
 
         gender = clean_gender(profile.get("gender"))
         if gender != "none":

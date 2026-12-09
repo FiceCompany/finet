@@ -58,6 +58,10 @@ VIDEO_SUFFIXES = (".mp4", ".mov", ".avi", ".mkv", ".webm")
 
 VIDEO_DIALOG_FILTER = "Video (*.mp4 *.mov *.avi *.mkv *.webm);;All files (*)"
 
+AUDIO_SUFFIXES = (".mp3", ".wav", ".ogg", ".flac", ".m4a", ".aac", ".opus")
+
+AUDIO_DIALOG_FILTER = "Audio (*.mp3 *.wav *.ogg *.flac *.m4a *.aac *.opus);;All files (*)"
+
 _POSTER_WIDTH = 480
 
 _MIN_POSTER_WIDTH = 240
@@ -66,6 +70,36 @@ _MIN_POSTER_WIDTH = 240
 def is_video_name(name: str) -> bool:
     """True when ``name`` looks like a supported video container."""
     return Path(str(name or "")).suffix.lower() in VIDEO_SUFFIXES
+
+
+def is_audio_name(name: str) -> bool:
+    """True when ``name`` looks like a supported audio file."""
+    return Path(str(name or "")).suffix.lower() in AUDIO_SUFFIXES
+
+
+def probe_audio_duration(path: Path | str) -> float:
+    """Return audio duration in seconds (0.0 when unavailable)."""
+    p = Path(path)
+    if not p.is_file():
+        return 0.0
+    if p.suffix.lower() == ".wav":
+        try:
+            import wave
+
+            with wave.open(str(p), "rb") as wf:
+                rate = wf.getframerate() or 1
+                return max(0.0, float(wf.getnframes()) / float(rate))
+        except Exception:
+            pass
+    try:
+        import av
+
+        with av.open(str(p)) as container:
+            if container.duration:
+                return max(0.0, float(container.duration) / float(av.time_base))
+    except Exception:
+        pass
+    return 0.0
 
 
 def format_time(milliseconds: int) -> str:
@@ -473,3 +507,163 @@ def _unlink_quietly(path: Path) -> None:
         path.unlink(missing_ok=True)
     except OSError:
         pass
+
+
+class VoiceNoteRecorder:
+    """Record a 16 kHz mono WAV voice note while a button or hotkey is held."""
+
+    def __init__(self, sample_rate: int = 16000, device=None) -> None:
+        self.sample_rate = int(sample_rate)
+        self.device = device
+        self._frames: list[bytes] = []
+        self._stream = None
+        self._started_at = 0.0
+
+    def start(self) -> None:
+        import sounddevice as sd
+
+        self._frames.clear()
+        self._started_at = 0.0
+        import time as _time
+
+        def cb(indata, _frames, _time_info, _status) -> None:
+            self._frames.append(bytes(indata))
+
+        self._stream = sd.RawInputStream(
+            samplerate=self.sample_rate,
+            channels=1,
+            dtype="int16",
+            device=self.device,
+            callback=cb,
+        )
+        self._stream.start()
+        self._started_at = _time.monotonic()
+
+    def stop(self) -> tuple[Optional[Path], float]:
+        import time as _time
+        import wave
+
+        stream, self._stream = self._stream, None
+        if stream is not None:
+            try:
+                stream.stop()
+                stream.close()
+            except Exception:
+                pass
+        dur = max(0.0, _time.monotonic() - self._started_at) if self._started_at else 0.0
+        raw = b"".join(self._frames)
+        self._frames.clear()
+        if not raw or dur < 0.25:
+            return None, 0.0
+        TEMP_DIR.mkdir(parents=True, exist_ok=True)
+        out = TEMP_DIR / f"voice-{uuid.uuid4().hex[:10]}.wav"
+        with wave.open(str(out), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(self.sample_rate)
+            wf.writeframes(raw)
+        real_dur = max(dur, float(len(raw)) / float(self.sample_rate * 2))
+        return out, real_dur
+
+
+class AudioMiniPlayer(QWidget):
+    """Compact inline audio bar with title, seek slider, duration, and speed toggle."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setVisible(False)
+        self._playing = False
+        self._duration_ms = 0
+        self._speeds = (1.0, 1.5, 2.0)
+        self._speed_idx = 0
+        self._title_text = ""
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(8, 5, 8, 5)
+        lay.setSpacing(8)
+
+        self.btn_play = QPushButton(T("player_play"))
+        self.btn_play.clicked.connect(self.toggle_play)
+        self.lbl_title = QLabel("")
+        self.lbl_title.setMaximumWidth(220)
+        self.slider = QSlider(Qt.Orientation.Horizontal)
+        self.slider.setRange(0, 0)
+        self.lbl_time = QLabel("0:00 / 0:00")
+        self.btn_speed = QPushButton("1x")
+        self.btn_speed.clicked.connect(self._cycle_speed)
+        self.btn_close = QPushButton("✕")
+        self.btn_close.setFixedWidth(26)
+        self.btn_close.clicked.connect(self.stop_and_hide)
+
+        lay.addWidget(self.btn_play)
+        lay.addWidget(self.lbl_title)
+        lay.addWidget(self.slider, 1)
+        lay.addWidget(self.lbl_time)
+        lay.addWidget(self.btn_speed)
+        lay.addWidget(self.btn_close)
+
+        if MULTIMEDIA_AVAILABLE:
+            self.audio_out = QAudioOutput(self)
+            self.audio_out.setVolume(0.9)
+            self.player = QMediaPlayer(self)
+            self.player.setAudioOutput(self.audio_out)
+            self.player.positionChanged.connect(self._on_pos)
+            self.player.durationChanged.connect(self._on_dur)
+            self.player.playbackStateChanged.connect(self._on_state)
+            self.slider.sliderMoved.connect(self.player.setPosition)
+        else:
+            self.audio_out = None
+            self.player = None
+
+    def play_file(self, path: Path | str, title: str = "", duration_sec: float = 0.0) -> None:
+        p = Path(path)
+        self._title_text = str(title or p.name or "")
+        self.lbl_title.setText(self._title_text)
+        if duration_sec and duration_sec > 0:
+            self._duration_ms = int(duration_sec * 1000)
+            self.lbl_time.setText(f"0:00 / {format_time(self._duration_ms)}")
+        self.setVisible(True)
+        if self.player is not None and p.is_file():
+            self.player.stop()
+            self.player.setSource(QUrl.fromLocalFile(str(p.resolve())))
+            self.player.setPlaybackRate(self._speeds[self._speed_idx])
+            self.player.play()
+
+    def toggle_play(self) -> None:
+        if self.player is None:
+            return
+        if self._playing:
+            self.player.pause()
+        else:
+            self.player.play()
+
+    def _cycle_speed(self) -> None:
+        self._speed_idx = (self._speed_idx + 1) % len(self._speeds)
+        spd = self._speeds[self._speed_idx]
+        self.btn_speed.setText(f"{spd:g}x")
+        if self.player is not None:
+            self.player.setPlaybackRate(spd)
+
+    def _on_pos(self, pos: int) -> None:
+        if not self.slider.isSliderDown():
+            self.slider.setValue(int(pos))
+        self.lbl_time.setText(f"{format_time(pos)} / {format_time(self._duration_ms)}")
+
+    def _on_dur(self, dur: int) -> None:
+        self._duration_ms = max(0, int(dur))
+        self.slider.setRange(0, self._duration_ms)
+        pos = self.player.position() if self.player else 0
+        self.lbl_time.setText(f"{format_time(pos)} / {format_time(self._duration_ms)}")
+
+    def _on_state(self, state) -> None:
+        self._playing = state == QMediaPlayer.PlaybackState.PlayingState
+        self.btn_play.setText(T("player_pause") if self._playing else T("player_play"))
+
+    def stop_and_hide(self) -> None:
+        if self.player is not None:
+            self.player.stop()
+            self.player.setSource(QUrl())
+        self.setVisible(False)
+
+    def retranslate(self) -> None:
+        self.btn_play.setText(T("player_pause") if self._playing else T("player_play"))

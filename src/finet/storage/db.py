@@ -128,6 +128,38 @@ CREATE TABLE IF NOT EXISTS outbox (
     attempts INTEGER DEFAULT 0,
     next_try_ts REAL DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS media_history (
+    id TEXT PRIMARY KEY,
+    direction TEXT NOT NULL DEFAULT 'in',
+    name TEXT DEFAULT '',
+    size INTEGER DEFAULT 0,
+    peer TEXT DEFAULT '',
+    location TEXT DEFAULT '',
+    local_path TEXT DEFAULT '',
+    kind TEXT DEFAULT 'file',
+    ts REAL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS drop_history (
+    id TEXT PRIMARY KEY,
+    direction TEXT NOT NULL DEFAULT 'in',
+    name TEXT DEFAULT '',
+    size INTEGER DEFAULT 0,
+    transport TEXT DEFAULT '',
+    status TEXT DEFAULT 'done',
+    local_path TEXT DEFAULT '',
+    peer TEXT DEFAULT '',
+    ts REAL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS t2t_pins (
+    contact_id TEXT PRIMARY KEY,
+    msg_id TEXT DEFAULT '',
+    text TEXT DEFAULT '',
+    sender_name TEXT DEFAULT '',
+    ts REAL DEFAULT 0
+);
 """
 
 SCHEMA_COLUMNS: Dict[str, Dict[str, str]] = {
@@ -204,6 +236,35 @@ SCHEMA_COLUMNS: Dict[str, Dict[str, str]] = {
         "attempts": "INTEGER DEFAULT 0",
         "next_try_ts": "REAL DEFAULT 0",
     },
+    "media_history": {
+        "id": "TEXT",
+        "direction": "TEXT NOT NULL DEFAULT 'in'",
+        "name": "TEXT DEFAULT ''",
+        "size": "INTEGER DEFAULT 0",
+        "peer": "TEXT DEFAULT ''",
+        "location": "TEXT DEFAULT ''",
+        "local_path": "TEXT DEFAULT ''",
+        "kind": "TEXT DEFAULT 'file'",
+        "ts": "REAL DEFAULT 0",
+    },
+    "drop_history": {
+        "id": "TEXT",
+        "direction": "TEXT NOT NULL DEFAULT 'in'",
+        "name": "TEXT DEFAULT ''",
+        "size": "INTEGER DEFAULT 0",
+        "transport": "TEXT DEFAULT ''",
+        "status": "TEXT DEFAULT 'done'",
+        "local_path": "TEXT DEFAULT ''",
+        "peer": "TEXT DEFAULT ''",
+        "ts": "REAL DEFAULT 0",
+    },
+    "t2t_pins": {
+        "contact_id": "TEXT",
+        "msg_id": "TEXT DEFAULT ''",
+        "text": "TEXT DEFAULT ''",
+        "sender_name": "TEXT DEFAULT ''",
+        "ts": "REAL DEFAULT 0",
+    },
 }
 
 _CONFLICT_KEYS: Dict[str, str] = {
@@ -214,6 +275,9 @@ _CONFLICT_KEYS: Dict[str, str] = {
     "boards": "id",
     "chat_state": "chat_id",
     "outbox": "id",
+    "media_history": "id",
+    "drop_history": "id",
+    "t2t_pins": "contact_id",
 }
 
 SCHEMA_INDEX_STATEMENTS = (
@@ -1194,3 +1258,144 @@ class Database:
         for r in rows:
             r["ops"] = json.loads(r.get("ops_json") or "[]")
         return rows
+
+    # ── media & drop history + pinned messages ──────────────────────────────
+    async def media_history_add(
+        self,
+        entry_id: str,
+        direction: str,
+        name: str,
+        size: int,
+        peer: str = "",
+        location: str = "",
+        local_path: str = "",
+        kind: str = "file",
+        ts: Optional[float] = None,
+    ) -> None:
+        if not entry_id:
+            return
+        await self.db.execute(
+            """
+            INSERT INTO media_history (id, direction, name, size, peer, location, local_path, kind, ts)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                local_path=CASE WHEN excluded.local_path!='' THEN excluded.local_path ELSE media_history.local_path END,
+                size=CASE WHEN excluded.size>0 THEN excluded.size ELSE media_history.size END,
+                ts=excluded.ts
+            """,
+            (
+                str(entry_id),
+                "out" if direction == "out" else "in",
+                str(name or ""),
+                max(0, int(size or 0)),
+                str(peer or ""),
+                str(location or ""),
+                str(local_path or ""),
+                str(kind or "file"),
+                float(ts or time.time()),
+            ),
+        )
+        await self.db.commit()
+
+    async def media_history_list(self, direction: str = "", limit: int = 500) -> List[Dict[str, Any]]:
+        if direction in ("in", "out"):
+            cur = await self.db.execute(
+                "SELECT * FROM media_history WHERE direction=? ORDER BY ts DESC LIMIT ?",
+                (direction, max(1, int(limit))),
+            )
+        else:
+            cur = await self.db.execute(
+                "SELECT * FROM media_history ORDER BY ts DESC LIMIT ?",
+                (max(1, int(limit)),),
+            )
+        return [dict(r) for r in await cur.fetchall()]
+
+    async def media_history_clear(self) -> None:
+        await self.db.execute("DELETE FROM media_history")
+        await self.db.commit()
+
+    async def drop_history_add(
+        self,
+        entry_id: str,
+        direction: str,
+        name: str,
+        size: int,
+        transport: str = "",
+        status: str = "done",
+        local_path: str = "",
+        peer: str = "",
+        ts: Optional[float] = None,
+    ) -> None:
+        if not entry_id:
+            return
+        await self.db.execute(
+            """
+            INSERT INTO drop_history (id, direction, name, size, transport, status, local_path, peer, ts)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                status=excluded.status,
+                transport=CASE WHEN excluded.transport!='' THEN excluded.transport ELSE drop_history.transport END,
+                local_path=CASE WHEN excluded.local_path!='' THEN excluded.local_path ELSE drop_history.local_path END,
+                ts=excluded.ts
+            """,
+            (
+                str(entry_id),
+                "out" if direction == "out" else "in",
+                str(name or ""),
+                max(0, int(size or 0)),
+                str(transport or ""),
+                str(status or "done"),
+                str(local_path or ""),
+                str(peer or ""),
+                float(ts or time.time()),
+            ),
+        )
+        await self.db.commit()
+
+    async def drop_history_list(self, limit: int = 300) -> List[Dict[str, Any]]:
+        cur = await self.db.execute(
+            "SELECT * FROM drop_history ORDER BY ts DESC LIMIT ?",
+            (max(1, int(limit)),),
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+    async def drop_history_clear(self) -> None:
+        await self.db.execute("DELETE FROM drop_history")
+        await self.db.commit()
+
+    async def t2t_pin_set(
+        self,
+        contact_id: str,
+        msg_id: str,
+        text: str,
+        sender_name: str = "",
+        ts: Optional[float] = None,
+    ) -> None:
+        if not contact_id or not msg_id:
+            return
+        await self.db.execute(
+            """
+            INSERT INTO t2t_pins (contact_id, msg_id, text, sender_name, ts)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(contact_id) DO UPDATE SET
+                msg_id=excluded.msg_id,
+                text=excluded.text,
+                sender_name=excluded.sender_name,
+                ts=excluded.ts
+            """,
+            (str(contact_id), str(msg_id), self._seal(str(text or ""), _BODY_AAD), str(sender_name or ""), float(ts or time.time())),
+        )
+        await self.db.commit()
+
+    async def t2t_pin_clear(self, contact_id: str) -> None:
+        await self.db.execute("DELETE FROM t2t_pins WHERE contact_id=?", (str(contact_id),))
+        await self.db.commit()
+
+    async def t2t_pin_get(self, contact_id: str) -> Optional[Dict[str, Any]]:
+        cur = await self.db.execute("SELECT * FROM t2t_pins WHERE contact_id=?", (str(contact_id),))
+        row = await cur.fetchone()
+        if row is None:
+            return None
+        d = dict(row)
+        d["text"] = self._open(d.get("text"), _BODY_AAD)
+        return d

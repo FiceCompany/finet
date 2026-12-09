@@ -41,6 +41,10 @@ def make_file_chunk(
     is_photo: bool,
     sender_profile: Dict[str, Any],
     is_video: bool = False,
+    is_audio: bool = False,
+    audio_title: str = "",
+    duration: float = 0.0,
+    is_voice: bool = False,
 ) -> Dict[str, Any]:
     payload: Dict[str, Any] = {
         "file_id": file_id,
@@ -54,6 +58,14 @@ def make_file_chunk(
     }
     if is_video:
         payload["is_video"] = True
+    if is_audio:
+        payload["is_audio"] = True
+    if audio_title:
+        payload["audio_title"] = str(audio_title)[:120]
+    if duration and duration > 0:
+        payload["duration"] = float(duration)
+    if is_voice:
+        payload["is_voice"] = True
     return {
         "action": "file_chunk",
         "protocol": "/finet/t2t/1.0.0",
@@ -126,4 +138,27 @@ def make_call_signal(
         "action": kind,
         "protocol": "/finet/t2t/1.0.0",
         "payload": payload,
+    }
+
+
+def make_pin_msg(
+    msg_id: str,
+    text: str,
+    sender_name: str,
+    pinned: bool,
+    sender_profile: Dict[str, Any],
+    transport: str = "enet",
+) -> Dict[str, Any]:
+    return {
+        "action": "pin_msg",
+        "protocol": "/finet/t2t/1.0.0",
+        "payload": {
+            "msg_id": str(msg_id or ""),
+            "text": str(text or "")[:300],
+            "sender_name": str(sender_name or ""),
+            "pinned": bool(pinned),
+            "sender": sender_profile,
+            "transport": transport,
+            "ts": time.time(),
+        },
     }

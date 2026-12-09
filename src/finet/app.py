@@ -182,6 +182,7 @@ def main() -> int:
                         account.theme,
                         getattr(account, "interface_font", ""),
                         custom_theme=getattr(account, "custom_theme", None),
+                        compacted=bool(getattr(account, "compacted_mode", False)),
                     )
                     from finet.ui.app_icon import apply_app_icon
 

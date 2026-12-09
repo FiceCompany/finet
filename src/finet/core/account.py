@@ -187,6 +187,10 @@ class Account:
     minimize_to_tray: bool = True
     turn_servers: List[str] = field(default_factory=list)
     custom_theme: Optional[Dict[str, Any]] = None
+    voice_note_key: str = "V"
+    show_media_history: bool = True
+    t2t_status_tabs: bool = True
+    compacted_mode: bool = False
     network_setup_done: bool = False
     nat_enabled: bool = True
     relay_enabled: bool = True
@@ -257,6 +261,10 @@ class Account:
         filtered.setdefault("devices", [])
         filtered.setdefault("turn_servers", [])
         filtered.setdefault("custom_theme", None)
+        filtered.setdefault("voice_note_key", "V")
+        filtered.setdefault("show_media_history", True)
+        filtered.setdefault("t2t_status_tabs", True)
+        filtered.setdefault("compacted_mode", False)
         return cls(**filtered)
 
 
@@ -738,6 +746,10 @@ def update_mutable_profile(
     minimize_to_tray: Optional[bool] = None,
     turn_servers: Optional[List[str]] = None,
     custom_theme: Any = _UNSET,
+    voice_note_key: Optional[str] = None,
+    show_media_history: Optional[bool] = None,
+    t2t_status_tabs: Optional[bool] = None,
+    compacted_mode: Optional[bool] = None,
     network_setup_done: Optional[bool] = None,
     input_device: Any = _UNSET,
     output_device: Any = _UNSET,
@@ -830,6 +842,15 @@ def update_mutable_profile(
         account.turn_servers = [str(s).strip() for s in turn_servers if str(s).strip()]
     if custom_theme is not _UNSET:
         account.custom_theme = dict(custom_theme) if isinstance(custom_theme, dict) else None
+    if voice_note_key is not None:
+        cleaned_key = str(voice_note_key or "V").strip().upper()[:12] or "V"
+        account.voice_note_key = cleaned_key
+    if show_media_history is not None:
+        account.show_media_history = bool(show_media_history)
+    if t2t_status_tabs is not None:
+        account.t2t_status_tabs = bool(t2t_status_tabs)
+    if compacted_mode is not None:
+        account.compacted_mode = bool(compacted_mode)
     if network_setup_done is not None:
         account.network_setup_done = bool(network_setup_done)
     if input_device is not _UNSET:

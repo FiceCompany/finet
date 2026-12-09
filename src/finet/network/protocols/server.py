@@ -443,6 +443,10 @@ def default_server_config(field: bool = False) -> Dict[str, Any]:
         "guests_see_fms": True,
         "actions_enabled": True,
         "actions_admin_only": False,
+        "welcome_message": "",
+        "antiflood_limit": 0,
+        "announce_text": "",
+        "announce_interval_min": 0,
     }
     return config
 

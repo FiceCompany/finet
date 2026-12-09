@@ -2392,6 +2392,10 @@ class FinetNode:
                         await self.ensure_relay()
                 except Exception:
                     logger.debug("relay upkeep failed", exc_info=True)
+                try:
+                    await self._tick_room_announcements()
+                except Exception:
+                    logger.debug("room announce tick failed", exc_info=True)
                 pkt = {
                     "action": "hello",
                     "protocol": "finet/control",
@@ -4110,6 +4114,11 @@ class FinetNode:
                 else:
                     notice = {"key": "notice_member_joined", "args": {"name": name}}
                 await self._announce_room(server_id, notice)
+                welcome = str(cfg.get("welcome_message") or "").strip()
+                if welcome:
+                    wpkt = srv_proto.system_message(welcome)
+                    wpkt["payload"]["server_id"] = server_id
+                    await conn.send(self._seal_server_packet(server_id, wpkt))
             return
 
         if action in ("msg", "file", "admin", "board_op", "voice", "signal", "file_chunk", "channel", "field_sync_req") and server_id in self.hosted_servers:
@@ -4126,6 +4135,19 @@ class FinetNode:
                 creator_nid = str(((srv.get("field") or {}).get("creator") or {}).get("nid") or "")
                 if not creator_nid or profile.get("nid") != creator_nid:
                     logger.warning("Rejected a channel request on server %s", server_id)
+                    return True
+                if payload.get("op") == "config":
+                    upd = payload.get("updates") or {}
+                    if not isinstance(upd, dict) or not self._apply_creator_config(cfg, upd):
+                        return True
+                    srv["config"] = cfg
+                    admin_pkt = srv_proto.make_server_packet(
+                        "admin",
+                        {"server_id": server_id, "config": cfg, "name": srv.get("name")},
+                    )
+                    await self.relay_server(server_id, admin_pkt)
+                    if self.on_packet:
+                        self.on_packet(self.peer_id, admin_pkt)
                     return True
                 changed, notice = srv_proto.apply_channel_op(
                     cfg,
@@ -4215,6 +4237,15 @@ class FinetNode:
                 is_creator = bool(srv.get("field")) and bool(creator_nid) and creator_nid == str(profile.get("nid") or "")
                 if cfg.get("chat_mode") == "staff_only" and not is_mod and not is_creator:
                     return True
+                flood_cap = int(cfg.get("antiflood_limit", 0) or 0)
+                if flood_cap > 0 and not is_mod and not is_creator:
+                    uid = str(profile.get("nid") or conn.peer_id)
+                    bucket = srv.setdefault("_flood_ts", {}).setdefault(uid, [])
+                    now_f = time.monotonic()
+                    bucket[:] = [t for t in bucket if now_f - t <= 10.0]
+                    if len(bucket) >= flood_cap:
+                        return True
+                    bucket.append(now_f)
             if action == "voice":
                 if not cfg.get("voice_enabled", True) or payload.get("nid") != profile.get("nid"):
                     return True
@@ -4985,6 +5016,61 @@ class FinetNode:
         pkt = srv_proto.system_message(notice=notice)
         pkt["payload"]["server_id"] = server_id
         await self.relay_server(server_id, pkt)
+
+    @staticmethod
+    def _apply_creator_config(cfg: Dict[str, Any], updates: Dict[str, Any]) -> bool:
+        changed = False
+        for bkey in (
+            "files_enabled", "photos_enabled", "videos_enabled", "gifs_enabled",
+            "voice_enabled", "screen_share_enabled", "boards_enabled",
+            "boards_admin_only", "actions_enabled", "actions_admin_only",
+        ):
+            if bkey in updates:
+                cfg[bkey] = bool(updates[bkey])
+                changed = True
+        if "chat_mode" in updates and updates["chat_mode"] in ("all", "staff_only"):
+            cfg["chat_mode"] = updates["chat_mode"]
+            changed = True
+        if "welcome_message" in updates:
+            cfg["welcome_message"] = str(updates.get("welcome_message") or "").strip()[:300]
+            changed = True
+        if "antiflood_limit" in updates:
+            try:
+                cfg["antiflood_limit"] = max(0, min(60, int(updates["antiflood_limit"] or 0)))
+            except (TypeError, ValueError):
+                cfg["antiflood_limit"] = 0
+            changed = True
+        if "announce_text" in updates:
+            cfg["announce_text"] = str(updates.get("announce_text") or "").strip()[:300]
+            changed = True
+        if "announce_interval_min" in updates:
+            try:
+                cfg["announce_interval_min"] = max(0, min(1440, int(updates["announce_interval_min"] or 0)))
+            except (TypeError, ValueError):
+                cfg["announce_interval_min"] = 0
+            changed = True
+        return changed
+
+    async def _tick_room_announcements(self) -> None:
+        now = time.monotonic()
+        for sid, srv in list(self.hosted_servers.items()):
+            cfg = srv.get("config") or {}
+            text = str(cfg.get("announce_text") or "").strip()
+            try:
+                interval_min = int(cfg.get("announce_interval_min") or 0)
+            except (TypeError, ValueError):
+                interval_min = 0
+            if not text or interval_min <= 0:
+                continue
+            last = float(srv.get("_last_announce_ts") or 0.0)
+            if now - last < interval_min * 60:
+                continue
+            srv["_last_announce_ts"] = now
+            pkt = srv_proto.system_message(text)
+            pkt["payload"]["server_id"] = sid
+            await self.relay_server(sid, pkt)
+            if self.on_packet:
+                self.on_packet(self.peer_id, pkt)
 
     def _on_bayevery_envelope(self, envelope: Dict[str, Any]) -> None:
         if self.on_packet:

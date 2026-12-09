@@ -505,6 +505,7 @@ class VoiceSession:
         self.remote_audio_track = None
         self.muted = False
         self.deafened = False
+        self.remote_muted = False
         self._on_flags = on_flags
         self.volume = 1.0
         self.local_audio_track: Optional[MicrophoneAudioTrack] = None
@@ -712,7 +713,7 @@ class VoiceSession:
         try:
             while not self._closed:
                 frame = await track.recv()
-                if self.deafened:
+                if self.deafened or self.remote_muted:
                     continue
                 arr, sample_rate, channels = _frame_to_pcm(frame)
                 if arr is None:
@@ -841,6 +842,10 @@ class VoiceSession:
 
     def set_volume(self, volume: float) -> None:
         self.volume = max(0.0, min(2.0, volume))
+
+    def set_remote_muted(self, muted: bool) -> None:
+        """Locally mute or unmute playback of this peer's incoming audio."""
+        self.remote_muted = bool(muted)
 
     async def collect_stats(self) -> Dict[str, Any]:
         """Sample live WebRTC route (P2P/Relay), RTT (ms), and packet loss (%)."""
