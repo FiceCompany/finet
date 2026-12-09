@@ -37,8 +37,6 @@ def account_tokens(account) -> list[str]:
         return [mode]
     active = getattr(account, "active_networks", None)
     if active is None:
-        # Legacy account: the old union, with optional methods counted only
-        # when they are actually configured.
         scopes = {TRANSPORT_DHT, TRANSPORT_CONNECTIONS}
         if getattr(account, "bootstrap_peers", None):
             scopes.add(TRANSPORT_BOOTSTRAP)

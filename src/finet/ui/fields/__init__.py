@@ -44,9 +44,6 @@ logger = logging.getLogger("finet.fields_ui")
 
 AVATAR_PX = 48
 
-#: The directory speaks the same Discord charcoal as the chat and room lists;
-#: the creator keeps a green chip and the caretaker an amber one, so the owner
-#: and the steward looking after the room are never mistaken for each other.
 FIELD_TEAL = dsstyle.DS_ACCENT
 FIELD_GREEN = dsstyle.DS_GREEN
 FIELD_AMBER = "#f0b232"
@@ -121,8 +118,6 @@ def _remaining_text(seconds: float) -> str:
     return T("fields_remaining_m", minutes=minutes)
 
 
-#: Uploaded avatars are centre-cropped to a small square.  128 px is enough
-#: for the list and the room header, and keeps the signed record tiny.
 STORE_PX = 128
 
 
@@ -149,7 +144,6 @@ def field_pixmap(data_b64: str, name: str = "", size: int = AVATAR_PX) -> QPixma
     if not image.isNull():
         return QPixmap.fromImage(_center_square(image, size))
     pixmap = QPixmap(size, size)
-    # Flat, quiet tile: the list is a directory, not a gallery.
     shade = QColor(dsstyle.DS_ROW)
     pixmap.fill(shade)
     painter = QPainter(pixmap)
@@ -172,9 +166,6 @@ def _encode_square(path: str, size: int = STORE_PX) -> str:
     if image.isNull():
         return ""
     square = _center_square(image, size)
-    # The QByteArray must outlive its QBuffer: passing a temporary leaves Qt
-    # writing through a pointer Python already freed, which crashes the whole
-    # process the moment a field avatar is picked.
     store = QByteArray()
     buffer = QBuffer(store)
     buffer.open(QIODevice.OpenModeFlag.WriteOnly)
@@ -182,7 +173,6 @@ def _encode_square(path: str, size: int = STORE_PX) -> str:
         return ""
     encoded = base64.b64encode(bytes(store)).decode("ascii")
     if len(encoded) > field_proto.MAX_AVATAR_CHARS:
-        # Re-encode harder rather than reject a perfectly good picture.
         store = QByteArray()
         buffer = QBuffer(store)
         buffer.open(QIODevice.OpenModeFlag.WriteOnly)
@@ -202,8 +192,6 @@ class FieldsView(QWidget):
         self._avatar_b64 = ""
         self._rows: List[Dict[str, Any]] = []
         self._roles: Dict[str, Dict[str, Any]] = {}
-        #: Joined fields are also listed from local state, so a room stays in
-        #: the tab while the network is still converging.
         try:
             network.fields_changed.connect(self.on_fields)
             network.field_roles_changed.connect(self.on_roles)
@@ -243,9 +231,6 @@ class FieldsView(QWidget):
         cooldown_row.addWidget(self.cooldown_bar, 1)
         cooldown_row.addWidget(self.cooldown_label)
         root.addLayout(cooldown_row)
-        #: Local monotonic deadline the meter ticks toward, so the countdown
-        #: never re-queries the network clock once a second.  ``None`` means no
-        #: active cooldown; ``_cd_unknown`` means time could not be established.
         self._cd_deadline: Optional[float] = None
         self._cd_unknown = False
         self._cd_timer = QTimer(self)
@@ -253,8 +238,6 @@ class FieldsView(QWidget):
         self._cd_timer.timeout.connect(self._tick_cooldown)
         self._query_cooldown()
 
-        #: Who hosts a Field changes as people come and go, so the role chips
-        #: and counters are re-read every two seconds like the rest of Fi.Net.
         self._render_sig: Optional[tuple] = None
         self._poll_timer = QTimer(self)
         self._poll_timer.setInterval(2000)
@@ -292,8 +275,6 @@ class FieldsView(QWidget):
         self.list.currentItemChanged.connect(lambda *_a: self._update_buttons())
         root.addWidget(self.list, 1)
         self._update_buttons()
-        # The network thread pushes listings on its own; this only fills the
-        # tab if that thread is not up yet (restored rooms before `ready`).
         QTimer.singleShot(0, lambda: self.svc.refresh(force=False))
 
     # ── data ────────────────────────────────────────────────────────────────
@@ -319,8 +300,6 @@ class FieldsView(QWidget):
     def _merged_rows(self) -> List[Dict[str, Any]]:
         rows = [dict(r) for r in self._rows]
         known = {str(r.get("field_id") or "") for r in rows}
-        # A joined field that the DHT has not gossiped back yet still belongs
-        # in the list: the user is in it, and hiding it looks like data loss.
         for field_id, server in (self.svc.servers.active or {}).items():
             if not server.get("field") or field_id in known:
                 continue
@@ -343,8 +322,6 @@ class FieldsView(QWidget):
                     "caretaker": {"caretaker_name": str(meta.get("caretaker_name") or "")},
                 }
             )
-        # Overlay the latest live election/role verdict so caretaker changes
-        # show up as soon as `field_roles_changed` arrives.
         for row in rows:
             fid = str(row.get("field_id") or "")
             r_info = self._roles.get(fid)
@@ -619,8 +596,6 @@ class FieldsView(QWidget):
             )
             if not ok:
                 return
-        # The listing carries live endpoints so the first join can dial the
-        # caretaker right away instead of waiting for another gossip round.
         try:
             server = self.svc.join_field(rec, password)
         except DuplicateServerError:

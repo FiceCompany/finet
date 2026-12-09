@@ -38,8 +38,6 @@ from finet.network.relay import PROTOCOL_RELAY, RelayPeer
 
 logger = logging.getLogger("finet.drop")
 
-#: A folder is zipped into a temporary archive, so a share has to be cleaned up
-#: everywhere that a drop can end.
 _RESERVED_NAMES = {
     "CON", "PRN", "AUX", "NUL",
     *(f"COM{i}" for i in range(1, 10)),
@@ -47,23 +45,12 @@ _RESERVED_NAMES = {
 }
 _INVALID_NAME_CHARS = '<>:"|?*'
 
-#: Unpacking is the one place a small archive can fill the disk.  A folder
-#: drop is a normal ZIP, so its declared content is bounded by a generous
-#: ratio to the archive itself (a text tree compresses maybe 10:1, never
-#: 200:1) and by an absolute floor for the rare incompressible case.
 _ZIP_MAX_ENTRIES = 50_000
 _ZIP_MAX_RATIO = 200
 _ZIP_MIN_BUDGET = 8 * 1024 ** 3
-#: A reception with no progress for this long is a dead session, not a paused
-#: download: the sender's offer expires in ten minutes, so six hours is well
-#: past any recoverable state.
 _STALE_RECEIVE = 6 * 3600
 
-#: A drop can be shared and received by the same instance — someone testing the
-#: feature alone, or moving a file between two folders on one machine.  Dialling
-#: our own address is rejected by the handshake (a peer may not be ourselves), so
-#: such a drop is handed over in process through these two loopback peer ids
-#: instead of a socket.  They never appear on the wire.
+# A drop can be shared and received by the same instance — someone testing the feature alone, or moving a fil...
 _LOCAL_SENDER = "finet-drop:local-sender"
 _LOCAL_RECEIVER = "finet-drop:local-receiver"
 
@@ -164,10 +151,6 @@ def _extract_zip(zip_path: Path, dest: Path, folder: str) -> Path:
                     raise ValueError("drop_too_big")
             except OSError:
                 pass
-            # Our archives carry the folder itself as the top entry, and the
-            # destination root already has that name; stripping it avoids
-            # ``dest/project/project/...``.  Comparing the *sanitised* top name
-            # covers long names that were truncated when the root was made.
             tops = {parts[0] for _info, parts, _size in entries}
             raw_top = _safe_name(
                 str(folder or "").replace("\\", "/").split("/")[-1], ""
@@ -229,18 +212,10 @@ def _default_route_host() -> str:
 
 
 class DropManager:
-    #: A dial to one of the addresses in the code.  Short on purpose: several
-    #: addresses are tried at once, and a wrong one fails to connect instead
-    #: of holding the receive screen for eight seconds each.
     CONNECT_TIMEOUT = 5.0
-    #: How long the receiver waits for the sender's metadata packet.
     META_TIMEOUT = 20.0
-    #: How long it waits for the sender to confirm the hash.
     CONFIRM_TIMEOUT = 30.0
-    #: Housekeeping cadence.
     EXPIRE_TICK = 15.0
-    #: A generous ceiling on concurrent invitations, so a scripted client
-    #: cannot fill the process with active drops.
     MAX_OFFERS = 16
 
     def __init__(
@@ -258,17 +233,13 @@ class DropManager:
         self._on_progress = on_progress
         self._on_done = on_done
         self._on_error = on_error
-        #: drop id -> outgoing offer (sender side).
         self.outgoing: Dict[str, Dict[str, Any]] = {}
-        #: drop id -> active reception (receiver side).
         self.incoming: Dict[str, Dict[str, Any]] = {}
         self._tasks: set[asyncio.Task] = set()
         self._expiry_task: Optional[asyncio.Task] = None
         self._out_locks: Dict[str, asyncio.Lock] = {}
         self._web: Optional[webshare.WebShare] = None
         self._shared_info: Dict[str, Dict[str, Any]] = {}
-        #: One background thread offers the firewall prompt for a whole run
-        #: of the manager; a second share while it works reuses it.
         self._fw_lock = threading.Lock()
         self._fw_thread: Optional[threading.Thread] = None
         self._fw_starts = 0
@@ -322,9 +293,6 @@ class DropManager:
             else:
                 _apply_fw()
         finally:
-            # Leaving the finished thread in the latch meant the automatic
-            # prompt ran once per process: every later share, and every retry
-            # after a crashed worker, silently skipped it.
             with self._fw_lock:
                 if self._fw_thread is threading.current_thread():
                     self._fw_thread = None
@@ -334,13 +302,8 @@ class DropManager:
         with self._fw_lock:
             thread, self._fw_thread = self._fw_thread, None
         if thread is not None:
-            # The prompt belongs to this run of the share; leaving a dropped
-            # thread would let an old UAC pop up after everything is closed.
             thread.join(timeout=1.0)
         if self._web is not None:
-            # WebShare.stop waits for the HTTP server thread and a router
-            # unmap; joining that on the event loop froze the whole mesh for
-            # the duration of the shutdown.
             try:
                 await asyncio.to_thread(self._web.stop)
             except Exception:  # noqa: BLE001 - closing is best-effort
@@ -368,8 +331,6 @@ class DropManager:
         try:
             self._track(asyncio.create_task(coro))
         except RuntimeError:
-            # No loop means the coroutine will never run; close it so Python
-            # does not warn about an un-awaited coroutine and leak its frame.
             close = getattr(coro, "close", None)
             if close is not None:
                 close()
@@ -623,8 +584,6 @@ class DropManager:
         if own_server:
             add_addr_str(own_server)
 
-        # Put publicly routable relay addresses before private/loopback ones,
-        # while still keeping loopback/LAN hints for local relay tests.
         ranked = sorted(
             raw_addrs,
             key=lambda pair: (0 if self._endpoint_rank(list(pair)) == 2 else 1, self._endpoint_rank(list(pair))),
@@ -729,10 +688,6 @@ class DropManager:
         except Exception:
             logger.debug("drop: web share unavailable", exc_info=True)
         offer["web_port"] = int(getattr(self._web, "web_port", 0) or 0) if self._web else 0
-        # Built *after* the web publish so the code can carry the one-time web
-        # token, the pinned TLS fingerprint, the payload hash and our active
-        # relay hint: a receiver then verifies the channel and reaches us even
-        # across symmetric NATs.
         code = self._rebuild_offer_code(offer)
         wan_url = ""
         if url and self._web is not None:
@@ -749,8 +704,6 @@ class DropManager:
         info = {
             "drop_id": drop_id,
             "code": code,
-            # Kept for callers that still read ``link``; the UI shows the bare
-            # code because no operating system opens ``finet:`` URLs.
             "link": drop_proto.make_link(code),
             "url": url,
             "name": name,
@@ -759,34 +712,17 @@ class DropManager:
             "expires": expires,
             "hosts": len(hosts),
             "wan_url": wan_url,
-            # True once mapped, None while the router has not answered yet,
-            # False when it refused or no gateway speaks UPnP/NAT-PMP.
             "wan_ok": True if wan_url else None,
-            # Windows blocks inbound connections to an unauthorised port, which
-            # is the difference between "opens on this PC" and "opens on the
-            # phone".  The UI shows a button when this is False.
             "fw_ok": bool(getattr(self._web, "firewall_ok", False)) if url else False,
-            # The advertised address answered our own request.  False means the
-            # link points somewhere the share is not, and no firewall work will
-            # fix that.
             "local_ok": bool(getattr(self._web, "address_ok", True)) if url else False,
-            # The share's TLS certificate fingerprint, so the app can show what
-            # the phone's warning page should say before anyone clicks through.
+            # The share's TLS certificate fingerprint, so the app can show what the phone's warning page should say befor...
             "cert_fp": str(getattr(self._web, "cert_fp", "") or "") if url else "",
         }
         self._shared_info[drop_id] = info
         self._emit_shared(info)
         if url:
-            # The advertised LAN address must answer, or the QR points at an
-            # interface the share is not on.  Probe off the event loop: the
-            # check has its own network timeout and used to stall every
-            # transfer for up to 1.5 s inside ``publish``.
             self._spawn(self._probe_web_address(drop_id, url))
         if url and not info["fw_ok"]:
-            # The one elevated prompt that makes the link open on *other*
-            # devices — offered here, once, rather than hoped for behind a
-            # button.  It runs in a thread: a netsh call with elevation takes
-            # seconds to a minute, and the network thread must not wait.
             self._auto_firewall()
         is_reachable = getattr(self.node, "is_reachable", None)
         if not relay_nid and callable(is_reachable) and not is_reachable():
@@ -839,8 +775,6 @@ class DropManager:
         except Exception:
             pairs = []
         if not pairs:
-            # A node without the newer helper still advertises its IPs; keep
-            # working, but never turn a UDP mapping into a TCP dial.
             try:
                 pairs = [
                     pair for pair in self.node._own_endpoints()
@@ -850,15 +784,8 @@ class DropManager:
                 pairs = []
         ranked = sorted(
             (pair for pair in pairs if len(pair) >= 2),
-            # Equal address ranks (several 192.168.* interfaces at once) are
-            # broken by *reachability*: a phone on the real Wi-Fi card must not
-            # be sent to a VMware host-only switch just because the virtual
-            # adapter enumerated first.
             key=lambda pair: (self._endpoint_rank(pair), netif.rank_of(str(pair[0] or ""))),
         )
-        # The forwarded public endpoint is the only entry a receiver on another
-        # network can dial, so it must not be the one the host cap throws away:
-        # it is placed right after the LAN block, before IPv6 and loopback.
         public = self._public_endpoint()
         if public is not None:
             ranked = [pair for pair in ranked if tuple(pair[:2]) != public]
@@ -934,12 +861,6 @@ class DropManager:
                 sub = 2
             else:
                 sub = 3
-            # The default-route address only breaks ties inside its own band:
-            # on a machine running WSL or Hyper-V the *default route itself*
-            # belongs to a virtual switch (172.16/12), and putting that first
-            # is how the QR ends up pointing at an address only this PC can
-            # reach.  The adapter tier comes first for the same reason: a
-            # VMware VMnet address must never outrank the real LAN card.
             return (
                 netif.rank_of(host),
                 band,
@@ -1048,9 +969,6 @@ class DropManager:
         def apply() -> None:
             info = self._shared_info.get(drop_id)
             if not info or drop_id not in self.outgoing:
-                # The share was cancelled or spent while the router was
-                # still silent: a late "LAN-only" note would contradict the
-                # panel that already moved on.
                 return
             if info.get("wan_url") or info.get("wan_ok") is False:
                 return
@@ -1135,7 +1053,6 @@ class DropManager:
             except Exception:
                 resume_hash, stored_size = "", 0
             if not resume_hash or stored_size != size:
-                # A partial file we cannot vouch for is not a resume point.
                 try:
                     part.unlink()
                 except Exception:
@@ -1202,17 +1119,9 @@ class DropManager:
         sender_nid = str(record.get("sender_nid") or "")
         inc["sender_nid"] = sender_nid
         if drop_id in self.outgoing:
-            # The sender is this very instance: hand the drop over in process
-            # rather than dialling our own address, which the peer handshake
-            # refuses.  The offer is still sealed, streamed and spent once.
             inc["peer_id"] = _LOCAL_SENDER
             inc["transport"] = "local"
         else:
-            # Four ways to reach the sender, cheapest first:
-            #   1. a link that already exists (direct, DHT-dialled or relayed);
-            #   2. the addresses baked into the code (LAN and public dial);
-            #   3. the sender's relay endpoint hinted inside the code;
-            #   4. the mesh as the tracker: send_to_nid via DHT lookup/relays.
             live = self._live_peer_for(sender_nid)
             if live:
                 inc["peer_id"] = live
@@ -1259,9 +1168,6 @@ class DropManager:
         try:
             await asyncio.wait_for(inc["meta_event"].wait(), self.META_TIMEOUT)
         except asyncio.TimeoutError:
-            # The request left but no meta came back: the sender may be behind
-            # a NAT that swallows the reply.  The pinned web handover in the
-            # code is the rescue path — verified twice before any byte counts.
             if await self._web_fallback(inc, record):
                 return {
                     "drop_id": drop_id,
@@ -1291,8 +1197,6 @@ class DropManager:
             transport=inc.get("transport", ""),
         )
         if inc["received"] >= inc["size"] and inc["size"] > 0:
-            # A previous run already received every byte; only the confirmation
-            # was lost with the link, so there is nothing left to download.
             await self._finish_file(inc)
         return {
             "drop_id": drop_id,
@@ -1330,9 +1234,6 @@ class DropManager:
         self._reset_part_sync(inc)
         for host, _node_port in drop_proto.normalise_hosts(record.get("hosts") or []):
             if not host or ":" in host:
-                # IPv6 literals stay out of the URL; a loopback host is kept:
-                # same-machine receivers take it instantly, other machines
-                # refuse the connection just as instantly.
                 continue
             self._emit_progress(
                 inc["drop_id"],
@@ -1483,11 +1384,6 @@ class DropManager:
                     if winner is None:
                         winner = conn
                     elif conn is not winner:
-                        # Several addresses can answer; only one link is used,
-                        # so the rest must be closed or they stay as peers.
-                        # Different addresses of one sender often settle on the
-                        # *same* adopted connection — closing that would kill
-                        # the winner, so only discard a genuinely other link.
                         self._discard_connection(conn)
             return winner
         finally:
@@ -1558,7 +1454,6 @@ class DropManager:
                 }
                 if await relay_conn.send(env):
                     return True
-            # No direct/hinted relay path worked: travel the mesh by nID.
             return bool(await self.node.send_to_nid(inc["sender_nid"], packet))
         except Exception:
             logger.debug("drop request send failed", exc_info=True)
@@ -1593,16 +1488,9 @@ class DropManager:
             inc["key"], inc["drop_id"], "meta", payload.get("blob", "")
         )
         if meta is None:
-            # Before the sender is pinned, a body that does not open is just
-            # somebody else's packet using the clear drop id; failing the
-            # reception here was a remote abort.  Once pinned, the sender's
-            # own metadata being unreadable is a real corruption.
             if inc.get("peer_id"):
                 self._fail_incoming(inc, "drop_corrupt")
             return
-        # A live link may be known locally under a different connection id
-        # than the one the sender used (relay, re-dial).  The authenticated
-        # body is the proof; pin the connection it actually arrived on.
         if peer_id not in (_LOCAL_SENDER, _LOCAL_RECEIVER) and inc.get("peer_id") != peer_id:
             inc["peer_id"] = peer_id
         inc["transport"] = self._classify_transport(inc.get("peer_id") or peer_id)
@@ -1616,7 +1504,6 @@ class DropManager:
         expected = str(meta.get("hash") or "")
         reset = False
         if inc["received"] > 0 and inc.get("resume_hash") and expected != inc["resume_hash"]:
-            # Same drop id, different bytes: the old partial file is useless.
             reset = True
         if size != inc["size"]:
             reset = True
@@ -1636,17 +1523,12 @@ class DropManager:
         self._write_sidecar(inc)
         inc["meta_event"].set()
         if reset and inc["peer_id"]:
-            # Ask again from zero: the sender restarts its stream and the new
-            # metadata carries a fresh stream id, so stale chunks are ignored.
             if not await self._request(inc, 0):
                 self._fail_incoming(inc, "drop_unreachable")
                 return
         if kind == "x":
             await self._finish_text(inc, meta)
         elif inc["size"] == 0 and not inc.get("failed"):
-            # An empty file produces no chunks, so nothing else would ever
-            # trigger the final hash/confirmation; the transfer used to hang
-            # at "receiving" forever.
             await self._finish_file(inc)
 
     async def _on_chunk(
@@ -1671,9 +1553,8 @@ class DropManager:
         expected = index * drop_proto.CHUNK_BYTES
         received = int(inc["received"])
         if expected + len(data) <= received:
-            return  # a duplicate from a stream that is being replaced
+            return
         if expected != received:
-            # A hole: ask for exactly the byte we stopped at and wait.
             if not await self._request(inc, received):
                 self._fail_incoming(inc, "drop_unreachable")
             return
@@ -1780,8 +1661,6 @@ class DropManager:
                 try:
                     final_path = _extract_zip(archive, dest, folder)
                 finally:
-                    # The ZIP is only a transport envelope; never leave it
-                    # behind, even when unpacking refused it.
                     try:
                         archive.unlink()
                     except Exception:
@@ -1793,8 +1672,6 @@ class DropManager:
             reason = str(exc) if str(exc).startswith("drop_") else "drop_io_failed"
             logger.exception("drop: cannot finalise %s", part)
             self._emit_error(inc["drop_id"], "receive", reason, inc["name"])
-            # A part file that was already renamed into place cannot be
-            # resumed; keeping its sidecar would only confuse the next accept.
             self._shutdown_incoming(inc, keep_part=Path(part).exists())
             return
         try:
@@ -1915,10 +1792,6 @@ class DropManager:
                 return True
             if not provisional:
                 return False
-            # The same peer can arrive under a different local connection id
-            # (a relay or a re-dial).  Accept its data provisionally when it
-            # cannot be identified yet and the pinned one does carry the nID;
-            # _on_meta re-pins only after the key authenticates the body.
             return bool(
                 nid
                 and self._peer_nid(expected) == nid
@@ -1945,9 +1818,6 @@ class DropManager:
                 and not inc.get("web_streaming")
                 and self._sender_accepts(inc, peer_id, provisional=True)
             ):
-                # Do not pin the connection here: a forged packet must not be
-                # able to claim the session.  ``_on_meta`` pins the peer only
-                # after the sender's key authenticates its body.
                 inc["queue"].put_nowait((action, peer_id, dict(payload)))
             return
         if action in ("drop_done", "drop_deny"):
@@ -1968,9 +1838,6 @@ class DropManager:
         purpose = "done" if action == "drop_done" else "deny"
         blob = payload.get("blob", "")
         if not blob:
-            # A sender that no longer knows the drop cannot seal a refusal,
-            # because it deleted the key with the offer.  The reason rides in
-            # the clear for exactly that case.
             inc["done_ok"] = False
             inc["done_reason"] = str(payload.get("reason") or "drop_not_found")
             if not inc.get("meta_ready"):
@@ -1980,17 +1847,12 @@ class DropManager:
             return
         body = drop_proto.open_control(inc["key"], inc["drop_id"], purpose, blob)
         if body is None:
-            # The sender sealed its answer with the drop key.  A receiver that
-            # cannot open it holds a different key than the sender, which is
-            # exactly a bad code rather than damaged data.
             inc["done_ok"] = False
             inc["done_reason"] = "drop_bad_key"
         else:
             inc["done_ok"] = bool(body.get("ok"))
             inc["done_reason"] = str(body.get("reason") or "")
         if not inc.get("meta_ready"):
-            # ``accept`` is waiting for metadata; a refusal is its answer, so
-            # it must wake that wait instead of setting the later done event.
             self._fail_incoming(
                 inc, inc["done_reason"] or ("drop_corrupt" if inc["done_ok"] else "drop_not_confirmed")
             )
@@ -2137,8 +1999,6 @@ class DropManager:
                             transport=transport,
                             speed_bps=speed,
                         )
-                    # Pace sustained transfers after an initial 4 MiB burst so
-                    # large drops never hit peer packet-rate caps (60 pkt/s).
                     if min_interval > 0.0 and chunks_sent > 16 and sent < offer["size"]:
                         elapsed = time.monotonic() - t0
                         if elapsed < min_interval:
@@ -2244,8 +2104,6 @@ class DropManager:
                 {"ok": False, "reason": reason},
             )
             return
-        # No key means the offer is gone: the refusal is unsealed, and the only
-        # thing it reveals is the state of a drop id that came out of the code.
         packet = drop_proto.make_packet(
             "drop_deny", drop_id, {"enc": drop_proto.DROP_ENVELOPE, "reason": str(reason)}
         )
@@ -2352,10 +2210,6 @@ class DropManager:
                     drop_id, "send", offer["name"], offer["kind"], 0, offer["size"], "expired"
                 )
             for drop_id, inc in list(self.incoming.items()):
-                # A reception that made progress and then went silent is not
-                # resumable: the sender's invitation dies after ten minutes.
-                # It used to be kept forever (the part file leaked); expire
-                # both the idle and the stalled case, keeping the UI honest.
                 last = max(
                     float(inc.get("started") or 0.0),
                     float(inc.get("last_activity") or 0.0),

@@ -35,9 +35,7 @@ from finet.core import transport_crypto
 DEVICE_VERSION = 1
 PAIR_PREFIX = "finet:pair:"
 PAIR_URL_PREFIX = "finet://pair/"
-#: A pairing invite is short-lived: a screenshot that leaks is useless later.
 PAIR_TTL_SECONDS = 10 * 60
-#: Fields covered by the master signature.  ``sig`` itself is excluded.
 _SIGNED_FIELDS = (
     "v",
     "type",
@@ -150,8 +148,6 @@ def build_certificate(request: Dict[str, Any], account_nid: str, master_private,
         "pub": str(request.get("pub")),
         "issued": int(time.time()),
         "nonce": str(request.get("nonce") or secrets.token_hex(16)),
-        # Included so the receiving device can verify the certificate on its
-        # own (trust-on-first-use) before the two ever share a mesh.
         "master": str(master_pub or ""),
     }
     cert["sig"] = transport_crypto.sign_bytes(master_private, canonical(cert))
@@ -257,9 +253,6 @@ def add_device(account: Any, cert: Dict[str, Any]) -> Tuple[bool, str]:
     existing = find_device(account, device_id)
     if existing and existing.get("revoked"):
         return False, "revoked"
-    # A pairing certificate is a short-lived permission slip, not a permanent
-    # credential: without this, a certificate captured months ago could be
-    # replayed onto a new installation whose device id is still free.
     if not certificate_is_fresh(cert):
         return False, "stale-certificate"
     row = {

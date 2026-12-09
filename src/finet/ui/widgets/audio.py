@@ -29,15 +29,9 @@ except Exception:  # noqa: BLE001 - a Qt build without multimedia stays silent
 
 logger = logging.getLogger(__name__)
 
-#: One entry per playback channel, as ``(player, output)``.  Keeping the
-#: objects referenced is mandatory: Python would otherwise collect a player
-#: that is still playing.
 _ACTIVE: dict[str, tuple] = {}
 
 RINGBACK_VOLUME = 0.35
-#: ``QSoundEffect.Loop.Infinite`` in PyQt6 is an enum member, but
-#: ``setLoopCount`` is typed as a plain int and rejects it, so the numeric
-#: value Qt defines for "loop forever" is passed instead.
 INFINITE_LOOPS = -2
 
 

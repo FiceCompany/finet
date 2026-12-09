@@ -86,7 +86,6 @@ def _bundle_dir() -> Path:
             resolved = candidate.resolve()
         except OSError:
             continue
-        # A sibling ``resources`` directory identifies the real bundle root.
         if (resolved / "resources").is_dir():
             return resolved
     return candidates[0] if candidates else Path.cwd()
@@ -104,8 +103,6 @@ def _is_writable(path: Path) -> bool:
         return False
 
 
-#: True when the executable's folder was not writable and per-user storage was
-#: used instead (for example an installation under ``Program Files``).
 DATA_ROOT_IS_FALLBACK = False
 
 
@@ -157,29 +154,20 @@ def _data_root() -> Path:
     return exe_dir
 
 
-# Read-only payload shipped with the program.
 BUNDLE_DIR = _bundle_dir()
-# Writable per-installation state (accounts, downloads, cache, database).
 DATA_ROOT = _data_root()
 
-# ``PROJECT_ROOT``/``PACKAGE_ROOT`` are kept as aliases: they historically meant
-# "the application root", which is now the writable data root.
 PROJECT_ROOT = DATA_ROOT
 PACKAGE_ROOT = DATA_ROOT
 
 RESOURCES_DIR = BUNDLE_DIR / "resources"
 ICONS_DIR = RESOURCES_DIR / "icons"
 
-# Writable, seeded from the bundle on first run so users can add their own
-# entries without ever touching the shipped files.
 SOUNDS_DIR = DATA_ROOT / "sounds"
 BANWORDS_DIR = DATA_ROOT / "banwords"
-#: Icons the user imported in Settings.  The shipped catalogue stays read-only
-#: in ``resources/icons``; a chosen picture is copied here as PNG.
 APP_ICONS_DIR = DATA_ROOT / "icons"
 
 USERS_DIR = DATA_ROOT / "users"
-# Default location for received files; the account may override it (Settings).
 DEFAULT_DOWNLOADS_DIRNAME = "files"
 DOWNLOADS_DIR = DATA_ROOT / DEFAULT_DOWNLOADS_DIRNAME
 TEMP_DIR = DATA_ROOT / "temp"
@@ -200,17 +188,10 @@ AVAILABLE_FONTS = [
 THEMES = ("GrayClassic", "Toxic Green", "Darkness", "Sunshine", "Side Black", "Modern-like")
 LANGUAGES = ("RU", "EN")
 
-# Network
 DEFAULT_TCP_PORT = 9400
 DEFAULT_UDP_DISCOVERY_PORT = 9401
-# asyncio StreamReader defaults to 64 KiB, which breaks BayEvery photos and
-# 256 KiB t2t file chunks. Keep packets bounded but large enough for UI
-# attachments that are intentionally sent inline.
 MAX_PACKET_BYTES = 64 * 1024 * 1024
 MDNS_SERVICE_TYPE = "_finet._udp.local."
-# Hard cap on simultaneously tracked peers.  The mesh is fed by discovery and by
-# inbound handshakes, so without a limit a flood of connections (each with a
-# fresh peer id) would grow the peer table without bound.
 MAX_PEERS = 256
 MESH_TOPIC_BAYEVERY = "finet.bayevery.global"
 PROTOCOL_T2T = "/finet/t2t/1.0.0"
@@ -219,13 +200,8 @@ PROTOCOL_BOARD = "/finet/board/1.0.0"
 PROTOCOL_SIGNALING = "/finet/signaling/1.0.0"
 PROTOCOL_SYNC = "/finet/sync/1.0.0"
 
-# Limits
 BAYEVERY_MAX_CHARS = 250
 BAYEVERY_SLOW_MODE_SEC = 5.0
-# BayEvery is a gossip chat: every attachment is re-broadcast across the mesh,
-# and a receiver ignores any envelope over GOSSIP_MAX_BYTES (2 MB).  1 MB of
-# raw bytes becomes ~1.4 MB of base64, which fits that envelope with room for
-# the profile fields -- and it is what the UI has always promised the user.
 BAYEVERY_MAX_ATTACHMENT_BYTES = 1 * 1024 * 1024
 
 T2T_ENET_MAX_PHOTO = 500 * 1024 * 1024
@@ -234,63 +210,31 @@ T2T_LOCAL_MAX_PHOTO = 750 * 1024 * 1024
 T2T_LOCAL_MAX_FILE = 15 * 1024 * 1024 * 1024
 
 SERVER_MAX_FILE_GB = 50
-# Server chat attachments up to the administrator's limit ride a chunked
-# transfer that the host passes through chunk by chunk.  Only small files go
-# inline: a packet is one indivisible write, and a 25 MB one (≈45 MB on the
-# wire after base64 and transport encryption) outlasts the read timeout on any
-# slow uplink, which used to drop the sender out of the room mid-send.
+# Server chat attachments up to the administrator's limit ride a chunked transfer that the host passes throug...
 SERVER_INLINE_ATTACHMENT_BYTES = 2 * 1024 * 1024
-#: Largest inline attachment the host still accepts, for clients that predate
-#: the smaller threshold above.
 SERVER_INLINE_ACCEPT_BYTES = 25 * 1024 * 1024
-#: Chunk size for the chunked server-transfer protocol.  1 MiB keeps every
-#: packet under ~2 MB on the wire, so a slow link never trips a timeout.
+# Chunk size for the chunked server-transfer protocol.
 SERVER_CHUNK_BYTES = 1024 * 1024
-#: Bounds for the ``chunk_size`` a sender declares; receivers place chunks at
-#: ``index * chunk_size``, so the value is validated rather than trusted.
 SERVER_CHUNK_MIN_BYTES = 64 * 1024
 SERVER_CHUNK_LIMIT_BYTES = 8 * 1024 * 1024
-#: Base64 attachment bytes a room's history keeps for members who join later.
-#: The history is sent in one ``join_ok`` packet, so it has to stay far below
-#: MAX_PACKET_BYTES; older attachments keep their name and size only.
 SERVER_HISTORY_ATTACHMENT_BUDGET = 16 * 1024 * 1024
-#: When the admin leaves the size limit at 0 ("unlimited"), this is the hard
-#: ceiling applied server-side so a single attachment cannot starve the host.
 SERVER_CHUNK_MAX_BYTES = SERVER_MAX_FILE_GB * 1024 * 1024 * 1024
 
-# (A separate `SERVER_INLINE_VIDEO_BYTES` used to live here.  Videos now travel
-# the same inline-or-chunked path as every other attachment, so the constant had
-# no readers left and was removed rather than left to imply a limit that no
-# longer exists.)
-#: Ceilings for the administrator's "max video size" / "max video length" fields.
 SERVER_MAX_VIDEO_MB = 1024
 SERVER_MAX_VIDEO_SECONDS = 3600
 
-# Identity
 NID_HEX_LEN = 87
 LINKLOCAL_LEN = 16
 PBKDF2_ITERATIONS = 200_000
 
-# Bootstrap peers (multiaddr-like strings; empty = local-only until configured)
 BOOTSTRAP_PEERS: list[str] = [
-    # Users can add peers in Settings; defaults are empty for offline-first demo
 ]
 
 # ── worldwide discovery ──────────────────────────────────────────────────────
-#: How a node finds other Fi.Net nodes on the internet.  Bootstrap nodes and
-#: Fi.Connections overlays are deliberately *off* by default: the public
-#: Mainline DHT rendezvous needs no setup from anyone and is what lets two
-#: strangers on opposite sides of the world meet.
 TRANSPORT_DHT = "dht"
-#: Let Fi.Net measure the public DHT routers and use the fastest one.  The
-#: discovery scope is the same as ``dht`` — only the seed list is chosen for
-#: the user instead of being the compiled-in default.
 TRANSPORT_AUTO = "auto"
 TRANSPORT_BOOTSTRAP = "bootstrap"
 TRANSPORT_CONNECTIONS = "connections"
-#: "Your Server": a Fi.Net server the user runs themselves (``server.py`` on a
-#: rented machine).  Every client pointed at it stays connected to it, uses it
-#: as the relay and finds the others through it — no public DHT involved.
 TRANSPORT_SERVER = "server"
 TRANSPORT_MODES = (
     TRANSPORT_AUTO,
@@ -301,20 +245,11 @@ TRANSPORT_MODES = (
 )
 DEFAULT_TRANSPORT_MODE = TRANSPORT_DHT
 
-#: DHT networks a user can pick.  "mainline" is the public BitTorrent DHT and
-#: needs no configuration; "custom" lets a group run its own router set.
 DHT_NETWORK_MAINLINE = "mainline"
 DHT_NETWORK_CUSTOM = "custom"
 DHT_NETWORKS = (DHT_NETWORK_MAINLINE, DHT_NETWORK_CUSTOM)
 DEFAULT_DHT_NETWORK = DHT_NETWORK_MAINLINE
 
-#: The well-known public routers, exposed so the Settings dialog can show the
-#: user exactly which network they are on.
-#: Public Mainline DHT bootstrap routers.  ``router.bitcomet.com`` used to be
-#: here but no longer resolves, and a dead seed costs a full RPC timeout on
-#: every bootstrap pass while adding nothing.  Keep this list in sync with
-#: ``mainline_dht.DEFAULT_BOOTSTRAP``: Settings shows these to the user, and
-#: the client actually contacts the other list.
 DEFAULT_DHT_ROUTERS: list[str] = [
     "router.bittorrent.com:6881",
     "router.utorrent.com:6881",
@@ -324,35 +259,18 @@ DEFAULT_DHT_ROUTERS: list[str] = [
 ]
 
 # ── DoS hardening ────────────────────────────────────────────────────────────
-#: Per-peer inbound budget.  A socket that floods faster than this is a DoS
-#: source, not a peer: refresh rate is packets/second and burst is the credit a
-#: quiet peer may save up.  A peer that spends its credit repeatedly is dropped
-#: so one node cannot starve the others.
 MAX_PACKETS_PER_SEC = 60
 PACKET_BURST = 200
-#: How many times a peer may exhaust its budget before it is disconnected.
 RATE_LIMIT_STRIKES = 3
-#: Per-source UDP budget.  UDP has no connection, so there is no socket to
-#: close: the only defence is to stop reading from that address.  Tighter than
-#: the TCP budget because a datagram is cheap to forge and one inbound packet
-#: can otherwise be amplified into one outbound packet per known peer.
 UDP_MAX_PACKETS_PER_SEC = 30
 UDP_PACKET_BURST = 60
 
-#: A file received over the chunked relay is staged in TEMP_DIR, and it can be
-#: as large as the administrator's limit allows.  Unlike the small cached
-#: thumbnails, leaving those behind would quietly fill the disk, so they are
-#: pruned: anything past the TTL goes, and a size cap bounds the directory even
-#: when transfers keep arriving.  The minimum-keep window stops a fresh
-#: transfer being deleted out from under a chat window that is still showing it.
 RELAY_TEMP_TTL_SECONDS = 24 * 3600
 RELAY_TEMP_MIN_KEEP_SECONDS = 3600
 RELAY_TEMP_MAX_BYTES = 2 * 1024 * 1024 * 1024
 
-#: How long to wait for the local router to accept a port mapping.
 NAT_MAPPING_LIFETIME = 3600
 
-# WebRTC STUN
 STUN_SERVERS = [
     {"urls": "stun:stun.l.google.com:19302"},
     {"urls": "stun:stun1.l.google.com:19302"},
@@ -471,8 +389,6 @@ def ensure_runtime_dirs() -> None:
         try:
             d.mkdir(parents=True, exist_ok=True)
         except OSError:
-            # A missing directory is reported by the feature that needs it;
-            # startup must not fail because of one unwritable location.
             continue
     _seed_dir(SOUNDS_DIR, RESOURCES_DIR / "sounds")
     _seed_dir(BANWORDS_DIR, RESOURCES_DIR / "banwords")

@@ -65,11 +65,8 @@ from finet.ui.t2t.outbox import OutboxDialog
 
 logger = logging.getLogger("finet.ui.t2t")
 
-#: Suffixes treated as a picture: dropped on a chat or pasted from the
-#: clipboard, they go out the same way the «Фото» button sends them.
 PHOTO_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp"})
 
-#: Delivery mark drawn after one of our stored lines: (glyph, colour).
 STATUS_GLYPHS = {
     "queued": ("\u23f3", "#ffab00"),
     "sent": ("\u2713", "#9aa0a6"),
@@ -142,8 +139,6 @@ class ChatInput(QLineEdit):
         super().keyPressEvent(event)
 
     def contextMenuEvent(self, event) -> None:  # noqa: N802 - Qt naming
-        # Qt's own Paste action types an image into a line that cannot show it,
-        # so the picture case gets its own entry point here.
         mime = QApplication.clipboard().mimeData()
         if mime is not None and mime.hasImage() and not mime.hasText():
             menu = QMenu(self)
@@ -304,7 +299,6 @@ class CallDialog(QDialog):
         self.set_state("idle")
 
     def _on_mute_toggled(self, checked: bool) -> None:
-        # Unmuting must also un-deafen: "sound and me" cannot stay half-on.
         if not checked and self.btn_deafen.isChecked():
             self.btn_deafen.blockSignals(True)
             self.btn_deafen.setChecked(False)
@@ -320,8 +314,6 @@ class CallDialog(QDialog):
             self.on_mute(checked)
 
     def _on_deafen_toggled(self, checked: bool) -> None:
-        # Deafening implies muting the microphone; mirror that on the button
-        # without emitting a second, contradictory toggle.
         if checked != self.btn_mute.isChecked():
             self.btn_mute.blockSignals(True)
             self.btn_mute.setChecked(checked)
@@ -493,7 +485,6 @@ class CallDialog(QDialog):
             self.quality_label.setVisible(False)
             self._remote_flags = None
         if state in ("idle", "incoming", "ringing", "outgoing"):
-            # A new call always starts with microphone and speakers on.
             self.set_local_flags(False, False)
         self.btn_answer.setVisible(incoming)
         self.btn_reject.setVisible(incoming)
@@ -574,14 +565,10 @@ class CallDialog(QDialog):
 class T2TView(QWidget):
     _call_state_sig = pyqtSignal(str)
     _call_stats_sig = pyqtSignal(dict)
-    #: A message the user is not looking at ("from", "text"); the hub shows it
-    #: in the system tray.
     message_notice = pyqtSignal(str, str)
     call_notice = pyqtSignal(str, str)
     call_activity_changed = pyqtSignal(dict)
 
-    #: How many drawn lines are kept so they can be copied or quoted; older
-    #: ones drop out of the registry, never off the screen.
     MAX_QUOTED_LINES = 2000
 
     def __init__(self, account, network, t2t_service, parent=None):
@@ -590,7 +577,7 @@ class T2TView(QWidget):
         self.network = network
         self.svc = t2t_service
         self.current_mode = "enet"
-        self.current_target = ""  # nid or linklocal
+        self.current_target = ""
         self.current_contact_id = ""
         self._call: VoiceSession | None = None
         self._call_dialog: CallDialog | None = None
@@ -601,56 +588,28 @@ class T2TView(QWidget):
         self._call_target_value = ""
         self._pending_call_payload: dict | None = None
         self._pending_call_ice: dict[str, list[object]] = {}
-        #: Recipe for a chat title that embeds a chrome label (an ad-hoc LAN chat).
         self._title_recipe = None
-        #: Which caption the compact call indicator currently shows.
         self._call_status_key = "call_idle"
-        # (mode, nid|linklocal) -> when we last answered their key-exchange
-        # hello.  Answers are marked as replies and never answered themselves,
-        # so this only stops a burst of hellos from becoming a burst of replies.
-        # (It used to be a set filled once per session, so a peer who restarted
-        # never got our key again and could not write to us.)
         self._presence_echoed: dict[tuple[str, str], float] = {}
-        # Rendered conversation per contact, so switching back is instant and
-        # nothing is ever wiped just because the user looked at another chat.
         self._chat_cache: dict[str, str] = {}
-        #: Message ids already rendered per contact.  Lets a background refresh
-        #: append only what is new instead of duplicating the whole thread.
         self._rendered_ids: dict[str, set[str]] = {}
-        #: Incoming message ids already added to a thread.  A retry can hand us
-        #: the same message twice; the receipt is repeated but the line is not.
         self._seen_incoming: dict[str, set[str]] = {}
-        #: cid -> {message id: (mode, target)}: messages delivered but not yet
-        #: marked read.  Opening the chat sends their read receipts.
         self._pending_receipts: dict[str, dict[str, tuple[str, str]]] = {}
-        #: Latest outbox snapshot, shown in the queue window and counted on its
-        #: button.  None until the network thread has answered once.
         self._outbox_rows: list[dict] | None = None
         self._outbox_dialog: OutboxDialog | None = None
-        #: msg_id -> monotonic time of the last resend.  A burst of presence
-        #: updates must not hand the same queued row to the network twice.
         self._recent_resends: dict[str, float] = {}
-        #: Contact ids the user pinned ("закреп").  Kept on disk so a restart
-        #: does not silently unpin everything.
         self._pins: set[str] = set()
-        # Pins name conversations, so they belong to the account that made
-        # them: a global file carried one account's pinned ids into another's
-        # list (and could re-pin a chat that account had never opened).
         self._pins_path = account_storage_dir(account) / "t2t_pins.json"
         self._load_pins()
         self._call_timeout = QTimer(self)
         self._call_timeout.setSingleShot(True)
         self._call_timeout.timeout.connect(self._call_timed_out)
-        #: Outgoing calls ring with the fixed cellular tone, not the chosen
-        #: ringtone: until somebody answers there is nothing to customise.
         self._ringback = RingbackTone(self)
         self._call_state_sig.connect(self._on_call_state)
         self._call_stats_sig.connect(self._on_call_stats)
         self._call_stats_timer = QTimer(self)
         self._call_stats_timer.setInterval(2000)
         self._call_stats_timer.timeout.connect(self._poll_call_stats)
-        # Messages written before the recipient's key arrived are re-requested
-        # on this cadence until the key comes (the person may simply be offline).
         self._outbox_timer = QTimer(self)
         self._outbox_timer.setInterval(15_000)
         self._outbox_timer.timeout.connect(self._retry_outbox)
@@ -664,7 +623,6 @@ class T2TView(QWidget):
         self.list_enet = QListWidget()
         dsstyle.apply_ds_list(self.list_enet)
         self.list_enet.itemClicked.connect(lambda it: self._select_contact(it, "enet"))
-        # A chat the user never asked for has to be removable by hand too.
         self.list_enet.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.list_enet.customContextMenuRequested.connect(
             lambda pos, w=self.list_enet: self._contact_menu(w, pos)
@@ -688,12 +646,8 @@ class T2TView(QWidget):
         self.chat_title.linkActivated.connect(self._open_profile_link)
         self.crypto_status = QLabel(T("e2ee_waiting"))
         self.call_status = QLabel(T("call_idle"))
-        #: The newest delivery fact for this conversation («доставлено»,
-        #: «прочитано»), or how many messages are still waiting in the outbox.
         self.delivery_status = QLabel("")
         self.delivery_status.setStyleSheet("color:#8fa1b3;")
-        #: (translation key, kwargs) of the delivery line, so a language switch
-        #: redraws it without losing which fact it was showing.
         self._delivery_recipe: tuple[str, dict] | None = None
         self._call_dock = QWidget()
         self._call_dock_layout = QVBoxLayout(self._call_dock)
@@ -703,15 +657,10 @@ class T2TView(QWidget):
         self.chat.setOpenExternalLinks(False)
         self.chat.setOpenLinks(False)
         self.chat.anchorClicked.connect(self._handle_chat_link)
-        # Right-clicking a line copies it or quotes it: the pane is read-only,
-        # so Qt's own menu would only offer the selection.
         self.chat.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.chat.customContextMenuRequested.connect(self._chat_context_menu)
         self.chat.setToolTip(T("t2t_chat_hint"))
         self.setAcceptDrops(True)
-        # Stored-history search.  The matches come from the encrypted database
-        # through the network thread, so this row only asks and then paints what
-        # it is handed back; the list appears only while it holds results.
         hist_row_q = QHBoxLayout()
         self.hist_query = QLineEdit()
         self.hist_query.setPlaceholderText(T("t2t_history_search"))
@@ -725,8 +674,6 @@ class T2TView(QWidget):
         self.hist_results.setToolTip(T("t2t_history_hint"))
         self.hist_results.setVisible(False)
         self.hist_results.itemDoubleClicked.connect(self._jump_to_result)
-        # The composer owns the look: one rounded field, round glyph actions
-        # inside it (attach, photo, call) and the send arrow at its right edge.
         self.input = ChatInput()
         self.input.setPlaceholderText(T("t2t_input_hint"))
         self.input.returnPressed.connect(lambda: self._send(False))
@@ -757,8 +704,6 @@ class T2TView(QWidget):
                          (self.btn_video, "video"), (self.btn_file, "attach"),
                          (self.btn_call, "call")):
             btn.setText(T(key))
-        # The line a reply answers is shown above the input, not inside it: the
-        # text being typed is the user's and must not be mixed with a quote.
         self.reply_label = QLabel("")
         self.reply_label.setTextFormat(Qt.TextFormat.RichText)
         self.reply_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -779,16 +724,11 @@ class T2TView(QWidget):
             "border-radius: 6px; padding: 4px 10px; font-size: 12px;"
         )
         self.transfer_banner.setVisible(False)
-        # History/pin controls.  The conversation is already persisted per
-        # message; these give the user a way to keep a chat at hand and to take
-        # a copy of it out of the app.
         hist_row = QHBoxLayout()
         self.btn_pin = QPushButton(T("t2t_pin"))
         self.btn_pin.clicked.connect(self._toggle_pin)
         self.btn_save_hist = QPushButton(T("t2t_save_history"))
         self.btn_save_hist.clicked.connect(self._save_history)
-        #: Every message still on its way, with its live status.  Failures and
-        #: stuck retries are only visible here, so it has to be one click away.
         self.btn_outbox = QPushButton(T("t2t_outbox"))
         self.btn_outbox.clicked.connect(self.open_outbox)
         for w in (self.btn_pin, self.btn_save_hist, self.btn_outbox):
@@ -815,29 +755,17 @@ class T2TView(QWidget):
         self._contacts = {"enet": {}, "locals": {}}
         self._set_call_ui("idle")
         self._load_contacts_tries = 0
-        #: Unread counts and unfinished lines per conversation.  Both live in
-        #: the encrypted database, so closing the app neither forgets what
-        #: arrived unread nor throws away a half-typed message.
         self._unread: dict[str, int] = {}
         self._drafts: dict[str, str] = {}
-        #: The line each message id is on screen as: who said it and what they
-        #: said.  Right-clicking the pane resolves a line to this, and a reply
-        #: quotes from it.  Bounded to the newest lines of the session.
         self._lines: dict[str, dict] = {}
-        #: Quote waiting per conversation: a quote belongs to the chat it was
-        #: picked in and reappears when the user comes back to it.
         self._replies: dict[str, dict] = {}
-        #: A restored or cleared draft is not the user typing; without this the
-        #: write-back would immediately re-save what we just set.
         self._draft_loading = False
         self._draft_timer = QTimer(self)
         self._draft_timer.setSingleShot(True)
         self._draft_timer.setInterval(400)
         self._draft_timer.timeout.connect(self._save_draft)
         self.input.textChanged.connect(lambda _t: self._draft_timer.start())
-        #: Sent local paths so clicking own attachments in chat opens them cleanly.
         self._sent_file_paths: set[Path] = set()
-        #: Files waiting for a peer's E2EE key: (mode, target) -> [(Path, is_photo, is_video)].
         self._pending_files: dict[tuple[str, str], list[tuple[Path, bool, bool]]] = {}
         try:
             self.network.chat_states_ready.connect(self.on_chat_states)
@@ -851,15 +779,8 @@ class T2TView(QWidget):
             self.network.t2t_file_progress.connect(self._on_t2t_file_progress)
         except Exception:
             pass
-        #: A search hit the open page does not contain: (chat id, message id),
-        #: cleared once the pane has been scrolled to it.
         self._jump_target: tuple[str, str] = ("", "")
-        #: Whether a whole-conversation read is already in flight for that jump.
         self._loading_all = False
-        # Restore contacts saved in earlier sessions.  Without this the left
-        # panel started empty every launch and only repopulated as peers were
-        # seen live — saved contacts were effectively write-only.  The network
-        # thread starts after this constructor, so retry until its loop exists.
         QTimer.singleShot(0, self.load_contacts)
 
     def retranslate(self) -> None:
@@ -885,7 +806,6 @@ class T2TView(QWidget):
         self.btn_reply_clear.setToolTip(T("t2t_reply_clear_hint"))
         self._show_reply_bar()
         self._update_crypto_status()
-        # The call badge follows the call, not a fixed key.
         self.call_status.setText(T(self._call_status_key))
         if self._title_recipe is not None:
             self.chat_title.setText(self._title_recipe())
@@ -934,8 +854,6 @@ class T2TView(QWidget):
             self._hangup()
 
     def _set_call_ui(self, state: str, name: str | None = None) -> None:
-        # Compact indicator in the main window; the real controls live in the
-        # separate CallDialog mini-widget.
         self._call_ui_state = state
         self._set_call_status("call_idle" if state == "idle" else f"call_{state}")
         self.btn_call.setEnabled(state == "idle")
@@ -1032,8 +950,6 @@ class T2TView(QWidget):
         self._emit_call_activity()
 
     def _on_call_deafen(self, checked: bool) -> None:
-        # Checked now means "deafened" ("mute sound and me too"), not "speaker
-        # on".  The old inverted mapping is why the button looked dead.
         if self._call:
             self._call.set_deafened(checked)
         self._emit_call_activity()
@@ -1074,14 +990,10 @@ class T2TView(QWidget):
         self._submit_signal(pkt, mode, self._call_target_value)
 
     def _on_call_state(self, state: str) -> None:
-        # Runs on the GUI thread (marshalled from aiortc's asyncio thread).
         if state in ("connected", "receiving-audio"):
             self._ringback.stop()
             self._stop_ringtone()
             if self._call is not None:
-                # Media is flowing: the 30 s "nobody answered" deadline no
-                # longer applies.  Leaving it armed hung up working calls as
-                # soon as the conversation got interesting.
                 self._call_timeout.stop()
                 self._set_call_ui("active")
         elif state in ("failed", "closed"):
@@ -1093,17 +1005,12 @@ class T2TView(QWidget):
                 self._hangup(announce=False)
         elif state == "disconnected":
             if self._call is not None:
-                # ICE can recover; give it the same window as the initial
-                # connect instead of leaving a dead call on screen forever.
                 self._call_timeout.start(30_000)
             self._set_call_status("call_reconnecting")
         elif isinstance(state, str) and state.startswith("error:audio:"):
             self._set_call_status("call_audio_error")
 
     def _call_timed_out(self) -> None:
-        # Nobody answered.  Clear the pending offer and its buffered ICE, or a
-        # later accept/reject would act on a call that no longer exists and
-        # the next offer would inherit a stale target.
         if self._pending_call_payload:
             call_id = str(self._pending_call_payload.get("call_id") or "")
             self._pending_call_payload = None
@@ -1161,7 +1068,6 @@ class T2TView(QWidget):
         if float(row.get("last_message_ts") or 0) > 0:
             return False
         if float(row.get("created_ts") or 0) > 0:
-            # The user opened this chat themselves; a quiet thread is still theirs.
             return False
         profile = profile if isinstance(profile, dict) else {}
         return not (profile.get("ecdh_pub")
@@ -1169,16 +1075,10 @@ class T2TView(QWidget):
 
     def load_contacts(self) -> None:
         if not self.network._loop:
-            # The network thread has not opened its loop yet; come back a
-            # little later instead of giving up (bounded so a dead network
-            # thread cannot spin this forever).
             self._load_contacts_tries += 1
             if self._load_contacts_tries <= 40:
                 QTimer.singleShot(500, self.load_contacts)
             return
-        # Asked of the storage thread rather than awaited here: that thread runs
-        # asyncio with no Qt event loop, so a coroutine there cannot post work
-        # back to the GUI with a timer.  Its signal can.
         self.network.submit({"op": "load_contacts"})
 
     def on_contacts_loaded(self, rows: list) -> None:
@@ -1196,8 +1096,6 @@ class T2TView(QWidget):
             profile.setdefault("color", row.get("color") or "#88aaff")
             profile.setdefault("n_font", row.get("n_font") or "Verdana")
             if self._is_own_profile(profile):
-                # A database written by an older build can still contain the
-                # account's own announcement even though new writes refuse it.
                 self.network.submit(
                     {"op": "delete_contact", "contact_id": row.get("id") or ""}
                 )
@@ -1217,21 +1115,14 @@ class T2TView(QWidget):
     def _select_contact(self, item: QListWidgetItem, mode: str) -> None:
         data = item.data(Qt.ItemDataRole.UserRole) or {}
         cid = data.get("id", "")
-        # A jump queued for a different conversation dies the moment the user
-        # clicks into another one, whether that click switches chats or re-clicks
-        # the chat already on screen.
         if self._jump_target[0] and self._jump_target[0] != cid:
             self._jump_target = ("", "")
             self._loading_all = False
-        # Re-clicking the conversation already on screen must not wipe it.  This
-        # is the whole bug: every click used to clear the pane and then refill it
-        # asynchronously, so a second look at the same chat lost what was there.
         if cid and cid == self.current_contact_id:
             self._update_crypto_status()
             self._show_reply_bar()
             self.mark_current_read()
             return
-        # Keep hold of the conversation we are leaving before switching away.
         if self.current_contact_id:
             self._chat_cache[self.current_contact_id] = self.chat.toHtml()
             self._drafts[self.current_contact_id] = str(self.input.text() or "")
@@ -1307,7 +1198,6 @@ class T2TView(QWidget):
         try:
             self.svc.request_key(self.current_mode, self.current_target)
         except Exception:
-            # The edit is already saved; a failed announce must not break it.
             pass
 
     def open_chat_with(self, nid: str) -> None:
@@ -1386,21 +1276,13 @@ class T2TView(QWidget):
         if self._is_own_profile(profile):
             return
         if mode != "enet":
-            # LAN-only devices belong in the dedicated Local tab, not T2T.
             self.svc.remember_profile(profile)
             return
         cid = self.svc.contact_id(mode, profile.get("nid", ""), profile.get("linklocal", ""))
-        # Merged into what is already known, and carrying the pinned key: a
-        # keyless description (a LAN announce, a typed-in contact) must neither
-        # erase the key in memory nor overwrite the saved contact without it.
         self.svc.remember_profile(profile)
         target = profile.get("nid", "")
         merged = dict(self._contacts[mode].get(cid) or {})
         incoming = dict(profile)
-        # A rich presence names both media fields, so an empty one means the
-        # picture was removed — unlike a field the sender simply omitted.  The
-        # status, description and mood are always named by our profiles, so
-        # their empty value clears what we showed before.
         for field in ("avatar", "banner", *EMPTY_CLEARS_PROFILE_FIELDS):
             if field in incoming:
                 value = incoming[field]
@@ -1422,7 +1304,6 @@ class T2TView(QWidget):
         profile = merged
         self._contacts[mode][cid] = profile
         lw = self.list_enet
-        # update or add
         existing_item = None
         for i in range(lw.count()):
             item = lw.item(i)
@@ -1444,7 +1325,6 @@ class T2TView(QWidget):
             self._flush_outbox(mode, target)
         if not persist:
             return
-        # persist async via network thread db
         self.network.submit(
             {
                 "op": "save_contact",
@@ -1490,7 +1370,6 @@ class T2TView(QWidget):
         if cached is not None:
             self.chat.setHtml(cached)
         elif not self._rendered_ids.get(cid):
-            # Truly a first visit: nothing to preserve, so start empty.
             self.chat.clear()
         if not cid or not self.network._loop:
             return
@@ -1510,8 +1389,6 @@ class T2TView(QWidget):
         if not fresh:
             return
         if cid not in self._chat_cache and not seen:
-            # A first visit: the pane is meant to hold this page and nothing
-            # else, so drop whatever transient content is on it.
             self.chat.clear()
         for m in fresh:
             self._append_msg(m)
@@ -1635,7 +1512,6 @@ class T2TView(QWidget):
         self._unread.pop(cid, None)
         self._apply_pin_markers()
         self._mark_read(cid)
-        # The badge is gone, so the sender may now be told the words were read.
         self._flush_pending_receipts(cid)
 
     def _save_draft(self) -> None:
@@ -1753,9 +1629,6 @@ class T2TView(QWidget):
         if not allow_load:
             self._jump_target = ("", "")
             return
-        # The stored page shows the newest messages; an older hit needs the
-        # whole conversation before there is anything to scroll to.  Ask once,
-        # otherwise every repaint of the pane would re-submit the same read.
         if not self._loading_all:
             self._loading_all = True
             self.network.submit({"op": "load_all_history", "chat_id": cid})
@@ -1773,23 +1646,15 @@ class T2TView(QWidget):
         self._try_jump(allow_load=False)
 
     def _append_msg(self, m: dict) -> None:
-        # Remember what is on screen so a later history refresh appends only
-        # what is new instead of repeating the thread.
         mid = str(m.get("msg_id") or "")
         if mid and self.current_contact_id:
             self._rendered_ids.setdefault(self.current_contact_id, set()).add(mid)
-        # A named anchor per message: a history-search result is a stored row,
-        # and this is how clicking it lands on the right line of the pane.
         anchor = f'<a name="{html.escape(mid, quote=True)}"></a>' if mid else ""
         direction = m.get("direction", "in")
         kind = str(m.get("kind") or "text")
-        # Only system notices are translation keys; a user's message that happens
-        # to read like one must be shown exactly as it was written.
         raw_body = str(m.get("body") or "")
         body = T(raw_body) if kind == "system" else raw_body
         meta = m.get("meta") if isinstance(m.get("meta"), dict) else {}
-        # A stored quote goes through the same check as a live one: history is
-        # replayed into the pane, so it must not be able to smuggle markup in.
         quote = quote_html(self.svc.clean_reply(meta.get("reply_to")))
         if mid and kind != "system":
             self._note_line(
@@ -1798,8 +1663,7 @@ class T2TView(QWidget):
                 body or str(meta.get("name") or ""),
             )
         if kind == "system":
-            # ``body`` is relayed from the wire and replayed from history, so it
-            # must never be injected into the document as markup.
+            # ``body`` is relayed from the wire and replayed from history, so it must never be injected into the document...
             self.chat.append(
                 anchor
                 + f'<div style="background:rgba(128,128,128,0.25);color:#999;padding:4px;">'
@@ -1839,8 +1703,6 @@ class T2TView(QWidget):
     def _note_line(self, mid: str, name: str, text: str) -> None:
         """Remember a drawn line so right-clicking it can copy or quote it."""
         self._lines[str(mid)] = {"name": str(name or T("member_unknown")), "text": str(text or "")}
-        # A long session must not grow this without limit; the oldest lines are
-        # the ones nobody is answering any more.
         while len(self._lines) > self.MAX_QUOTED_LINES:
             self._lines.pop(next(iter(self._lines)))
 
@@ -2025,8 +1887,6 @@ class T2TView(QWidget):
             self._note_line(file_id, "You", src.name)
         kind_name = "photo" if is_photo else ("video" if is_video else "file")
         if self.network._loop and cid and file_id:
-            # The transferred file is kept in place, so the history entry
-            # can show it again after a restart.
             self.network.submit(
                 {
                     "op": "save_t2t_msg",
@@ -2066,8 +1926,6 @@ class T2TView(QWidget):
             return
         if data.hasText():
             event.acceptProposedAction()
-            # Inserted at the cursor rather than written over the line: a draft
-            # restored from the database is the user's and a drop must not erase it.
             self.input.insert(data.text())
             self.input.setFocus()
 
@@ -2134,17 +1992,10 @@ class T2TView(QWidget):
         if not self.svc.can_encrypt():
             QMessageBox.warning(self, T("msg_err"), T("t2t_no_own_key"))
             return
-        # A quote is answered once: taking it here means the next line is an
-        # ordinary message even if the bar was left up.
         reply = self._active_reply()
         if not self.svc.has_key(mode, target):
-            # Not an error: the key is on its way (or the person is offline).
-            # The message waits and is sent, encrypted, the moment it arrives.
             first = self.svc.pending_count(mode, target) == 0
             msg_id = self.svc.queue_text(mode, target, text, reply_to=reply)
-            # The same line is also written to the persistent queue and to the
-            # history, so a restart does not throw away what was typed to an
-            # offline person; the retry loop picks it up on the next launch.
             if self.network._loop and cid:
                 meta: dict = {}
                 if reply:
@@ -2253,14 +2104,10 @@ class T2TView(QWidget):
                         "direction": "out",
                         "body": entry["text"],
                         "kind": "text",
-                        # The queued line quoted someone too; without this the
-                        # quote vanished the moment the key arrived.
                         "meta": {"reply_to": reply} if reply else {},
                         "ts": time.time(),
                     }
                 )
-        # Messages queued before a restart live only in the persistent queue;
-        # now that the key exists they can finally go out, oldest first.
         for row in self._outbox_rows or []:
             if str(row.get("status") or "") != "queued":
                 continue
@@ -2272,7 +2119,6 @@ class T2TView(QWidget):
         if sent and cid == self.current_contact_id:
             self.chat.append(system_html(T("t2t_queued_sent", count=len(sent))))
             self._update_crypto_status()
-        # The key that just arrived also unblocks the receipts we owe them.
         self._flush_pending_receipts(cid)
 
     def _retry_outbox(self) -> None:
@@ -2351,8 +2197,6 @@ class T2TView(QWidget):
             for stale, _stamp in sorted(self._recent_resends.items(), key=lambda kv: kv[1])[:200]:
                 self._recent_resends.pop(stale, None)
         if not self.svc.has_key(mode, target):
-            # The recipient's key is still missing; the retry loop will ask
-            # again, and the row stays queued rather than failing silently.
             self.svc.request_key(mode, target)
             return
         meta = row.get("meta") if isinstance(row.get("meta"), dict) else {}
@@ -2390,8 +2234,6 @@ class T2TView(QWidget):
             return
         self.svc.send_receipt(mode, target, msg_id, "delivered")
         pending = self._pending_receipts.setdefault(cid, {})
-        # A long offline thread must not grow this without limit; the oldest
-        # receipts are the ones a fresh page of history no longer shows.
         if len(pending) > 2000 and msg_id not in pending:
             pending.pop(next(iter(pending)))
         pending[msg_id] = (mode, target)
@@ -2483,8 +2325,6 @@ class T2TView(QWidget):
             "locals", profile.get("nid", ""), profile.get("linklocal", "")
         )
         if cid not in self._contacts.get("locals", {}):
-            # Keeping the description means a user who later searches this
-            # address sees the announced name rather than the raw linklocal.
             self.svc.remember_profile(profile)
             return
         self._add_contact_ui("locals", profile, peer.get("peer_id", ""), persist=False)
@@ -2496,24 +2336,16 @@ class T2TView(QWidget):
         kind = handled["kind"]
         sender = handled.get("sender") or {}
         if sender and self._is_own_profile(sender):
-            # Our own packet looped back (a relay, a LAN echo): it is not an
-            # incoming message and must not create a chat with ourselves.
             return
         if kind == "msg":
             payload = handled["payload"]
             sender = handled.get("sender") or {}
-            # The body is the sender's text, never a translation key; only the
-            # notice lines this client writes itself go through ``T``.
             text = str(payload.get("text") or "")
-            # route to contact
             mode, target = self._resolve_mode_and_target(sender, handled.get("transport", payload.get("transport", "")))
             self._add_contact_ui(mode, sender, peer_id)
             cid = self.svc.contact_id(mode, sender.get("nid", ""), sender.get("linklocal", ""))
             msg_id = str(payload.get("id") or uuid.uuid4())
             seen = self._seen_incoming.setdefault(cid, set()) if cid else set()
-            # A redelivery of a message already in the thread is acknowledged
-            # again (our receipt may be what was lost) but never shown twice,
-            # counted twice or rung twice.
             duplicate = msg_id in seen
             if not duplicate:
                 if cid:
@@ -2556,21 +2388,13 @@ class T2TView(QWidget):
                         }
                     )
                 if auto_open:
-                    # The header, pin and reply bar follow the new target, and the
-                    # line is drawn immediately instead of waiting on a history
-                    # query that may be slow or unavailable.
                     self._adopt_chat(mode, cid, target, sender)
                     self._mark_rendered(cid, msg_id)
                     self.chat.append(line)
-                # Nobody was looking: the badge counts it and the tray says so.  A
-                # chat that is on screen in a focused window is being read, so it
-                # never gains a badge — the sound above is its notification.
                 if not self._reader_present(cid):
                     if self.network._loop:
                         self.network.submit({"op": "bump_unread", "chat_id": cid})
                     self.message_notice.emit(str(sender.get("name") or T("member_unknown")), text)
-            # Stored → "delivered"; on screen → "read" as well.  A duplicate is
-            # acknowledged the same way because our first receipt may be gone.
             self._queue_receipt(cid, msg_id, mode, target)
         elif kind == "file_progress":
             sender = handled.get("sender") or {}
@@ -2644,8 +2468,6 @@ class T2TView(QWidget):
                     }
                 )
             if auto_open:
-                # Same as an incoming message: adopt the chat and draw the
-                # file now rather than wait on a history query.
                 self._adopt_chat(mode, cid, target, sender)
                 if line:
                     if fid:
@@ -2660,8 +2482,6 @@ class T2TView(QWidget):
                 )
             self._play_notify()
         elif kind == "file_error":
-            # A broken transfer used to disappear without a word, so the user
-            # waited for a file that could never arrive.
             sender = handled.get("sender") or {}
             if not sender:
                 return
@@ -2697,13 +2517,9 @@ class T2TView(QWidget):
                 return
             transport = handled["payload"].get("transport", "")
             mode, _target = self._resolve_mode_and_target(sender, transport)
-            # The key is worth keeping even for a stranger: it is what lets
-            # their first message be read.  It is not a reason to list them.
             self.svc.remember_profile(sender)
             cid = self.svc.contact_id(mode, sender.get("nid", ""), sender.get("linklocal", ""))
             if cid in self._contacts[mode]:
-                # Updating the contact stores their key — and sends whatever
-                # was waiting for it.
                 self._add_contact_ui(mode, sender, peer_id)
             ident = sender.get("linklocal", "") if mode == "locals" else sender.get("nid", "")
             queued_files = self._pending_files.pop((mode, str(ident or "")), [])
@@ -2714,13 +2530,11 @@ class T2TView(QWidget):
                             self._dispatch_file(mode, str(ident), fpath, fpath.stat().st_size, fp_photo, fp_video)
                     except OSError:
                         pass
-            # Answer with our own profile so the initiator gets our key too.
             self._maybe_send_presence(mode, sender, handled["payload"])
             self._update_crypto_status()
         elif kind == "call_offer":
             if not AIORTC_AVAILABLE:
                 self.chat.append("<i>Incoming call (aiortc not available - voice disabled)</i>")
-                # Send hangup
                 payload = handled["payload"]
                 sender = handled.get("sender") or payload.get("sender") or {}
                 transport = payload.get("transport", "enet")
@@ -2738,9 +2552,6 @@ class T2TView(QWidget):
             transport = handled["payload"].get("transport", "enet")
             target = sender.get("linklocal") if transport == "locals" else sender.get("nid", "")
             if self._call is not None or self._pending_call_payload is not None:
-                # Do not let a second caller steal an active call or replace
-                # the offer the user is already looking at.  Tell the caller
-                # this device is busy and keep the current state untouched.
                 pkt = t2t_proto.make_call_signal(
                     "call_hangup",
                     sdp="",
@@ -2767,7 +2578,6 @@ class T2TView(QWidget):
             )
         elif kind == "call_answer":
             if self._call and handled["payload"].get("call_id") == self._call.call_id:
-                # Somebody picked up: the ringback has done its job.
                 self._ringback.stop()
                 self._post_coroutine(
                     self._call.handle_answer(handled["payload"].get("sdp", ""))
@@ -2780,9 +2590,7 @@ class T2TView(QWidget):
                     self._call.add_ice(handled["payload"].get("candidate"))
                 )
             elif call_id:
-                # A trickled candidate can arrive before its offer.  Buffer it,
-                # but bounded: the id comes from the wire, so an endless stream
-                # of invented ids must not grow this dictionary forever.
+                # A trickled candidate can arrive before its offer.
                 if (
                     call_id not in self._pending_call_ice
                     and len(self._pending_call_ice) >= 8
@@ -2960,9 +2768,6 @@ class T2TView(QWidget):
             return
             
         call_id = str(uuid.uuid4())
-        # Capture the target now: ICE candidates are emitted asynchronously for
-        # seconds after the offer, and self.current_target may change if the user
-        # clicks another contact. Routing must stay pinned to the call peer.
         call_mode = self.current_mode
         call_target = self.current_target
 
@@ -2988,7 +2793,6 @@ class T2TView(QWidget):
                 is_initiator=True,
                 on_state=self._call_state_sig.emit,
                 on_flags=self._on_call_flags,
-                # The devices this account picked in Settings or in a voice room.
                 input_device=getattr(self.account, "input_device", None),
                 output_device=getattr(self.account, "output_device", None),
             )
@@ -3075,9 +2879,6 @@ class T2TView(QWidget):
         self._call_timeout.stop()
         self._accept_call(payload)
         if self._call is None:
-            # Accepting failed (no network loop, missing audio stack, a
-            # session error).  The timer is already stopped, so without this
-            # the window would ring forever with no way out.
             call_id = str(payload.get("call_id") or "")
             if call_id:
                 self._pending_call_ice.pop(call_id, None)

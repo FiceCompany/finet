@@ -38,22 +38,13 @@ import threading
 import time
 from typing import NamedTuple, Optional, Tuple
 
-#: A real network card with a gateway: reachable from the same network.
 TIER_PHYSICAL = 1
-#: A real card that currently routes nowhere.
 TIER_PHYSICAL_NO_GW = 2
-#: No better data than "this address exists".  Deliberately *below* a card the
-#: OS positively identified: an address nobody can classify must never outrank
-#: a real LAN card just because it happens to be the default route.
 TIER_UNKNOWN = 3
-#: VPN/tunnel: only its own members can reach it.
 TIER_TUNNEL = 4
-#: VMware/VirtualBox/Hyper-V host-only switches: only local VMs.
 TIER_VIRTUAL = 5
-#: Only this machine.
 TIER_LOOPBACK = 6
 
-#: Adapter names/descriptions that mean "no other device can reach this".
 _VIRTUAL_RE = re.compile(
     r"(vmware|vmnet|virtualbox|virtual pc|virtual adapter|virtual ethernet|"
     r"hyper-?v|vethernet|wsl|docker|podman|tailscale|radmin|hamachi|zerotier|"

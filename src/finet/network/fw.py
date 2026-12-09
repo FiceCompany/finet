@@ -55,9 +55,6 @@ def program_path() -> str:
 def _ps_str(value: str) -> str:
     return "'" + str(value).replace("'", "''") + "'"
 
-#: The ports other devices dial: the node (TCP), LAN discovery and NAT punch
-#: (UDP), and the Drop web handover range (TCP).  Built from the same
-#: constants the sockets bind, so the rules cannot drift from the listeners.
 def listen_rules() -> List[Tuple[int, str]]:
     from finet.core.config import (
         DEFAULT_TCP_PORT,
@@ -144,10 +141,6 @@ def repair_script(rules: Sequence[Tuple[int, str]], program: str = "") -> str:
         "   -Protocol $w.t -LocalPort $w.p -Profile Any | Out-Null"
         " }"
         "}"
-        # Older builds added a rule on every publish: one machine collected
-        # 69 copies of "Fi.Drop web 9410".  Collapse them to one working rule
-        # per name so the firewall does not grow forever, and never prompt for
-        # this cleanup: it only happens inside an already-elevated repair.
         "$legacy=Get-NetFirewallRule -DisplayName 'Fi.Drop web *' -ErrorAction SilentlyContinue;"
         "$legacy | Group-Object DisplayName | ForEach-Object {"
         " if($_.Count -gt 1){ $_.Group | Select-Object -Skip 1 | Remove-NetFirewallRule -ErrorAction SilentlyContinue }"
@@ -203,9 +196,6 @@ def repair_rules(rules: Optional[Sequence[Tuple[int, str]]] = None) -> bool:
     return _run_powershell(elevated, 120.0)
 
 
-#: Ports this run already proved reachable.  The Drop share asks this instead
-#: of paying a PowerShell probe on the GUI thread, and a positive answer is
-#: also what stops it from adding yet another duplicate rule.
 _verified: Dict[Tuple[int, str], bool] = {}
 _verified_lock = threading.Lock()
 

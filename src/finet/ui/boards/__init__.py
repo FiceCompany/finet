@@ -74,7 +74,6 @@ class CanvasWidget(QWidget):
         self.tool = tool
 
     def apply_remote_op(self, op: Dict[str, Any]) -> None:
-        # avoid duplicates
         oid = op.get("op_id")
         if oid and any(o.get("op_id") == oid for o in self.ops):
             return
@@ -87,8 +86,6 @@ class CanvasWidget(QWidget):
     def set_remote_cursor(self, author: str, x: float, y: float, color: str, name: str, snpid: str = "") -> None:
         if not author or not isinstance(x, (int, float)) or not isinstance(y, (int, float)):
             return
-        # Cursor packets are transient presence, not drawing operations.  Do
-        # not let a peer's old location/name stay on a freshly opened board.
         self.remote_cursors[author] = {
             "x": x, "y": y, "color": color, "name": name, "snpid": snpid,
             "expires_at": time.monotonic() + 3.0,
@@ -104,7 +101,6 @@ class CanvasWidget(QWidget):
                 self._paint_op(p, op)
             except Exception:
                 continue
-        # remote cursors
         now = time.monotonic()
         for author, c in list(self.remote_cursors.items()):
             if c.get("expires_at", 0) <= now:
@@ -119,11 +115,8 @@ class CanvasWidget(QWidget):
             name = str(c.get("name") or T("member_unknown"))
             snpid = c.get("snpid", "")
             display_text = f"{name} {snpid}" if snpid else name
-            # The marker may use the peer's colour, but text must remain
-            # readable on the dark board regardless of that colour.
             p.setPen(QPen(QColor("#ffffff"), 2))
             p.drawText(QPointF(c["x"] + 8, c["y"] - 4), display_text)
-        # preview
         if self._drawing and self._points:
             preview = {
                 "tool": self.tool,
@@ -186,7 +179,6 @@ class CanvasWidget(QWidget):
             rect = QRectF(QPointF(x0, y0), QPointF(x1, y1)).normalized()
             p.drawRect(rect)
             off = min(rect.width(), rect.height()) * 0.2
-            # back face offset
             p.drawRect(rect.translated(off, -off))
             p.drawLine(rect.topLeft(), rect.topLeft() + QPointF(off, -off))
             p.drawLine(rect.topRight(), rect.topRight() + QPointF(off, -off))
@@ -322,8 +314,6 @@ def _normalized_ops(ops: list[dict]) -> list[dict]:
             continue
         if op_id:
             seen.add(op_id)
-        # Older snapshots accidentally persisted cursor presence.  It must
-        # never be rendered as board content for a new viewer.
         if op.get("tool") == "cursor":
             continue
         if op.get("tool") and isinstance(op.get("coords") or [], list):
@@ -517,7 +507,6 @@ class BoardWindow(QMainWindow):
                 op.get("author_snpid", ""),
             )
             return
-        # Apply all operations regardless of author
         self.canvas.apply_remote_op(op)
 
 
@@ -528,8 +517,8 @@ class BoardsHubDialog(QDialog):
         self.boards = boards
         self.svc = board_service
         self.account = account
-        self.is_admin = False  # Will be set from server context
-        self.server_config = {}  # Will store server config
+        self.is_admin = False
+        self.server_config = {}
         self.setWindowTitle(T("boards"))
         self.resize(400, 300)
         layout = QVBoxLayout(self)
@@ -538,8 +527,6 @@ class BoardsHubDialog(QDialog):
             self._add_board_item(b)
         self.btn_new = QPushButton(T("new_board"))
         self.btn_open = QPushButton(T("board_open"))
-        # Enter must never accidentally create/open a board: these are not the
-        # dialog's default button and do not auto-trigger on Return.
         for _btn in (self.btn_new, self.btn_open):
             _btn.setAutoDefault(False)
             _btn.setDefault(False)
@@ -551,7 +538,6 @@ class BoardsHubDialog(QDialog):
         layout.addWidget(self.btn_open)
         self._windows: List[BoardWindow] = []
         
-        # Check if user is admin - need to get server config
         self._check_admin_rights()
 
     def _check_admin_rights(self) -> None:
@@ -570,8 +556,6 @@ class BoardsHubDialog(QDialog):
         self.setWindowTitle(T("boards"))
         self.btn_new.setText(T("new_board"))
         self.btn_open.setText(T("board_open"))
-        # The tooltip depends on rights and on the server config, so let the
-        # single place that owns that logic rebuild it.
         self._update_board_creation()
         for win in self._windows:
             win.retranslate()

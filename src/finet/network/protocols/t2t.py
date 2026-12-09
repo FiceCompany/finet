@@ -23,9 +23,6 @@ def make_msg(
     }
     if silent:
         payload["silent"] = True
-    # Only a real quote is carried: an absent or empty one would make every
-    # receiver show an empty line, and older builds would see a field they
-    # cannot fill.
     if isinstance(reply_to, dict) and reply_to.get("id"):
         payload["reply_to"] = reply_to
     return {
@@ -120,14 +117,13 @@ def make_call_signal(
         "transport": transport,
         "ts": time.time(),
     }
-    # Only call_state carries the flags; leaving them absent on offer/answer
-    # keeps the wire format for older peers unchanged.
+    # Only call_state carries the flags; leaving them absent on offer/answer keeps the wire format for older peer...
     if muted is not None:
         payload["muted"] = bool(muted)
     if deafened is not None:
         payload["deafened"] = bool(deafened)
     return {
-        "action": kind,  # call_offer | call_answer | call_ice | call_hangup | call_state
+        "action": kind,
         "protocol": "/finet/t2t/1.0.0",
         "payload": payload,
     }

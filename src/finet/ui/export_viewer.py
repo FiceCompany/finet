@@ -26,7 +26,6 @@ from PyQt6.QtWidgets import (
 from finet.core import chat_export
 from finet.ui.i18n import T
 
-#: Both formats are offered everywhere the viewer asks for a file.
 def _export_filter() -> str:
     return (
         f"{T('export_chats_fijson')} (*.fijson);;"
@@ -43,8 +42,6 @@ class FijsonViewerDialog(QDialog):
         self.resize(760, 560)
         self._path = ""
         self._payload: Dict[str, Any] = {}
-        #: A passphrase supplied by the caller (tests, drag-and-drop): still
-        #: verified by opening, and never written anywhere.
         self._password = password
 
         layout = QVBoxLayout(self)

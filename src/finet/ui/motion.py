@@ -65,14 +65,11 @@ from finet.ui import glass
 
 logger = logging.getLogger("finet.ui.motion")
 
-#: The only theme that animates.  Kept as a name instead of a flag so a future
-#: sheet can opt in by joining this tuple without touching themes.py again.
 MOTION_THEMES = ("Modern-like",)
 
 ACCENT = "#22d3ee"
 ONLINE = "#4ade80"
 OFFLINE = "#5c6178"
-#: ACCENT as RGB, for the alpha-blended overlays that paint it directly.
 _ACCENT_RGB = (34, 211, 238)
 
 _FADE_MS = 170
@@ -82,8 +79,6 @@ _SHEEN_MS = 2600
 _DIALOG_MS = 150
 _MENU_MS = 110
 _WINDOW_MS = 200
-#: The sheen that drifts across the app bar of the shell, like the highlight on
-#: a pane of glass.  Slow enough to be noticed only out of the corner of the eye.
 _SHEEN_BAR_MS = 9000
 _FOCUS_MS = 150
 _PULSE_MS = 1300
@@ -91,8 +86,6 @@ _HOVER_IN_MS = 100
 _HOVER_OUT_MS = 160
 _GLIDE_MS = 190
 
-#: Fields whose focus ring fades in.  Kept as a tuple so the event filter can
-#: answer in one isinstance call.
 _INPUTS = (QLineEdit, QTextEdit, QPlainTextEdit, QComboBox, QAbstractSpinBox)
 
 _manager: "MotionManager | None" = None
@@ -292,9 +285,6 @@ class _TabUnderline(QWidget):
         self._anim.setDuration(_UNDERLINE_MS)
         self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         self._anim.valueChanged.connect(self._advance)
-        # A slow highlight travels along the selected underline so the active
-        # tab reads as live signal rather than a static rule.  One loop per tab
-        # bar, started only while the line is visible and stopped on shutdown.
         self._sheen = QVariantAnimation(self)
         self._sheen.setStartValue(0.0)
         self._sheen.setEndValue(1.0)
@@ -320,7 +310,6 @@ class _TabUnderline(QWidget):
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor(ACCENT))
         painter.drawRoundedRect(self._line, 1.5, 1.5)
-        # The travelling sheen: a soft white band clipped to the line.
         width = self._line.width()
         if width > 0:
             centre = self._line.x() + width * self._sheen_phase
@@ -333,7 +322,6 @@ class _TabUnderline(QWidget):
             painter.drawRoundedRect(self._line, 1.5, 1.5)
 
     def slide_to(self, target: QRect, animate: bool = True) -> None:
-        # Python attributes can retain wrappers after Qt deletes their objects.
         if sip.isdeleted(self) or sip.isdeleted(self._anim):
             return
         bar = self.parentWidget()
@@ -550,8 +538,6 @@ class _BarSheen(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setPen(Qt.PenStyle.NoPen)
         band = max(60.0, self.width() * 0.22)
-        # Travel from well before the left edge to well past the right one, so
-        # the band enters and leaves instead of appearing out of nowhere.
         centre = -band + (self.width() + 2 * band) * self._phase
         sheen = QLinearGradient(centre - band, 0.0, centre + band, 0.0)
         sheen.setColorAt(0.0, QColor(255, 255, 255, 0))
@@ -641,8 +627,6 @@ class MotionManager(QObject):
                         widget.currentChanged.disconnect(self._on_tab_changed)
                     except (TypeError, RuntimeError):
                         pass
-                # Detach references before deleteLater: a tab change or restyle
-                # can arrive while the old overlay is awaiting destruction.
                 for attr in ("_finet_motion_watched", "_finet_motion_underline"):
                     if hasattr(widget, attr):
                         delattr(widget, attr)
@@ -665,13 +649,8 @@ class MotionManager(QObject):
         kind = event.type()
         if kind == QEvent.Type.Show:
             if isinstance(obj, QWidget) and obj.isWindow():
-                # Every window asks for the OS glass backdrop once: the panels
-                # are translucent, and without something behind them "glass"
-                # is just a lighter rectangle.
                 try:
                     glass.apply(obj, transient=isinstance(obj, QMenu))
-                    # The OS blur is only half of the glass: the other half is
-                    # having light behind the panels on machines without Mica.
                     glass.install_backdrop(obj)
                 except Exception:  # noqa: BLE001 - a lost backdrop is cosmetic
                     logger.debug("glass backdrop failed", exc_info=True)
@@ -688,9 +667,6 @@ class MotionManager(QObject):
                 and not isinstance(obj, QMenu)
                 and not isinstance(obj.parent(), QComboBox)
             ):
-                # The main windows arrive with a short fade as well; a hard cut
-                # from a login screen to a 1100x700 client is the least elegant
-                # moment in the whole app.
                 self._fade_window(obj)
             elif isinstance(obj, QMenu):
                 self._fade(obj, _MENU_MS)
@@ -699,8 +675,6 @@ class MotionManager(QObject):
                 and obj.isWindow()
                 and isinstance(obj.parent(), QComboBox)
             ):
-                # A drop-down list is a popup QFrame owned by the combo box,
-                # not a QMenu; the same short fade keeps every popup consistent.
                 self._fade(obj, _MENU_MS)
         elif kind == QEvent.Type.MouseButtonPress:
             if (
@@ -723,8 +697,6 @@ class MotionManager(QObject):
             if isinstance(obj, QAbstractButton):
                 self._hover_out(obj)
         elif kind == QEvent.Type.FocusIn:
-            # The composer draws its own focus bloom around the whole pill; a
-            # second ring inside the field would read as a double border.
             if (
                 isinstance(obj, _INPUTS)
                 and obj.isVisible()
@@ -741,8 +713,6 @@ class MotionManager(QObject):
                     Qt.FocusReason.ShortcutFocusReason,
                 )
             ):
-                # Mouse clicks focus buttons too; a ring on every click would
-                # flicker, so only keyboard navigation gets the accent ring.
                 self._focus_in(obj)
         elif kind == QEvent.Type.FocusOut:
             if isinstance(obj, (_INPUTS, QAbstractButton)):
@@ -779,8 +749,6 @@ class MotionManager(QObject):
         self._sync_underline(bar)
 
     def _queue_initial_underline(self, tabs: QTabWidget) -> None:
-        # Pages are laid out after the tab widget itself sees Show.  Both Qt
-        # objects may have been destroyed before this callback is dispatched.
         QTimer.singleShot(
             0,
             lambda: self._sync_underline(tabs.tabBar())
@@ -906,8 +874,6 @@ class MotionManager(QObject):
         if widget is None or not widget.isVisible():
             return
         if widget.graphicsEffect() is not None:
-            # Somebody else already paints through an effect; two stacked
-            # effects would double the compositing cost for no visual gain.
             return
         effect = QGraphicsOpacityEffect(widget)
         effect.setProperty("finetMotion", True)
@@ -968,9 +934,6 @@ class MotionManager(QObject):
                 logger.debug("app-bar sheen failed", exc_info=True)
 
     def _fade_dialog(self, dialog: QDialog) -> None:
-        # A QGraphicsOpacityEffect turns the window into an offscreen pixmap;
-        # native video surfaces cannot be composited that way and would flash
-        # black, so those windows keep their immediate appearance.
         if any(type(child).__name__ == "QVideoWidget" for child in dialog.findChildren(QWidget)):
             return
         self._fade(dialog)

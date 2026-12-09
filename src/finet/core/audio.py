@@ -13,12 +13,10 @@ from typing import Iterable
 
 logger = logging.getLogger(__name__)
 
-#: Formats offered in the pickers and accepted from the file dialog.
 AUDIO_SUFFIXES = frozenset({".ogg", ".wav", ".mp3", ".flac", ".m4a", ".opus"})
 
 DEFAULT_NOTIFY_SOUND = "reg-notif-sound.ogg"
 DEFAULT_CALL_SOUND = "reg-call-sound.ogg"
-#: Fixed, non-configurable tone played while an outgoing call rings.
 RINGBACK_SOUND = "ringback.wav"
 
 NOTIFY_LIMIT_SECONDS = 2.0

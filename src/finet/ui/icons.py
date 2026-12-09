@@ -14,9 +14,7 @@ from PyQt6.QtCore import QByteArray, QRectF, Qt
 from PyQt6.QtGui import QIcon, QImage, QPainter, QPixmap
 from PyQt6.QtSvg import QSvgRenderer
 
-#: Neutral that stays legible on every Modern-like surface step.
 NEUTRAL = "#c9cede"
-#: The Modern-like accent — the selected tab and active glyphs borrow it.
 ACCENT = "#22d3ee"
 
 _TEMPLATE = (
@@ -25,7 +23,6 @@ _TEMPLATE = (
     "{body}</svg>"
 )
 
-#: name -> inner SVG.  Stroke-only unless a dot is meant to be solid.
 ICONS = {
     "chat": (
         "<path d='M4 6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H9l-5 4z'/>"
@@ -62,9 +59,6 @@ ICONS = {
         "<circle cx='12' cy='18' r='2'/>"
         "<path d='M7.5 6h9M6.5 7.8l4 8.4M17.5 7.8l-4 8.4'/>"
     ),
-    # A real gear: a toothed ring around a hub.  The previous glyph was a
-    # circle with eight ticks, i.e. a sun, and it read as "brightness" rather
-    # than "settings" in the tab bar.
     "settings": (
         "<path d='M19.1 14.6a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06"
         "a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.03 1.56V21a2 2 0 1 1-4 0v-.1"
@@ -81,15 +75,6 @@ ICONS = {
         "<circle cx='12' cy='8' r='3.4'/>"
         "<path d='M5 20a7 7 0 0 1 14 0'/>"
     ),
-    # Solid paper plane with a notch at the fold, the shape every messenger
-    # converged on.  The old one was an open outline whose left edge ran
-    # outside the round button.
-    # Solid paper plane: nose, tail corner, the notch at the fold, wing tip.
-    # The old glyph was an open outline whose corner ran outside the round
-    # send button, which is why it looked skewed.
-    # An up arrow in a circle: the shape every modern composer uses, and the
-    # one the user asked for.  Drawn a little heavier than the tab glyphs so it
-    # stays legible at 18 px on the cyan disc.
     "send": (
         "<path d='M12 19.2V5.4' stroke-width='2.1'/>"
         "<path d='M5.9 11.3 12 5.2l6.1 6.1' stroke-width='2.1'/>"
@@ -161,7 +146,6 @@ ICONS = {
     "activity": "<path d='M3 12h4l2.5-6 4 12 2.5-6h5'/>",
 }
 
-#: Tab translation key -> glyph, so the shell and the retranslate path agree.
 TAB_ICON_BY_KEY = {
     "tab_t2t": "chat",
     "tab_bay": "bay",

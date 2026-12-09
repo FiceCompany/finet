@@ -231,12 +231,7 @@ class NetworkSettingsTab(QWidget):
         self.on_active_networks_changed = on_active_networks_changed
         self.on_dht_servers_changed = on_dht_servers_changed
         self.on_allow_inbound = on_allow_inbound
-        #: Last live snapshot, so a language switch can re-render the composite
-        #: lines (scope list, router measurements) without waiting for a round.
         self._last_snapshot: dict = {}
-        #: When the UAC prompt was requested.  While it is open the button stays
-        #: disabled instead of inviting a second prompt, but a denied prompt
-        #: must give the button back instead of leaving it dead forever.
         self._fw_pending_until = 0.0
         self._diag_dialog: NetworkDiagnosticsDialog | None = None
 
@@ -344,8 +339,6 @@ class NetworkSettingsTab(QWidget):
             multi_network=multi,
         )
         if mode == TRANSPORT_CONNECTIONS or TRANSPORT_CONNECTIONS in extras:
-            # Choosing or adding this method is itself an explicit request for
-            # the tab.
             updates["connections_tab"] = True
         if mode == TRANSPORT_SERVER:
             updates["own_server"] = self.own_server.text().strip()
@@ -363,8 +356,6 @@ class NetworkSettingsTab(QWidget):
         page = QWidget()
         outer = QVBoxLayout(page)
         outer.setContentsMargins(0, 0, 0, 0)
-        # The content is taller than a small window once every method's controls
-        # exist, so it lives in a scroll area; the chooser above stays compact.
         scroll = QScrollArea(self)
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -504,9 +495,6 @@ class NetworkSettingsTab(QWidget):
         self.dht_routers_caption = QLabel(T("conn_dht_routers"))
         dht_form.addRow(self.dht_routers_caption, self.dht_routers)
 
-        # The public routers belong to other people, and saying so plainly is
-        # both honest and what keeps the feature lawful: nothing here is Fice's
-        # network, and no DHT content is hosted or moderated by the client.
         self.dht_notice = QLabel(T("conn_dht_notice"))
         self.dht_notice.setWordWrap(True)
         self.dht_notice.setTextFormat(Qt.TextFormat.PlainText)
@@ -546,10 +534,6 @@ class NetworkSettingsTab(QWidget):
         lay.addWidget(self.bootstrap_box)
 
         # ── incoming connections ────────────────────────────────────────────
-        # Windows Firewall blocks unsolicited inbound by default, and without a
-        # rule nobody can dial this node: chats queue, Drops say "unreachable"
-        # and the mesh looks broken while nothing is.  Shown only when blocked,
-        # with the one click that opens the port.
         self.fw_box = QGroupBox(T("net_fw_group"))
         fw_lay = QVBoxLayout(self.fw_box)
         self.fw_label = QLabel(T("net_fw_blocked"))
@@ -588,11 +572,6 @@ class NetworkSettingsTab(QWidget):
         self.btn_server_apply = QPushButton(T("net_server_apply"))
         self.btn_server_apply.clicked.connect(self._on_server_apply)
         server_form.addRow("", self.btn_server_apply)
-        # Everything else on this tab writes through the moment it loses focus;
-        # the address is the one field that needs the button, so it is the one
-        # field worth reminding about.
-        # The close prompt's Save must apply the address, not silently do
-        # nothing because this bar has no button of its own.
         self.unsaved = UnsavedBar(self._on_server_apply, show_button=False)
         self.unsaved.watch(self.own_server, self.turn_servers)
         server_form.addRow(self.unsaved)
@@ -651,8 +630,6 @@ class NetworkSettingsTab(QWidget):
         self.server_box.setVisible(
             mode == TRANSPORT_SERVER or (dht_family and TRANSPORT_SERVER in extras)
         )
-        # A client of somebody else's server relays through that server, so the
-        # "act as a relay" switch would be a lie there.
         self.relay_box.setVisible(mode != TRANSPORT_SERVER)
         custom = (
             mode in (TRANSPORT_AUTO, TRANSPORT_DHT, TRANSPORT_CONNECTIONS)
@@ -689,8 +666,6 @@ class NetworkSettingsTab(QWidget):
         if active is not None:
             wanted = set(active)
             return [token for token in NETWORK_EXTRAS if token in wanted]
-        # An account saved before the quick setup: materialise the old union so
-        # the rows show what the node is actually doing.
         if not bool(getattr(self.account, "multi_network", False)):
             return []
         extras = [TRANSPORT_CONNECTIONS]
@@ -769,8 +744,6 @@ class NetworkSettingsTab(QWidget):
         try:
             update_mutable_profile(self.account, self.password, **kwargs)
         except Exception as exc:  # noqa: BLE001 - the field still applies live
-            # No modal: this is reachable from a focus-out, and a dialog on a
-            # headless run would block forever.
             logger.warning("could not persist network settings: %s", exc)
 
     @staticmethod
@@ -900,8 +873,6 @@ class NetworkSettingsTab(QWidget):
         self.btn_fw_allow.setEnabled(False)
         self.fw_label.setText(T("net_fw_asking"))
         if callable(self.on_allow_inbound):
-            # A prompt can stay open for a while, but not forever: after this
-            # window a denied request must not leave the control disabled.
             self._fw_pending_until = time.monotonic() + 90.0
             self.on_allow_inbound()
         else:
@@ -981,8 +952,6 @@ class NetworkSettingsTab(QWidget):
         detail = T(
             "conn_dht_detail",
             seeds=dht.get("seeds", 0),
-            # Two numbers, because they answer two different questions: live
-            # nIDs we hold a connection to, and addresses the DHT advertises.
             nodes=int(snapshot.get("finet_nodes") or 0),
             dht_nodes=dht.get("responding_nodes", 0),
             finet=int(snapshot.get("finet_addresses") or dht.get("finet_peers") or 0),
@@ -999,8 +968,6 @@ class NetworkSettingsTab(QWidget):
                 enc=int(snapshot.get("peers_encrypted") or 0),
                 peers=int(snapshot.get("peers") or 0),
             )
-        # A blocked port is the single most common reason "nothing connects";
-        # say so instead of leaving the user to guess.
         blocked = not bool(snapshot.get("fw_ok", True))
         self.fw_box.setVisible(blocked)
         if blocked:
@@ -1011,7 +978,6 @@ class NetworkSettingsTab(QWidget):
                 T("net_fw_asking") if waiting else T("net_fw_blocked")
             )
         else:
-            # The rule is in place; the next blocked snapshot starts clean.
             self._fw_pending_until = 0.0
 
         self.dht_state_label.setText(f"{mark} {self._state_word(state)} — {detail}")
@@ -1244,8 +1210,6 @@ class NetworkSettingsTab(QWidget):
         self.relay_box.setTitle(T("conn_relay_group"))
         self.relay_enabled.setText(T("conn_relay_serve"))
         self.role_help.setText(T("conn_role_help"))
-        # Rewriting an entry where nothing changed still makes Qt re-read the
-        # row, so only the labels that are actually different are touched.
         for index, key in enumerate(("conn_dht_mainline", "conn_dht_custom")):
             text = T(key)
             if self.dht_network.itemText(index) != text:

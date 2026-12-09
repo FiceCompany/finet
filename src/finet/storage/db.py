@@ -26,46 +26,24 @@ from finet.core.crypto import aes_decrypt, aes_encrypt, sha256_bytes
 
 logger = logging.getLogger(__name__)
 
-#: Marks a value sealed for storage.  Anything else is a legacy plaintext row.
 AT_REST_PREFIX = "enc1:"
-#: Escapes plaintext that itself starts with a storage marker, so a message
-#: reading ``enc1:…`` is stored and returned verbatim instead of being mistaken
-#: for ciphertext and silently dropped.
 _AT_REST_ESCAPE = "enc0:"
 _AT_REST_SALT = b"finet.db.at-rest.v1"
 _AT_REST_AAD = b"finet.db.server-secret.v1"
-#: Each kind of text carries its own context so a sealed blob from one column
-#: cannot be pasted into another and still decrypt.
 _BODY_AAD = b"finet.db.message-body.v1"
 _META_AAD = b"finet.db.message-meta.v1"
 _PREVIEW_AAD = b"finet.db.contact-preview.v1"
 _DRAFT_AAD = b"finet.db.chat-draft.v1"
 _PROFILE_AAD = b"finet.db.contact-profile.v1"
 
-#: AES-GCM output is a 12-byte nonce followed by ciphertext and a 16-byte tag,
-#: so anything shorter cannot be a sealed blob.  The check distinguishes a
-#: legacy plaintext value that merely starts with ``enc1:`` from real ciphertext.
 _MIN_SEALED_BYTES = 28
 
-#: How many newest rows a search is willing to decrypt looking for a match.
-#: Chat history is read linearly by the UI and searched rarely; the cap keeps a
-#: damaged or enormous database from pinning the storage thread, and reaching it
-#: is logged instead of quietly reported as "no more results".
 SEARCH_SCAN_ROWS = 50_000
 
-#: How many messages a full-conversation reload may pull at once.  A chat pane
-#: renders its whole document on every refresh, so this bounds what the UI is
-#: asked to hold rather than what the database can read.
 FULL_HISTORY_ROWS = 5_000
 
-#: How many messages one page of a restored conversation carries.  Opening a
-#: chat shows its end; the caller scrolls further back with ``before_ts``.
 HISTORY_PAGE_ROWS = 200
 
-#: How long an unacknowledged message stays in the outbox.  A week is long
-#: enough for a recipient's holiday and short enough that a queue never grows
-#: without bound; after that the row is shown as failed instead of pretending
-#: the message might still land.
 OUTBOX_TTL = 7 * 24 * 3600
 
 
@@ -152,11 +130,6 @@ CREATE TABLE IF NOT EXISTS outbox (
 );
 """
 
-#: Columns every table is expected to have.  A database written by an older
-#: build may hold a table created before a column was introduced; ``CREATE
-#: TABLE IF NOT EXISTS`` leaves such a table untouched, and any statement that
-#: mentions the missing column then fails at runtime (the bare "no such column"
-#: dialog).  ``_migrate_schema`` adds what is missing before anything reads it.
 SCHEMA_COLUMNS: Dict[str, Dict[str, str]] = {
     "contacts": {
         "id": "TEXT",
@@ -233,8 +206,6 @@ SCHEMA_COLUMNS: Dict[str, Dict[str, str]] = {
     },
 }
 
-#: Insert targets that use ``ON CONFLICT(<column>)``.  A legacy table without a
-#: primary key rejects that clause, so a unique index stands in for it.
 _CONFLICT_KEYS: Dict[str, str] = {
     "contacts": "id",
     "messages": "id",
@@ -253,8 +224,6 @@ SCHEMA_INDEX_STATEMENTS = (
 
 SCHEMA_INDEXES = ";\n".join(SCHEMA_INDEX_STATEMENTS) + ";\n"
 
-#: Kept for callers that only want the full definition; ``Database.open`` runs
-#: the two halves separately so columns can be added between them.
 SCHEMA = SCHEMA_TABLES + "\n" + SCHEMA_INDEXES
 
 
@@ -324,13 +293,7 @@ class Database:
         self.path = path or (DATA_DIR / "finet.db")
         self._db: Optional[aiosqlite.Connection] = None
         material = bytes(secret) if isinstance(secret, (bytes, bytearray)) else str(secret or "").encode()
-        # A keyed hash: the secret itself is never used as an AES key, and the
-        # label keeps this key separate from every other use of the account.
         self._at_rest_key = sha256_bytes(_AT_REST_SALT, material) if material else b""
-        #: The account this database belongs to.  A chat with oneself is not a
-        # conversation: it appears when a node meets its own announcement, and
-        # older shared databases are full of those rows.  With the identity
-        # here every write, read and one-off purge can recognise one.
         self._owner_nid = str(getattr(owner, "nid", "") or "")
         self._owner_linklocal = str(getattr(owner, "linklocal", "") or "")
         self.recovered_backup: Optional[Path] = None
@@ -415,9 +378,6 @@ class Database:
                     "Database %s: added missing column %s.%s", self.path, table, name
                 )
 
-            # ``ON CONFLICT(<key>)`` needs a primary key or a unique index.  Old
-            # tables were created without one, which would make every upsert
-            # raise "ON CONFLICT clause does not match any PRIMARY KEY".
             key = _CONFLICT_KEYS.get(table)
             if not key or key not in present:
                 continue
@@ -478,14 +438,7 @@ class Database:
         self._db.row_factory = aiosqlite.Row
         if check_integrity and not await self._verify_integrity():
             raise sqlite3.DatabaseError("PRAGMA quick_check failed")
-        # Write-ahead logging: the GUI thread reads the history while the
-        # network thread writes it, and under the default rollback journal
-        # every commit waited for a full fsync while a reader blocked a writer.
-        # ``synchronous=NORMAL`` keeps the durability that matters (a crash may
-        # lose the last transaction, never the database) and ``busy_timeout``
-        # turns a lock collision into a short wait instead of an immediate
-        # "database is locked".  A filesystem that refuses WAL (a network
-        # share) keeps the previous behaviour: the account still opens.
+        # Write-ahead logging: the GUI thread reads the history while the network thread writes it, and under the def...
         for pragma in (
             "PRAGMA journal_mode=WAL",
             "PRAGMA synchronous=NORMAL",
@@ -499,14 +452,9 @@ class Database:
                 logger.warning(
                     "Database %s: %s failed", self.path, pragma, exc_info=True
                 )
-        # A deleted row, a sealed draft and an old message body must not be
-        # left recoverable in free pages: overwrite freed content with zeros
-        # instead of only unlinking it from the b-tree.
         await self._db.execute("PRAGMA secure_delete=ON")
         await self._db.executescript(SCHEMA_TABLES)
         await self._migrate_schema()
-        # An index is an optimisation, never a reason to refuse to open the
-        # account: a damaged or unexpected table is logged and the app runs.
         for statement in SCHEMA_INDEX_STATEMENTS:
             try:
                 await self._db.execute(statement)
@@ -559,8 +507,6 @@ class Database:
             return text
         if not self._at_rest_key:
             if text.startswith((_AT_REST_ESCAPE, AT_REST_PREFIX)):
-                # Unkeyed DBs still escape values starting with storage markers so
-                # _open() returns the original text verbatim.
                 return _AT_REST_ESCAPE + base64.b64encode(text.encode("utf-8")).decode("ascii")
             return text
         blob = aes_encrypt(self._at_rest_key, text.encode("utf-8"), aad)
@@ -577,11 +523,8 @@ class Database:
         if not text.startswith(AT_REST_PREFIX):
             return text
         if not _is_sealed_blob(text):
-            # A legacy plaintext row that merely starts with ``enc1:``.
             return text
         if not self._at_rest_key:
-            # Sealed with an identity we do not hold (another account's file or
-            # a locked session).  Never hand the ciphertext back as a key.
             return ""
         try:
             blob = base64.b64decode(text[len(AT_REST_PREFIX):])
@@ -664,7 +607,6 @@ class Database:
     # ── contacts ────────────────────────────────────────────────────────────
     async def upsert_contact(self, contact: Dict[str, Any]) -> None:
         if self.is_own_contact(contact):
-            # A node's own announcement must never become a conversation.
             return
         await self.db.execute(
             """
@@ -901,8 +843,6 @@ class Database:
                     "UPDATE messages SET meta_json=? WHERE id=?",
                     (self._seal(json.dumps(meta), _META_AAD), msg_id),
                 )
-        # Read/delivered facts are no longer needed by the queue window after
-        # a day; failed rows stay long enough to be noticed and retried.
         await self.db.execute(
             "DELETE FROM outbox WHERE status IN ('read','delivered') AND updated_ts<?",
             (now - 86400.0,),
@@ -928,9 +868,6 @@ class Database:
         ts = ts or time.time()
         meta = dict(meta or {})
         if direction == "out":
-            # A receipt can arrive before the UI's save command does.  Merging
-            # the outbox state here keeps the stored message from showing
-            # "queued" for a message that is already read.
             cur = await self.db.execute(
                 "SELECT status FROM outbox WHERE id=?", (msg_id,)
             )

@@ -23,9 +23,6 @@ except ImportError:
 
 from finet.network.webrtc.voice import VoiceActivityDetector
 
-# A multi-party WebRTC room needs an SFU or a managed peer mesh.  Until that
-# transport exists, callers must disable room join instead of pretending that
-# signaling or raw PCM is an active voice session.
 try:
     from finet.network.webrtc.session import AIORTC_AVAILABLE, AUDIO_IO_AVAILABLE
     VOICE_ROOM_WEBRTC_AVAILABLE = AIORTC_AVAILABLE and AUDIO_IO_AVAILABLE
@@ -88,7 +85,6 @@ class VoiceRoom:
             if speech != self._speaking:
                 self._speaking = speech
                 self.on_speaking(speech)
-            # Audio frames are intentionally not emitted over JSON.
 
         try:
             assert sd is not None
@@ -151,7 +147,6 @@ class VoiceRoom:
                 return
             with self._play_lock:
                 self._play_queue.append(arr)
-                # Avoid unbounded latency/memory when network stalls.
                 if len(self._play_queue) > 24:
                     del self._play_queue[: len(self._play_queue) - 24]
         except Exception as e:

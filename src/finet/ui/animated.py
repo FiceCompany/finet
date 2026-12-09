@@ -28,22 +28,13 @@ from PyQt6.QtGui import (
 
 logger = logging.getLogger("finet.ui.animated")
 
-#: Custom object/property ids.  They only have to be unique inside one document
-#: and must not collide with Qt's own object types (which stop at UserObject).
 GIF_OBJECT_TYPE = QTextFormat.ObjectTypes.UserObject.value + 1
 GIF_ID_PROPERTY = QTextFormat.Property.UserProperty.value + 1
 
-#: Widest a GIF is allowed to be drawn, in pixels.
 MAX_WIDTH = 320
 
-#: How many GIFs animate at once in a single chat.  Beyond this, the oldest
-#: animated GIF is evicted down to a still frame so a busy room cannot melt
-#: the GUI thread — new GIFs must still animate rather than freeze forever.
 MAX_ANIMATED = 12
 
-#: How many evicted still frames to keep drawable.  Their movies are gone, but
-#: the document objects remain, and drawing nothing would leave blank holes
-#: where the GIFs were.
 MAX_STILLS = 64
 
 
@@ -55,7 +46,6 @@ class GifObjectHandler(QObject, QTextObjectInterface):
         self.view = view
         self._movies: Dict[str, QMovie] = {}
         self._sizes: Dict[str, QSize] = {}
-        #: Insertion-ordered id -> last frame, for GIFs evicted from animation.
         self._stills: Dict[str, "QPixmap"] = {}
         self._registered = False
 
@@ -82,7 +72,7 @@ class GifObjectHandler(QObject, QTextObjectInterface):
         try:
             self.view.viewport().update()
         except RuntimeError:
-            pass  # the view was destroyed
+            pass
 
     def add(self, gif_id: str, path: Path) -> Optional[QSize]:
         """Register a GIF for drawing; returns its scaled size, or ``None``."""
@@ -103,13 +93,7 @@ class GifObjectHandler(QObject, QTextObjectInterface):
                 QSize(MAX_WIDTH, MAX_WIDTH * 4), Qt.AspectRatioMode.KeepAspectRatio
             )
             if len(self._movies) >= MAX_ANIMATED:
-                # The busiest GIFs are usually the newest ones a user just
-                # posted: retire the oldest, down to its last frame, rather
-                # than refusing the new one forever.
                 self._evict_oldest()
-            # Scale inside the decoder: currentPixmap() then already comes back
-            # at the target size, so drawObject does not have to smooth-scale a
-            # full-resolution frame on every one of the ~20 repaints a second.
             movie.setScaledSize(scaled)
             movie.frameChanged.connect(self._on_frame)
             movie.start()
@@ -134,8 +118,6 @@ class GifObjectHandler(QObject, QTextObjectInterface):
         if still is not None and not still.isNull():
             self._stills[gif_id] = still
             while len(self._stills) > MAX_STILLS:
-                # An oldest still loses its drawable object entirely; a blank
-                # slot in old scrollback is the accepted cost of the cap.
                 self._stills.pop(next(iter(self._stills)))
 
     def forget(self, gif_id: str) -> None:
@@ -169,10 +151,6 @@ class GifObjectHandler(QObject, QTextObjectInterface):
             pixmap = self._stills.get(gif_id)
         if pixmap is None or pixmap.isNull():
             return
-        # The movie already decodes at the target size (see add), so the frame
-        # normally matches the rect exactly and is drawn as-is.  A still or a
-        # rect that drifted is rescaled with the fast transform — smooth
-        # scaling here ran on every frame and stalled the GUI thread.
         target = rect.size().toSize()
         if pixmap.size() != target:
             pixmap = pixmap.scaled(

@@ -28,9 +28,6 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_ICON_TOKEN = "logo-icon.ico"
 
-#: (token, display name).  ``logo-icon.ico`` is a real multi-size ICO; the
-#: other ``.ico`` files in the folder are mislabelled JPEGs, so their PNG twins
-#: are used instead.
 _BUILTIN_ORDER: Tuple[Tuple[str, str], ...] = (
     ("logo-icon.ico", "Fi.Net"),
     ("logo-icon-blueretro.png", "Blue Retro"),
@@ -102,8 +99,6 @@ def icon_path(token: str) -> Optional[Path]:
     return candidate if candidate.is_file() else None
 
 
-#: Corner radius as a fraction of the tile side.  Kept below the logo's own
-#: tile radius so clipping never bites into an icon's artwork.
 _CORNER_RATIO = 0.18
 _ICON_SIZES = (16, 24, 32, 48, 64, 128, 256)
 

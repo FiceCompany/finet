@@ -45,8 +45,6 @@ except ImportError:
 try:
     import sounddevice as sd
 except (ImportError, OSError):
-    # On Linux the import raises OSError when the system PortAudio library is
-    # missing; that must disable audio only, not the video stack above.
     sd = None  # type: ignore
 
 AUDIO_IO_AVAILABLE = VIDEO_IO_AVAILABLE and sd is not None
@@ -74,19 +72,11 @@ class MicrophoneAudioTrack(MediaStreamTrack):  # type: ignore[misc]
         self.channels = channels
         self.frame_samples = frame_samples
         if loop is not None:
-            # Explicit loop (the network thread's).  A track built on the GUI
-            # thread — the screen share does exactly that — has no running
-            # loop there, and the fallback below would hand the capture
-            # callback a loop that never runs, so every queued frame would
-            # vanish and the stream would publish perfect silence.
             self._loop = loop
         else:
             try:
                 self._loop = asyncio.get_running_loop()
             except RuntimeError:
-                # Constructed outside a running loop (Python 3.12+ removed the
-                # implicit loop, so get_event_loop() would raise).  Fall back to any
-                # current loop and only create one as a last resort.
                 try:
                     self._loop = asyncio.get_event_loop_policy().get_event_loop()
                 except RuntimeError:
@@ -94,8 +84,6 @@ class MicrophoneAudioTrack(MediaStreamTrack):  # type: ignore[misc]
         self._queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=8)
         self._pts = 0
         self.muted = False
-        # "Modif.Golosa" — the giant/nuclear joke effect.  Built lazily so the
-        # normal path pays nothing when the checkbox is off.
         self._fx: Optional[VoiceModifier] = None
         self._fx_enabled = False
         self._on_activity = on_activity
@@ -105,9 +93,6 @@ class MicrophoneAudioTrack(MediaStreamTrack):  # type: ignore[misc]
         self._vad = VoiceActivityDetector(sample_rate=sample_rate, mode=2, energy_threshold=150.0)
         self._stream = self._open_stream_guarded(device, sample_rate, channels, frame_samples)
 
-    #: A wedged audio driver can take arbitrarily long to answer
-    #: ``sd.InputStream``.  Opening it on the calling thread froze the GUI for
-    #: the whole screen-share path, so the open is bounded and backgrounded.
     OPEN_TIMEOUT = 4.0
 
     def _open_stream_guarded(self, device, sample_rate: int, channels: int, frame_samples: int):
@@ -204,9 +189,6 @@ class MicrophoneAudioTrack(MediaStreamTrack):  # type: ignore[misc]
     def _callback(self, indata, frames, time_info, status) -> None:
         if status:
             logger.debug("microphone status: %s", status)
-        # VAD drives the presence indicator.  Audio itself remains a normal
-        # Opus/WebRTC track; cutting frames here would make quiet speech
-        # disappear and is not how transport-level DTX works.
         level = float(np.sqrt(np.mean(indata.astype(np.float64) ** 2)))
         active = not self.muted and self._vad.is_speech(indata.tobytes(), self.sample_rate)
         if active != self._speaking:
@@ -240,13 +222,10 @@ class MicrophoneAudioTrack(MediaStreamTrack):  # type: ignore[misc]
         if self.muted:
             data = np.zeros_like(data)
         elif self._fx_enabled:
-            # The effect is length-preserving, so the frame timing, the Opus
-            # encoder and every subscriber of the relayed track are unaffected.
             if self._fx is None:
                 self._fx = VoiceModifier(sample_rate=self.sample_rate, pitch=DEFAULT_PITCH)
                 self._fx.set_sample_rate(self.sample_rate)
             data = self._fx.process(data)
-        # PyAV expects packed s16 audio as shape (1, samples * channels).
         arr = data.reshape(-1, self.channels)
         n_samples = arr.shape[0]
         samples = np.ascontiguousarray(arr).reshape(1, -1)
@@ -266,7 +245,6 @@ class MicrophoneAudioTrack(MediaStreamTrack):  # type: ignore[misc]
         if enabled:
             if self._fx is None:
                 self._fx = VoiceModifier(sample_rate=self.sample_rate, pitch=DEFAULT_PITCH)
-            # Drop stale state so the first frame after toggling is clean.
             self._fx.set_sample_rate(self.sample_rate)
             self._fx.reset()
 
@@ -340,18 +318,13 @@ def _frame_to_pcm(frame) -> tuple[Any, int, int]:
     if arr.ndim == 1:
         arr = arr.reshape(-1, 1)
     elif arr.shape[0] == 1 and channels > 1:
-        # Packed/interleaved (e.g. s16): (1, samples * channels) -> (samples, channels)
         arr = arr.reshape(-1, channels)
     elif arr.shape[0] == channels and arr.shape[1] != channels:
-        # Planar (e.g. s16p/fltp): (channels, samples) -> (samples, channels)
         arr = arr.T
     elif arr.shape[0] < arr.shape[1] and arr.shape[0] <= 8:
-        # Fallback for unusual planar layouts.
         arr = arr.T
 
     arr = np.ascontiguousarray(arr)
-    # Opus decodes to float32 in [-1.0, 1.0]; a plain astype(int16) truncates
-    # every sample toward 0 → total silence, so scale it explicitly.
     if arr.dtype in (np.float32, np.float64):
         arr = (np.clip(arr, -1.0, 1.0) * 32767.0).astype(np.int16)
     elif arr.dtype == np.int32:
@@ -371,8 +344,6 @@ class RemoteAudioPlayer:
         self._closed = False
         self.channels = channels
         self.sample_rate = sample_rate
-        # Prime with a few 20ms frames before playing so network jitter does not
-        # turn into underrun silence gaps (the robotic "voice-mod" artifact).
         self._prefetch = 3
         self._primed = False
         self._overflow = self._prefetch + 8
@@ -442,8 +413,6 @@ class RemoteAudioPlayer:
         samples = self._match_channels(samples)
         with self._lock:
             self._queue.append(samples.copy())
-            # If a network burst buried us, jump to live in ONE discard instead of
-            # dropping frame-by-frame (which compresses time and raises pitch).
             if len(self._queue) > self._overflow:
                 while len(self._queue) > self._prefetch:
                     self._queue.popleft()
@@ -466,10 +435,8 @@ class RemoteAudioPlayer:
         if arr.shape[1] == self.channels:
             return arr
         if self.channels == 1:
-            # Downmix to mono so a stereo stream still plays on a mono endpoint.
             return arr.astype(np.int32).mean(axis=1, keepdims=True).astype(np.int16)
         if arr.shape[1] == 1:
-            # Duplicate mono across the device channels.
             return np.repeat(arr, self.channels, axis=1)
         return arr[:, : self.channels]
 
@@ -498,7 +465,6 @@ def _cancel_task_safely(task: Optional[asyncio.Task]) -> None:
     try:
         loop.call_soon_threadsafe(task.cancel)
     except RuntimeError:
-        # The loop is already closed; nothing left to cancel.
         pass
 
 
@@ -539,8 +505,6 @@ class VoiceSession:
         self.remote_audio_track = None
         self.muted = False
         self.deafened = False
-        #: Remote mute/deafen state is signalled, not guessed.  The callback is
-        #: how the call UI both refreshes its own buttons and tells the peer.
         self._on_flags = on_flags
         self.volume = 1.0
         self.local_audio_track: Optional[MicrophoneAudioTrack] = None
@@ -557,9 +521,6 @@ class VoiceSession:
         self.state = "idle"
 
         # ── screen sharing ──────────────────────────────────────────────────
-        #: Extra tracks this session publishes alongside the microphone.  A
-        #: screen share may carry system sound *and* the microphone as two
-        #: independent tracks, so the viewer can mute one without the other.
         self._extra_audio_factories = list(extra_audio_factories or [])
         self.local_extra_audio_tracks: list[Any] = []
         self._video_track_factory = video_track_factory
@@ -567,20 +528,10 @@ class VoiceSession:
         self.remote_video_track: Optional[Any] = None
         self._on_video_track = on_video_track
         self._on_audio_track = on_audio_track
-        #: False on a relay host: it forwards the broadcaster's audio to the
-        #: viewers and must not also play it out of its own speakers, or the
-        #: person hosting the room hears everything twice.
         self.play_remote_audio = bool(play_remote_audio)
-        #: Every audio track the remote side sent.  Voice sends one; a screen
-        #: share can send two, and playing only the first would silently drop
-        #: either the sound or the voice.
         self.remote_audio_tracks: list[Any] = []
         self._remote_audio_tasks: list[asyncio.Task] = []
-        #: False for a viewer: it has nothing to send, so it must not attach a
-        #: microphone just because one happens to exist on the machine.
         self.publish_audio = bool(publish_audio)
-        #: True for a viewer.  The remote offer already created the
-        #: transceivers it needs, so the answer must not add any of its own.
         self.receive_only = bool(receive_only)
 
         if AIORTC_AVAILABLE:
@@ -631,11 +582,6 @@ class VoiceSession:
                 if self._on_state:
                     self._on_state("receiving-video")
                 if self._on_video_track:
-                    # Hand the raw track over rather than decoding here: the
-                    # only thing that should decode a screen frame is a widget
-                    # about to display it.  A relay host hands the same track
-                    # straight to MediaRelay, which forwards it without ever
-                    # decoding it at all.
                     try:
                         self._on_video_track(track)
                     except Exception as exc:
@@ -662,8 +608,7 @@ class VoiceSession:
         @self.pc.on("connectionstatechange")
         async def on_state():
             pc = self.pc
-            # Close() detaches the peer connection while a queued state event
-            # may still arrive; reading it through self would crash the loop.
+            # Close() detaches the peer connection while a queued state event may still arrive; reading it through self w...
             if pc is None:
                 return
             state = pc.connectionState
@@ -674,8 +619,6 @@ class VoiceSession:
             if state == "connected" and self._connect_timeout:
                 self._connect_timeout.cancel()
                 self._connect_timeout = None
-            # "disconnected" is transient during ICE nomination/network blips and
-            # usually recovers; only terminal states should tear the call down.
             if state in ("failed", "closed"):
                 await self.close(send_signal=False)
 
@@ -708,9 +651,6 @@ class VoiceSession:
                     on_activity=self._on_activity, device=self._input_device
                 )
             )
-            # The user may mute or deafen before the microphone finishes
-            # opening; without this the fresh track starts unmuted and the
-            # button looks dead for the rest of the call.
             self.local_audio_track.muted = self.muted
             self.pc.addTrack(self.local_audio_track)
             return True
@@ -733,11 +673,6 @@ class VoiceSession:
         """
         if self._closed or not self.pc or self.receive_only:
             return
-        # An explicit factory always wins: the caller has already built the
-        # track and knows whether it worked.  ``publish_audio`` only governs
-        # the implicit "open the default microphone" case.  Conflating the two
-        # is how a screen share ends up publishing system sound under the
-        # microphone's label.
         published_audio = (
             self._ensure_local_audio()
             if (self._local_track_factory is not None or self.publish_audio)
@@ -764,7 +699,6 @@ class VoiceSession:
                 logger.warning("Video track unavailable: %s", exc)
                 self.local_video_track = None
         if not published_audio:
-            # Keep signaling alive even on machines without a microphone.
             try:
                 self.pc.addTransceiver("audio", direction="recvonly")
             except Exception:
@@ -1006,9 +940,6 @@ class VoiceSession:
         if self.local_audio_track and self._owns_local_track:
             self.local_audio_track.stop()
             self.local_audio_track = None
-        # The screen track owns the capture source, so it has to be stopped
-        # explicitly: leaving it running keeps grabbing the user's screen and
-        # holding the frame buffer alive after they stopped sharing.
         for track in self.local_extra_audio_tracks:
             try:
                 stop = getattr(track, "stop", None)
@@ -1031,9 +962,6 @@ class VoiceSession:
 
     async def close(self, send_signal: bool = True) -> None:
         self._teardown(send_signal)
-        # The peer connection is the one part that genuinely has to be awaited,
-        # and it is taken unconditionally: a caller that already ran the
-        # synchronous half still needs the transport released.
         pc, self.pc = self.pc, None
         if pc is not None:
             try:

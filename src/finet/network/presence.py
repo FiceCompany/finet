@@ -46,8 +46,6 @@ def live_node_ids(peers: Mapping[str, Any], self_id: str = "") -> list:
         else:
             nid = str(getattr(connection, "nid", "") or "")
             if not nid:
-                # Objects that are not PeerConnection (tests, older relays)
-                # keep the identity in the profile dict the hello delivered.
                 profile = getattr(connection, "profile", None)
                 if isinstance(profile, Mapping):
                     nid = str(profile.get("nid") or "")

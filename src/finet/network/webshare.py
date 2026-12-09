@@ -62,9 +62,6 @@ def firewall_rule(port: int, add: bool) -> bool:
         args = [
             "netsh", "advfirewall", "firewall", "add", "rule", f"name={name}",
             "dir=in", "action=allow", "protocol=TCP", f"localport={port}",
-            # Public is included on purpose: Windows marks a strange Wi-Fi
-            # network as Public, and a Private-only rule then silently does
-            # nothing — which is exactly "the link opens on this PC only".
             "profile=any",
         ]
     else:
@@ -77,14 +74,7 @@ def firewall_rule(port: int, add: bool) -> bool:
         logger.debug("drop web: firewall rule unchanged", exc_info=True)
         return False
     if not add:
-        # The delete could not run (no elevation).  A rule that exists is a
-        # best effort to remove anyway: the port stops listening either way.
         return False
-    # ``add`` needs elevation, which a plain run never has.  Before asking the
-    # user for a UAC prompt, look at what is *already* there: reading rules
-    # needs no elevation, and a rule left by an elevated run of an older build
-    # may be exactly the stale "Domain, Private" variant that matches nothing
-    # on a Public network — only a rule covering every profile counts.
     return firewall_rule_active(port)
 
 
@@ -137,9 +127,6 @@ def allow_port_inbound(port: int) -> bool:
     port = int(port or 0)
     if not 1 <= port <= 65535:
         return False
-    # One owner for the rules: ``fw`` knows the "Fi.Net TCP <port>" rules the
-    # app creates at startup and repairs them instead of adding a copy.  The
-    # legacy "Fi.Drop web <port>" name is still honoured for older installs.
     if fw.port_allowed(port, "TCP"):
         return True
     if firewall_rule_active(port):
@@ -151,15 +138,10 @@ def allow_port_inbound(port: int) -> bool:
     return firewall_rule_active(port)
 
 
-#: How long a spent/expired token keeps answering with its state page, so a
-#: phone that reloads after the download sees "received" instead of a dead
-#: socket.  After that the record is purged and the server may stop.
 _REVOKED_GRACE = 600.0
 
 _TOKEN_RE = re.compile(r"/s/([A-Za-z0-9_-]{8,64})(?:/(state|payload))?/?$")
 
-#: The whole receiver interface: one HTML document, no external assets beyond
-#: the two CDNs.  ``@@BASE@@`` is replaced with ``/s/<token>`` before serving.
 SHARE_HTML = """<!doctype html>
 <html lang="ru">
 <head>
@@ -528,12 +510,9 @@ class _ShareHandler(BaseHTTPRequestHandler):
 
     server_version = "FiDrop"
     sys_version = ""
-    #: Per-socket I/O timeout.  Without one, a client that connects and then
-    #: sends nothing (or reads a download at one byte a minute) holds its
-    #: thread forever.
     timeout = 60
 
-    def log_message(self, *_args: Any) -> None:  # silence the default stderr log
+    def log_message(self, *_args: Any) -> None:
         pass
 
     # ── helpers ─────────────────────────────────────────────────────────────
@@ -545,8 +524,6 @@ class _ShareHandler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Referrer-Policy", "no-referrer")
-            # Nothing here may be framed or reused by another origin: the page
-            # carries a one-time download token in its URL.
             self.send_header("X-Frame-Options", "DENY")
             self.send_header("Cross-Origin-Resource-Policy", "same-origin")
             if not ctype.startswith("text/html"):
@@ -563,8 +540,6 @@ class _ShareHandler(BaseHTTPRequestHandler):
         self._send(code, "application/json; charset=utf-8", json.dumps(obj).encode("utf-8"))
 
     def _attachment(self, name: str) -> Dict[str, str]:
-        # A backslash must go too: trailing ``\`` escapes the closing quote in
-        # RFC 6266 parsers and would swallow the ``filename*`` parameter.
         ascii_name = re.sub(r"[^\x20-\x7e]", "_", name).replace('"', "_").replace("\\", "_") or "drop"
         return {
             "Content-Disposition": (
@@ -585,7 +560,7 @@ class _ShareHandler(BaseHTTPRequestHandler):
         """
         host = self.headers.get("Host", "")
         if not host:
-            return True  # HTTP/1.0 clients and our own self-check
+            return True
         name = host.rsplit(":", 1)[0].strip("[]").lower()
         if name in ("localhost", "127.0.0.1", "::1"):
             return True
@@ -638,10 +613,6 @@ class _ShareHandler(BaseHTTPRequestHandler):
             filename = name + ".zip" if kind == "d" else name
             ctype = "application/zip" if kind == "d" else "application/octet-stream"
         if self.command == "HEAD":
-            # Prefetchers and scanners probe links with HEAD.  Answer with
-            # metadata only: streaming here would hand the bytes to a probe,
-            # and spending the drop would let it consume the one-time transfer
-            # before any receiver arrived.
             try:
                 self.send_response(200)
                 self.send_header("Content-Type", ctype)
@@ -654,9 +625,6 @@ class _ShareHandler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError, OSError):
                 pass
             return
-        # One downloader at a time: consumption happens asynchronously on the
-        # network thread, so without an atomic claim two parallel GETs would
-        # both pass the "consumed" check and both receive the whole payload.
         if not share.claim(record["drop_id"]):
             self._json(410, {"state": "used"})
             return
@@ -700,8 +668,6 @@ class _ShareHandler(BaseHTTPRequestHandler):
         if complete:
             share.delivered(record["drop_id"])
         else:
-            # An interrupted download must not burn the offer: free the claim
-            # so the receiver can retry.
             share.release(record["drop_id"])
 
 
@@ -709,9 +675,6 @@ class _Server(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
     request_queue_size = 32
-    #: Connections served at once.  The share is reachable from the internet
-    #: when a router port is mapped, and a thread per connection is otherwise
-    #: unbounded.
     MAX_CONNECTIONS = 32
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -738,16 +701,7 @@ class _Server(ThreadingHTTPServer):
             self._slots.release()
 
 
-#: The share listens on a stable port instead of an ephemeral one.  Windows
-#: Firewall rules are written per port, so a random port meant a new UAC prompt
-#: (or a silently blocked link) on every single share; a small fixed range makes
-#: one rule enough for the whole session.
-#: The share speaks HTTPS only.  A plain HTTP link would hand the payload, the
-#: file name and the one-time token to every router and ISP on the path — the
-#: residual risk that has to be closed with encryption rather than documented.
-#: The certificate is self-signed (there is no public domain to certify), so a
-#: phone shows one warning per visit; the fingerprint is printed next to the
-#: code in the app and can be compared with the warning page's.
+# The share listens on a stable port instead of an ephemeral one.
 CERT_NAME = "drop_cert.pem"
 KEY_NAME = "drop_key.pem"
 
@@ -812,8 +766,6 @@ def ensure_certificate() -> Tuple[str, str, str]:
         except Exception:  # noqa: BLE001 - no extension, no coverage
             return False
         for item in ext.value:
-            # str() of a GeneralName yields its ASN.1 repr; only the typed
-            # value compares equal to the address.
             if isinstance(item, x509.IPAddress) and item.value == value:
                 return True
         return False
@@ -827,10 +779,6 @@ def ensure_certificate() -> Tuple[str, str, str]:
                 if host not in ("",) and not host.startswith("127.")
                 and not has_ip(cached, host)
             ]
-            # A one-year certificate cached on disk eventually expires.  A
-            # browser then refuses the share with an error no click-through
-            # can dismiss, and the fingerprint in the code is useless.  Renew
-            # it while there is still time, not when the first phone fails.
             not_after = getattr(cached, "not_valid_after_utc", None)
             if not_after is None:
                 not_after = cached.not_valid_after.replace(
@@ -853,8 +801,6 @@ def ensure_certificate() -> Tuple[str, str, str]:
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Fi.Drop")])
     sans: List[Any] = [x509.DNSName("finet-drop.local"), x509.IPAddress(
         __import__("ipaddress").ip_address("127.0.0.1"))]
-    # The very set the staleness check above compares against: today's
-    # addresses, whatever route the hostname's resolver happened to name.
     for address in current_names():
         if not address or address.startswith("127."):
             continue
@@ -972,8 +918,6 @@ def fetch_pinned(
                 break
             total += len(chunk)
             if limit and total > limit:
-                # The pin proves who serves it, not how much they will send:
-                # stop before an endless body fills the disk.
                 raise ValueError("payload_too_big")
             on_chunk(chunk)
         return total
@@ -1051,9 +995,6 @@ def _bind_share_server() -> Optional["_Server"]:
             continue
         try:
             context = _server_ssl_context(*_certificate_paths()[:2])
-            # The handshake runs lazily in the connection's own thread (bounded by the
-            # handler timeout).  Done inside accept(), one client that stalls the
-            # TLS exchange would freeze the whole listener.
             server.socket = context.wrap_socket(
                 server.socket, server_side=True, do_handshake_on_connect=False
             )
@@ -1102,10 +1043,7 @@ class WebShare:
         self._wan: Optional[Tuple[str, str, str, int]] = None
         self._wan_base = ""
         self._wan_tried = False
-        #: Whether Windows will let another device reach the share port.  Read
-        #: by the UI: a link that only works on this machine must say so.
         self._fw_ok = False
-        #: Whether the advertised LAN address answered our own request.
         self._self_ok = True
 
     # ── publishing ──────────────────────────────────────────────────────────
@@ -1128,16 +1066,7 @@ class WebShare:
             if self._server is None:
                 return ""
             self._server.share = self  # type: ignore[attr-defined]
-            # ``_bind_share_server`` already has the server serving (it had to,
-            # to prove the port is ours).
             self._thread = getattr(self._server, "_thread", None)
-            # The startup rules (see ``finet.network.fw``) already cover the
-            # whole share range on every profile, so publishing must not add a
-            # rule: that is how one machine collected 69 copies of "Fi.Drop web
-            # 9410".  Only a cached positive answer is used here — the probe is
-            # a PowerShell call and this runs on the GUI thread.  When the cache
-            # is still cold ``allow_inbound`` repeats the check in a worker and
-            # the UI updates when it answers.
             port = int(self._server.server_address[1])
             self._fw_port = port
             self._fw_ok = bool(fw.port_cached(port, "TCP"))
@@ -1151,9 +1080,6 @@ class WebShare:
         self._by_drop[str(offer["drop_id"])] = token
         offer["web_token"] = token
         port = int(self._server.server_address[1])
-        # Optimistic until the background check answers: the probe is a
-        # network round-trip and this runs on the event loop.  A wrong address
-        # is reported as soon as it is proven, not by freezing the transfer.
         self._self_ok = True
         return f"https://{host}:{port}/s/{token}"
 
@@ -1212,12 +1138,6 @@ class WebShare:
         def work() -> None:
             mapping = natmap.map_port(port, stun_ip)
             if mapping is None:
-                # Nothing was forwarded, so let the *next* share ask again:
-                # routers that answer SSDP only after their Wi-Fi comes up (or
-                # miss one sweep) used to leave every later link LAN-only for
-                # the whole lifetime of this server, with no way to recover.
-                # A successful mapping still latches, so a working router is
-                # never swept twice.
                 self._wan_tried = False
                 if on_fail is not None:
                     try:
@@ -1274,11 +1194,6 @@ class WebShare:
     def _stop_server(self) -> None:
         server, thread = self._server, self._thread
         self._server, self._thread = None, None
-        # The rule deliberately outlives the socket: without a listener the
-        # port is closed anyway, and deleting meant the *next* share needed a
-        # fresh elevated prompt — the moment a hurried send is most likely to
-        # end up with a link only this PC can open.  Nothing else is left
-        # behind: one TCP port, inbound, profile any.
         self._fw_port = 0
         mapping, self._wan = self._wan, None
         self._wan_base = ""

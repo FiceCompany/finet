@@ -112,39 +112,19 @@ from finet.services.screen_service import (
 
 logger = logging.getLogger("finet.node")
 MAX_UDP_PACKET_BYTES = 60_000
-#: Concurrent sockets one address may hold in the handshake stage.  Without it a
-#: single host opened as many sockets as the peer table allows and kept them
-#: alive by sending one byte per read timeout, which denied service to everyone
-#: else without ever completing a handshake.
 MAX_HANDSHAKES_PER_IP = 8
-#: Sockets in the handshake stage across *all* addresses.  The per-address cap
-#: alone does not stop a botnet: each host stays under it while together they
-#: hold every handshake slot and buffer a hello each.
 MAX_HANDSHAKES_TOTAL = 64
-#: How far a signed hello's timestamp may be from our clock.  A captured hello
-#: replayed later (to push the real peer off its connection slot) is refused.
 HELLO_MAX_SKEW = 600.0
-#: Virtual peers standing in for nodes reached through a relay.  The cap keeps a
-#: stream of ``deliver`` packets with fresh nIDs from growing the table forever.
 MAX_RELAY_PEERS = 512
-#: Gossip older than this (or from the future) is not a live message: a signed
-#: entry captured today could otherwise be re-injected after the dedup window.
 GOSSIP_MAX_AGE = 24 * 3600.0
 GOSSIP_MAX_FUTURE = 600.0
 
-#: Address ranges treated as "local" for UDP relay decisions.  A datagram from
-#: these cannot be relayed beyond the local network, so relaying it is not an
-#: amplification risk.  Kept explicit: ``not ip.is_global`` would also trust
-#: carrier-grade NAT and the reserved/documentation ranges, which are reachable
-#: by an attacker and must therefore go through the "known sender" gate.
 _LAN_V4 = tuple(
     ipaddress.ip_network(net)
     for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
 )
 _LAN_V6 = ipaddress.ip_network("fc00::/7")
 
-#: Metadata a chunk of a room upload carries.  It is copied onto every relayed
-#: chunk and onto the message the transfer ends in.
 _CHUNK_META_FIELDS = (
     "name", "is_photo", "is_video", "is_gif", "sender", "sender_nid",
     "sender_snpid", "body", "color", "n_font", "m_font",
@@ -222,7 +202,7 @@ class PeerConnection:
         profile = getattr(self, "profile", None)
         try:
             return str((profile or {}).get("nid") or "")
-        except AttributeError:  # a profile replaced by something odd
+        except AttributeError:
             return ""
 
     def __init__(self, peer_id: str, reader, writer, profile: Optional[Dict] = None):
@@ -234,44 +214,22 @@ class PeerConnection:
         self.alive = True
         self.outbound = False
         self.listen_port = 0
-        #: Whether Windows Firewall lets other devices reach our TCP port.
         self.inbound_allowed = True
-        #: Whether the peer says it can accept inbound connections, i.e. whether
-        #: it is a relay candidate rather than a client that needs one.
         self.reachable = False
-        #: The relay this peer uses, when it is behind hard NAT.
         self.relay_nid = ""
         self._send_lock = asyncio.Lock()
         # ── transport encryption ────────────────────────────────────────────
-        # Session keys derived from the X25519 exchange in the handshake.  Both
-        # empty means the peer did not offer encryption and the link stays
-        # plaintext, which is reported rather than silently assumed.
         self.enc_send_key = b""
         self.enc_recv_key = b""
-        # The session key is derived from two static X25519 keys, so it is the
-        # same for every connection to this peer.  A counter that started at 0
-        # would therefore reuse the same (key, nonce) pair after every
-        # reconnect — the one way a ChaCha20-Poly1305 stream can be recovered.
-        # A random 62-bit start gives each connection its own nonce range while
-        # staying strictly increasing inside it, which is what the receiver
-        # checks.  ``secrets``, not ``random``: a guessable start would let an
-        # attacker aim for an overlap.
         self.enc_send_seq = secrets.randbits(62)
         self.enc_recv_seq = 0
-        #: The encryption suite the peer advertised in its hello ("" = the
-        #: older AES-GCM envelope).  The hello field is unsigned, so this is a
-        #: capability, not a trust anchor: both answers decrypt fine.
         self.enc_peer_suite = ""
 
     @property
     def encrypted(self) -> bool:
         return bool(self.enc_send_key and self.enc_recv_key)
 
-    #: Seconds a write may take beyond what a slow link needs for its size.
     WRITE_TIMEOUT = 10.0
-    #: Throughput assumed for that allowance: a poor mobile uplink.  A flat
-    #: 10 s budget closed the connection whenever a 2 MB packet met a link
-    #: slower than ~1.6 Mbit/s, i.e. a large send kicked its sender out.
     WRITE_MIN_RATE = 64 * 1024
 
     async def send(self, packet: Dict[str, Any]) -> bool:
@@ -283,14 +241,9 @@ class PeerConnection:
             try:
                 data = self._frame(packet)
             except (TypeError, ValueError) as exc:
-                # Includes PacketTooLarge: the packet is unusable, the link is
-                # fine.  Closing here used to drop every member of a room the
-                # moment one oversized message was relayed to them.
                 logger.warning("Not sending a packet to %s: %s", self.peer_id, exc)
                 return False
             except Exception:
-                # A failed seal on an encrypted link must not fall back to
-                # plaintext — the peer would treat it as a downgrade.
                 logger.warning("Transport seal failed for %s", self.peer_id, exc_info=True)
                 self.close()
                 return False
@@ -332,17 +285,12 @@ class PeerConnection:
             return packet
         blob = packet.get(tcrypto.ENVELOPE_KEY)
         if not isinstance(blob, str):
-            # An unencrypted frame on a negotiated-encrypted link is a
-            # downgrade attempt, not a peer that forgot.
             logger.warning("Dropping unencrypted packet from %s on an encrypted link", self.peer_id)
             return None
         plain = tcrypto.open_envelope(self.enc_recv_key, blob)
         if plain is None:
             logger.warning("Dropping undecryptable packet from %s", self.peer_id)
             return None
-        # Replay protection.  The sender's sequence number rides in the nonce;
-        # TCP delivers in order, so anything not strictly newer is either a
-        # duplicate or a captured frame being replayed — both are refused.
         seq = tcrypto.envelope_seq(blob)
         if seq is None:
             return None
@@ -371,20 +319,12 @@ class FinetNode:
     Protocols are namespaced /finet/* as in the plan.
     """
 
-    #: Seconds between bootstrap re-probes.
     BOOTSTRAP_INTERVAL = 15.0
 
-    #: How long a forced public-server refresh lets the hello round and the
-    #: bootstrap probe settle before reading the list back.  Short enough that the
-    #: button feels immediate, long enough that a fresh handshake has landed.
     PUBLIC_SERVERS_REFRESH_WAIT = 0.8
 
-    #: Seconds a cached UDP-endpoint set stays fresh (see ``_udp_known``).
     UDP_ENDPOINTS_TTL = 5.0
 
-    #: Seconds a cached bootstrap presence record is believed.  Members
-    #: republish it on every heartbeat, so this is only a leak guard for nodes
-    #: that left the group.
     BOOTSTRAP_USERS_TTL = 300.0
 
     def __init__(
@@ -398,18 +338,9 @@ class FinetNode:
         self.port = port
         self.bootstrap = list(bootstrap or account.bootstrap_peers or BOOTSTRAP_PEERS)
         self.peer_id = account.peer_pub[:32] or account.nid[:32]
-        # Ephemeral X25519 keypair for opportunistic transport encryption.  It
-        # is regenerated per process, so a captured session key cannot be
-        # replayed against a later session.
         self._enc_private, self._enc_public = tcrypto.generate_keypair()
-        # Deterministic Ed25519 identity for signing the hello handshake.  Only
-        # available once the account's identity secret has been unlocked; a
-        # dedicated server node without a password keeps speaking unsigned.
         secret = identity_secret or b""
         if not secret:
-            # A dedicated server (and a bare account) keeps its identity key
-            # unencrypted: 32 bytes of hex.  An encrypted account blob is longer,
-            # so this never mistakes one for the other.
             raw_key = str(getattr(account, "peer_priv_enc", "") or "")
             if len(raw_key) == 64:
                 try:
@@ -422,114 +353,53 @@ class FinetNode:
                 "No identity key: this node cannot sign its hello, and every "
                 "other node will refuse the connection"
             )
-        #: peer_id -> Ed25519 public key observed on the first signed hello.
         self._peer_sign_keys: Dict[str, str] = {}
-        #: Peers that have completed an encrypted handshake at least once.  A
-        #: later connection from them without encryption is a downgrade.
         self._enc_peers: Set[str] = set()
-        #: (host, port) -> datagram session: directional AES-GCM keys, the two
-        #: sequence counters and the peer's identity.  Keyed by endpoint because
-        #: that is what a datagram arrives from; the hole punch fills it in.
         self._udp_sessions: Dict[Tuple[str, int], Dict[str, Any]] = {}
-        #: nID -> Ed25519 public key, pinned on the first signed hello, punch or
-        #: gossip entry.  Pins are shared across all three, so a key that is
-        #: swapped on one path is refused on the others too.
         self._nid_sign_pins: Dict[str, str] = {}
-        # Pins and the "this peer speaks encrypted" set are written to disk:
-        # kept only in memory they were forgotten on every restart, so a peer
-        # could be re-pinned (or re-admitted in plaintext) simply by waiting
-        # for the user to relaunch the app.
         self._pins_path = _transport_pins_path(account)
         self._pins_dirty = False
         self._pins_saved_at = 0.0
         self._load_transport_pins()
-        #: server_id -> room key.  Content in a room is sealed with it before
-        #: it leaves this node; the key itself never goes to the DHT.
         self.server_room_keys: Dict[str, str] = {}
-        # How this node reaches the rest of the world.  The global DHT mesh is
-        # the default because it needs no setup from anybody; the other two are
-        # opt-in alternatives that narrow the search scope.
         mode = str(getattr(account, "transport_mode", "") or DEFAULT_TRANSPORT_MODE).lower()
         self.transport_mode = mode if mode in TRANSPORT_MODES else DEFAULT_TRANSPORT_MODE
         self.dht_network = str(getattr(account, "dht_network", "") or DEFAULT_DHT_NETWORK)
         self.dht_routers = list(getattr(account, "dht_routers", []) or [])
-        #: Extra DHT routers used in every DHT-ish mode, merged with the
-        #: selected network instead of replacing it.
         self.dht_servers = list(getattr(account, "dht_servers", []) or [])
-        #: Discover through every configured network at once.  The mode stays
-        #: the user's "primary" one; this flag widens the scope.
         self.multi_network = bool(getattr(account, "multi_network", False))
-        #: Extra networks added on top of the selected method.  ``None`` keeps
-        #: the legacy union for accounts saved before the quick setup existed.
         active = getattr(account, "active_networks", None)
         self.active_networks = None if active is None else self._clean_networks(active)
         self.nat_enabled = bool(getattr(account, "nat_enabled", True))
-        #: Per-address bootstrap dial state, for the Settings status readout.
         self.bootstrap_status: Dict[str, Dict[str, Any]] = {}
-        #: Nodes discovered under the current bootstrap fingerprint (nid -> rec).
         self.bootstrap_users: Dict[str, Dict[str, Any]] = {}
-        #: Why the last dial to a given endpoint failed.  ``_dial_once`` treats
-        #: every failure as "no peer here", which is right for the mesh but
-        #: useless in the Settings dialog: the user needs to tell "the host is
-        #: down" from "our firewall swallowed the SYN".
         self._dial_error: Dict[tuple[str, int], str] = {}
-        #: The bootstrap probe loop is runtime-managed: switching into bootstrap
-        #: mode after start() must still dial the configured addresses.
         self._bootstrap_task: Optional[Any] = None
         self._bootstrap_wake = asyncio.Event()
         self.nat_mapping: Optional[Any] = None
         self.nat_status: Dict[str, Any] = {"state": "disabled" if not self.nat_enabled else "pending"}
         # ── relay role ───────────────────────────────────────────────────────
-        # Whether this node can accept inbound connections is not a setting, it
-        # is a property of the network it sits on.  ``role`` is recomputed once
-        # the port mapping and the public address are known, and again whenever
-        # a peer actually manages to dial us (the only real proof).
         self.relay_enabled = bool(getattr(account, "relay_enabled", True))
         self.role = ROLE_UNKNOWN
         self.inbound_confirmed = False
-        #: Relay service, active only when we are a directly reachable node.
         self.relay_service = RelayService(self)
-        #: The relay we use when we are behind hard NAT, and our link to it.
         self.relay_nid = ""
         self.relay_peer_id = ""
         self._relay_conn: Optional["PeerConnection"] = None
         self._relay_attempts: Dict[str, float] = {}
         self._relay_failures = 0
-        #: Peers we only reach through a relay, keyed by their nid.
         self._relay_peers: Dict[str, RelayPeer] = {}
-        #: (host, port) of relays the DHT advertised under the relay infohash.
-        #: This is the only relay list a node with no working connection can
-        #: obtain, because a gossiped record needs a peer to arrive over.
         self._relay_hints: List[Tuple[str, int]] = []
         self._relay_hints_lock = threading.Lock()
-        #: When each relay hint was last dialled, so a dead one is not retried
-        #: on every heartbeat.
         self._relay_hint_attempts: Dict[Tuple[str, int], float] = {}
         # ── guaranteed connectivity (DHT punch) ──────────────────────────────
-        #: (host, port) -> monotonic time of the last DHT sighting.  The punch
-        #: and connectivity loops keep working on these until a link exists.
         self._recent_dht_peers: Dict[Tuple[str, int], float] = {}
-        #: network id -> (host, port) -> monotonic time the overlay rendezvous
-        #: returned it.  A member found this way is shown online as soon as the
-        #: link is up, before their gossiped membership record reaches us.
         self._net_seen: Dict[str, Dict[Tuple[str, int], float]] = {}
-        #: (host, port) -> monotonic time of the last confirmed UDP hole.  A
-        #: punched endpoint is a known UDP peer: its datagrams are relayed and
-        #: its gossip/t2t is accepted like a connected peer's.
         self._udp_punched: Dict[Tuple[str, int], float] = {}
-        #: UDP endpoints taken from the records we gossip, rebuilt on a timer by
-        #: ``_udp_known``.  Deriving it per datagram re-exported the whole
-        #: record table for every packet we relay, so normal traffic became
-        #: quadratic in the size of that table.
         self._udp_endpoints: Set[Tuple[str, int]] = set()
         self._udp_endpoints_ts = 0.0
-        #: (host, port) -> {ack_seen, last_knock, last_tcp_retry, tcp_retries}.
         self._punch_state: Dict[Tuple[str, int], Dict[str, float]] = {}
-        #: (host, port) -> monotonic time of our last punch reply.  One knock
-        #: must not become a flood of replies.
         self._punch_reply: Dict[Tuple[str, int], float] = {}
-        #: (host, port) -> last key-negotiation knock, so an endpoint we cannot
-        #: yet seal to is not re-knocked on every packet.
         self._udp_knock: Dict[Tuple[str, int], float] = {}
         self.dht = DHTStore(signer=self._dht_sign, verifier=self._dht_verify)
         self.gossip = GossipHub(
@@ -538,11 +408,7 @@ class FinetNode:
             )
         )
         self.peers: Dict[str, PeerConnection] = {}
-        #: Sockets currently in the handshake stage, counted per address.  A peer
-        #: that never finishes its hello still occupies a slot, so this is what
-        #: stops one host from holding them all; see ``MAX_HANDSHAKES_PER_IP``.
         self._handshake_by_ip: Dict[str, int] = {}
-        #: ``peer_id:nonce`` of recently accepted signed hellos (replay guard).
         self._hello_nonces: Dict[str, float] = {}
         self._server: Optional[asyncio.AbstractServer] = None
         self._udp_transport = None
@@ -555,66 +421,33 @@ class FinetNode:
         self._seen_packet_ids: Deque[str] = deque(maxlen=10000)
         self._seen_packet_set: Set[str] = set()
         self._recent_gossip: Deque[Dict[str, Any]] = deque(maxlen=300)
-        #: Running byte total of ``_recent_gossip``; see GOSSIP_CACHE_MAX_BYTES.
         self._recent_gossip_bytes = 0
-        # In-flight outbound dials, keyed by (host, port).  ``dial`` de-duplicates
-        # concurrent attempts through this map, so it must exist before the first
-        # dial or every outbound connection fails with AttributeError.
         self._dialing: Dict[tuple[str, int], asyncio.Task] = {}
-        # Callbacks set by NetworkThread / services
         self.on_packet: Optional[Callable[[str, Dict], None]] = None
         self.on_peer: Optional[Callable[[Dict], None]] = None
         self.on_peer_lost: Optional[Callable[[str], None]] = None
         self.on_status: Optional[Callable[[str], None]] = None
         self.on_self_revoked: Optional[Callable[[str], None]] = None
-        # Hosted servers state
         self.hosted_servers: Dict[str, Dict[str, Any]] = {}
-        self.server_members: Dict[str, Set[str]] = {}  # server_id -> peer_ids
+        self.server_members: Dict[str, Set[str]] = {}
         self.server_member_profiles: Dict[str, Dict[str, Dict[str, Any]]] = {}
-        # In-progress chunked attachment transfers, keyed by (server_id, file_id).
-        # The host reassembles these and re-broadcasts one `msg` per file so the
-        # clients never see the chunks.
         self._chunk_buffers: Dict[tuple, Dict[str, Any]] = {}
-        # Per-source UDP token buckets (host -> {tokens, last}).  UDP has no
-        # connection to close, so throttling the source is the only sanction.
         self._udp_rate: Dict[str, Dict[str, float]] = {}
-        #: server_id -> the peer_id we joined as host.  Needed to authenticate
-        #: relayed file chunks: without it any mesh peer could make us write
-        #: files, so the host's identity has to be recorded at join time.
         self.server_hosts: Dict[str, str] = {}
-        #: In-flight *received* chunk relays (host -> us), keyed like
-        #: ``_chunk_buffers``.  These stream to a temp file, so they are kept
-        #: separately from the host's in-memory reassembly buffers.
         self._relay_buffers: Dict[tuple, Dict[str, Any]] = {}
-        #: Fields this node has joined.  The room key is kept here (memory only,
-        #: never published for a password field) so the node can seal room
-        #: content the same way it seals a Fi.Server room.
         self.joined_fields: Dict[str, Dict[str, Any]] = {}
-        #: Last role the election gave us, per joined field, so the thread only
-        #: reports a change when there is one.
         self._field_roles: Dict[str, Dict[str, Any]] = {}
-        #: Highest membership count ever seen per field, so the public listing
-        #: does not shrink just because gossip delivered members in two waves.
         self._field_totals: Dict[str, int] = {}
-        # Screen sharing relay.  Lives here rather than in a window because the
-        # host has to keep serving a share to somebody who joins later, and
-        # nobody keeps a dialog open just to make that possible.
         self._screen_relay = ScreenRelayHost(self)
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._libp2p = None
-        self._rendezvous = None  # Mainline DHT worldwide peer discovery
-        #: monotonic time of the last failed worldwide lookup per nid.
+        self._rendezvous = None
         self._nid_resolve_misses: Dict[str, float] = {}
-        # Fi.Connections overlay networks (net_id -> {name, owner_nid, created, members})
         self.networks: Dict[str, Dict[str, Any]] = {}
         self.active_network_id: Optional[str] = None
         self.stun_mapping: Dict[str, Any] = {}
         # ── "Your Server" ────────────────────────────────────────────────────
-        #: ``host:port`` of the user's own Fi.Net server (TRANSPORT_SERVER).
         self.own_server = str(getattr(account, "own_server", "") or "").strip()
-        #: True when this node *is* such a server (``server.py``): it is
-        #: reachable by definition, relays for everyone and answers
-        #: ``server_info``.  Set by the server runner, never by a client.
         self.dedicated = False
         self.server_name = ""
         self.started_at = time.time()
@@ -658,16 +491,8 @@ class FinetNode:
         self._seen_packet_set.add(packet_id)
         return True
 
-    #: Largest gossip entry we will verify, ingest and re-relay.  A publisher
-    #: signs its own presence announcement, and a relay forwards it to everybody
-    #: it knows: without a cap one 64 MiB envelope is a 64 MiB × peers bill paid
-    #: by every node in the mesh.
     GOSSIP_MAX_BYTES = 2 * 1024 * 1024
-    #: Total bytes of recent entries handed to a newly connected peer.
     GOSSIP_CACHE_MAX_BYTES = 8 * 1024 * 1024
-    #: Peers one accepted entry is re-relayed to.  Gossip converges; a node
-    #: with 300 peers does not need 300 copies of the same announcement to send
-    #: one onward.
     GOSSIP_FANOUT = 16
 
     @classmethod
@@ -699,12 +524,9 @@ class FinetNode:
     def _cache_gossip(self, envelope: Dict[str, Any]) -> None:
         inner = envelope.get("payload") or {}
         if isinstance(inner, dict) and inner.get("kind") in ("presence", "leave"):
-            # Do not replay stale BayEvery presence beats to future peers.
             return
         size = self._byte_size(envelope)
         if size > self.GOSSIP_MAX_BYTES:
-            # Normally rejected by ``_accept_gossip`` already; a locally
-            # published entry has to be held to the same limit.
             logger.warning(
                 "Not caching gossip entry %s: %d bytes is over the %d limit",
                 str(envelope.get("msg_id") or "")[:40], size, self.GOSSIP_MAX_BYTES,
@@ -720,8 +542,6 @@ class FinetNode:
         ):
             self._recent_gossip_bytes -= self._byte_size(self._recent_gossip.popleft())
         if len(self._recent_gossip) == self._recent_gossip.maxlen:
-            # The deque is about to drop its oldest entry by itself; the byte
-            # total has to follow it, or the budget creeps upward forever.
             self._recent_gossip_bytes -= self._byte_size(self._recent_gossip[0])
         self._recent_gossip.append(envelope)
 
@@ -836,16 +656,8 @@ class FinetNode:
             if value not in addresses:
                 addresses.append(value)
 
-        # The public entry carries the external port, because that is the only
-        # one a router forwards.  The LAN entries keep the local port: on the
-        # local network nobody translates anything.
         add(public_ip, self.announced_port())
         add(self._local_ipv6(), self.port)
-        # Every usable IPv4, not just the default-route one: that route is
-        # often a VPN tunnel, and its address is precisely the one other
-        # devices on the real LAN cannot reach.  Advertising only it is how a
-        # drop code ended up naming nothing but loopback for a phone on the
-        # same Wi-Fi.  Physical cards lead the list; the fallback stays in it.
         for host in netif.advertised_ipv4(self._local_ipv4()):
             add(host, self.port)
         add("127.0.0.1", self.port)
@@ -922,7 +734,6 @@ class FinetNode:
                     continue
                 ports = sorted({s.getsockname()[1] for s in (server.sockets or [])})
                 if len(ports) > 1:
-                    # Never advertise a port we do not actually answer on.
                     server.close()
                     try:
                         await server.wait_closed()
@@ -972,13 +783,9 @@ class FinetNode:
         self._loop = asyncio.get_running_loop()
         self._set_status("connecting")
         
-        # Bind first: LAN discovery advertises this port, and it must not wait
-        # for STUN/HTTP lookups that can block for tens of seconds offline.
         await self._bind_server()
         self._start_lan_discovery()
 
-        # Get public IP for global connectivity. STUN is preferred because it
-        # tells peers the actual NAT-mapped UDP endpoint; HTTP IP is fallback.
         self.stun_mapping = await self._discover_stun_mapping()
         public_ip = str(self.stun_mapping.get("address") or "") or await self._get_public_ip()
 
@@ -1005,29 +812,15 @@ class FinetNode:
             },
         )
 
-        # Ask the local router to forward our port.  Without this a node behind
-        # a home router can dial out but never be dialled, which silently
-        # degrades the worldwide mesh into one-way links.
         await self._open_nat_mapping()
 
-        # Decide whether we are a relay or a node that needs one.  This has to
-        # happen before the rendezvous starts, because the role is part of what
-        # we tell every peer in our hello.
         self.refresh_role()
         self.announce_relay_presence()
 
-        # Worldwide serverless discovery: announce our reachable TCP port on the
-        # public Mainline DHT and dial every other Fi.Net node found there. This
-        # is what lets BayEvery (gossip) and t2t-by-Fi.nID work across the
-        # internet without the user running any bootstrap server.
         self._start_rendezvous()
 
-        # Subscribe BayEvery
         self.gossip.subscribe(MESH_TOPIC_BAYEVERY, self._on_bayevery_envelope)
         
-        # Send initial presence to BayEvery.  The first beat carries the
-        # pictures; the periodic repeats in _send_presence_loop drop them so a
-        # 30-second UDP broadcast stays small.
         presence_env = self.gossip.make_envelope(
             MESH_TOPIC_BAYEVERY,
             self._bayevery_presence_payload(include_media=True),
@@ -1042,9 +835,6 @@ class FinetNode:
         self._ensure_own_server_loop()
         self._tasks.append(asyncio.create_task(self._reconnect_loop()))
         self._tasks.append(asyncio.create_task(self._mesh_expand_loop()))
-        # Guaranteed-connectivity engine: UDP hole punching against every
-        # DHT-discovered endpoint, and the isolated-node loop that forces
-        # discovery sweeps and relay registration until a link exists.
         self._tasks.append(asyncio.create_task(self._punch_loop()))
         self._tasks.append(asyncio.create_task(self._connectivity_loop()))
         self._set_status("connected")
@@ -1173,7 +963,6 @@ class FinetNode:
                 self.on_peer(peer)
             except Exception:
                 pass
-        # Auto-dial LAN peers (UDP thread → asyncio loop)
         if self._loop and peer.get("host") and peer.get("port"):
             asyncio.run_coroutine_threadsafe(
                 self.dial(peer["host"], int(peer["port"])), self._loop
@@ -1218,10 +1007,6 @@ class FinetNode:
                         for addr in targets:
                             seen[addr] = now
                         break
-            # Concurrent, because a dial to a dead address costs the full 5 s
-            # connect timeout.  Sequentially, a handful of stale DHT records
-            # would keep every live peer waiting behind them for half a minute —
-            # which is exactly what "nobody is reachable at startup" looks like.
             gate = asyncio.Semaphore(8)
 
             async def one(host: str, port: int) -> None:
@@ -1294,9 +1079,6 @@ class FinetNode:
         public_ip = str(self.stun_mapping.get("address") or "")
         local_ip = self._local_ipv4()
         if self.dedicated:
-            # A server the user runs for others is reachable by definition —
-            # that is the whole point of running it — whatever NAT inference
-            # says about a cloud machine's 1:1-mapped address.
             role = ROLE_DIRECT
         else:
             role = classify_role(
@@ -1312,9 +1094,6 @@ class FinetNode:
                 self.inbound_confirmed,
             )
             self.role = role
-        # ``relay_enabled`` never changes the role itself: a reachable node
-        # stays reachable either way.  It only decides whether we advertise
-        # ourselves as somebody else's relay (see announce_relay_presence).
         return self.role
 
     def note_inbound(self) -> None:
@@ -1328,12 +1107,7 @@ class FinetNode:
         """Publish our role so others can find a relay, or find us through one."""
         nid = self.account.nid
         public_ip = str(self.stun_mapping.get("address") or "")
-        # Our role decides whether the DHT should be told we are dialable, so
-        # the rendezvous registration is kept in step here rather than only at
-        # startup — the role can change the moment somebody dials us.
         self._sync_relay_announce()
-        # A client of a user-run server relays through that server only; it
-        # must not advertise itself as a relay for the others on it.
         offers_relay = self.transport_mode != TRANSPORT_SERVER or self.dedicated
         if self.is_reachable() and self.relay_enabled and offers_relay:
             self.dht.put(
@@ -1471,9 +1245,6 @@ class FinetNode:
             if await self._register_with_relay(peer):
                 return True
 
-        # Relays the DHT itself pointed us at.  Tried before the gossiped
-        # records because those records can only have arrived from a peer we
-        # are already talking to — which is exactly what we do not have.
         if await self._dial_relay_hints():
             return True
 
@@ -1550,9 +1321,6 @@ class FinetNode:
                 host, port = self._parse_tcp_addr(addr)
             except Exception:
                 continue
-            # A relay's record carries its whole address list, including
-            # loopback; dialling that would connect to whatever is on *our*
-            # machine at that port, not to the relay.
             if host in ("127.0.0.1", "::1", "0.0.0.0", "::"):
                 continue
             if own and host == own and port == self.port:
@@ -1636,10 +1404,7 @@ class FinetNode:
             )
             peer.from_roster = from_roster
             self._relay_peers[nid] = peer
-            # A real socket to the same node wins over the virtual stand-in:
-            # roster and direct discovery race, and overwriting the live
-            # connection would silently route all traffic back through the
-            # relay and leave the socket unread.
+            # A real socket to the same node wins over the virtual stand-in: roster and direct discovery race, and overwr...
             current = self.peers.get(peer.peer_id)
             if current is None or isinstance(current, RelayPeer) or not current.alive:
                 self.peers[peer.peer_id] = peer
@@ -1672,8 +1437,7 @@ class FinetNode:
         for nid, peer in list(self._relay_peers.items()):
             peer.close()
             self._relay_peers.pop(nid, None)
-            # A real socket may share this peer id — the roster and discovery
-            # race — and it must survive the relay link going away.
+            # A real socket may share this peer id — the roster and discovery race — and it must survive the relay link g...
             if self.peers.get(peer.peer_id) is peer:
                 self.peers.pop(peer.peer_id, None)
             if self.on_peer_lost:
@@ -1729,8 +1493,6 @@ class FinetNode:
         if self.active_networks is None:
             scopes: Set[str] = {TRANSPORT_DHT, TRANSPORT_CONNECTIONS}
             if self.transport_mode == TRANSPORT_AUTO:
-                # Automatic detection stays in charge of which DHT router goes
-                # first; the other networks are simply added around it.
                 scopes.add(TRANSPORT_AUTO)
             if self.bootstrap:
                 scopes.add(TRANSPORT_BOOTSTRAP)
@@ -1782,16 +1544,8 @@ class FinetNode:
             auto = TRANSPORT_AUTO in scopes
             if hasattr(rendezvous, "set_auto"):
                 rendezvous.set_auto(auto)
-            # Announce the port a stranger has to dial, not the one we bound:
-            # the Mainline DHT records exactly what we hand it, and a router
-            # that renumbered our port would otherwise be announced with a
-            # number nothing forwards.
             port = self.announced_port()
             if scopes & {TRANSPORT_DHT, TRANSPORT_AUTO}:
-                # The dedicated Fi.Net frequency: announced and looked up here,
-                # and nowhere else.  The other modes are deliberately scoped —
-                # bootstrap shares only its fingerprint and connections only its
-                # overlays — so they must not join the global mesh.
                 rendezvous.register(mesh_infohash(), port)
                 rendezvous.register(nid_infohash(self.account.nid), port)
             if TRANSPORT_BOOTSTRAP in scopes:
@@ -1801,23 +1555,10 @@ class FinetNode:
             if scopes & {TRANSPORT_DHT, TRANSPORT_AUTO, TRANSPORT_CONNECTIONS}:
                 for net_id in list(self.networks.keys()):
                     rendezvous.register(network_infohash(net_id), port)
-            # Relay discovery has to work without gossip, and this is why: a
-            # node behind hard NAT has no peer to gossip with, so the relay
-            # *records* (/finet/relay/<nid>) can never reach it.  Advertising
-            # relays under their own infohash puts them in the DHT's peer list,
-            # which anybody can look up without knowing anyone.  A node that
-            # cannot be dialled registers the same key with port 0, so it sees
-            # the relays without pretending to be one.
-            #
-            # Passed explicitly: ``self._rendezvous`` is not assigned until
-            # below, so the no-argument form would return without registering.
             self._sync_relay_announce(rendezvous)
             rendezvous.start()
             self._rendezvous = rendezvous
             if auto:
-                # Probing five routers takes seconds; doing it on the event
-                # loop would freeze discovery (and the node's own packets)
-                # while the UI says "connecting".
                 threading.Thread(
                     target=self._auto_select_routers,
                     args=(rendezvous,),
@@ -1832,8 +1573,6 @@ class FinetNode:
                 auto,
             )
         except Exception as exc:
-            # "mainline doesn't work" used to be invisible: this was logged at
-            # info and the node then silently ran without worldwide discovery.
             logger.warning("Mainline rendezvous unavailable: %s", exc)
             self._rendezvous = None
 
@@ -1898,8 +1637,6 @@ class FinetNode:
             return self.relay_enabled
         self.relay_enabled = enabled
         logger.info("Relay role %s", "enabled" if enabled else "disabled")
-        # Re-publish (or stop publishing) our relay record so the DHT agrees
-        # with the setting as soon as the next announce runs.
         self.announce_relay_presence()
         return self.relay_enabled
 
@@ -2005,8 +1742,6 @@ class FinetNode:
         self._bootstrap_wake.set()
 
     # ── "Your Server": a Fi.Net server the user runs themselves ─────────────
-    #: Seconds between connection attempts while the server is unreachable,
-    #: and between ``server_info`` refreshes once connected.
     OWN_SERVER_RETRY = 10.0
     OWN_SERVER_INFO_INTERVAL = 15.0
 
@@ -2184,8 +1919,6 @@ class FinetNode:
             except Exception:
                 logger.debug("_bootstrap_loop pass failed", exc_info=True)
             try:
-                # A changed address list wakes us immediately instead of
-                # leaving the Settings status stale for a whole interval.
                 await asyncio.wait_for(
                     self._bootstrap_wake.wait(), timeout=self.BOOTSTRAP_INTERVAL
                 )
@@ -2260,9 +1993,6 @@ class FinetNode:
         if not fingerprint:
             return 0
         prefix = f"/finet/bs/{fingerprint}/"
-        # Presence is re-published on every heartbeat, so a record that has not
-        # been refreshed is a node that left the group — not somebody to keep
-        # describing as a member, and not an entry to hold forever.
         cutoff = time.time() - self.BOOTSTRAP_USERS_TTL
         for nid in [n for n, r in self.bootstrap_users.items()
                     if float((r or {}).get("ts") or 0) < cutoff]:
@@ -2312,8 +2042,6 @@ class FinetNode:
         for pid, conn in list(self.peers.items()):
             if getattr(conn, "alive", True):
                 continue
-            # A cross-dial may already have replaced this entry with a healthy
-            # connection; evicting that one would disconnect a live peer.
             if self.peers.get(pid) is not conn:
                 continue
             self.peers.pop(pid, None)
@@ -2337,8 +2065,6 @@ class FinetNode:
                 )
             except Exception:
                 logger.debug("server cleanup scheduling failed", exc_info=True)
-        # Evict disappeared members from joined Fields right away instead of
-        # waiting 90s for their signed heartbeat to time out.
         nid = str((getattr(conn, "profile", None) or {}).get("nid") or "")
         if nid and nid != self.account.nid and self.joined_fields:
             still_alive = any(
@@ -2504,8 +2230,6 @@ class FinetNode:
 
     def network_status(self) -> Dict[str, Any]:
         """A snapshot of how this node is currently reaching the world."""
-        # Report only peers we can still talk to, and do not keep a stalled
-        # transfer's buffer alive just because nobody is looking at the room.
         self._prune_dead_peers()
         self._prune_relay_buffers()
         rendezvous: Dict[str, Any] = {
@@ -2522,16 +2246,12 @@ class FinetNode:
             "routers": [],
             "network": self.dht_network,
             # ── Fi.Net visibility on the DHT ──────────────────────────────
-            # Defaults for the "rendezvous is off" case; the live values come
-            # from ``MainlineRendezvous.status()`` just below.
             "packets_sent": 0,
             "packets_received": 0,
             "finet_peers": 0,
             "finet_peers_recent": 0,
             "presence_pings": 0,
             "last_packet": 0.0,
-            # The dedicated Fi.Net frequency, so the panel can show which
-            # channel this node is announcing/looking up on.
             "channel": FINET_CHANNEL_ID,
             "channel_key": FINET_CHANNEL,
         }
@@ -2540,9 +2260,6 @@ class FinetNode:
                 rendezvous.update(self._rendezvous.status())
             except Exception:
                 pass
-        # Two separate truths: how many people we are talking to (authenticated
-        # nIDs) and how many endpoints the DHT is advertising.  Reporting the
-        # second as "Fi.Net nodes" was the panel's long-standing lie.
         counts = presence_counts(self.peers, rendezvous, self.account.nid)
         return {
             "finet_nodes": counts["nodes"],
@@ -2550,8 +2267,6 @@ class FinetNode:
             "mode": self.transport_mode,
             "multi_network": self.multi_network,
             "scopes": sorted(self._active_scopes()),
-            # ``networks`` below is the Fi.Connections overlay list; these are
-            # the discovery methods the node is live on right now.
             "network_methods": self.network_tokens(),
             "dht_network": self.dht_network,
             "dht_routers": self._dht_routers(),
@@ -2562,28 +2277,15 @@ class FinetNode:
             "nat": dict(self.nat_status),
             "relay": self.relay_status(),
             "port": self.port,
-            # Whether another device can actually dial this node right now.
             "fw_ok": bool(getattr(self, "inbound_allowed", True)),
             "public_ip": str(self.stun_mapping.get("address") or ""),
-            # Only live connections, split by direction so the panel can say
-            # what kind of reachability this node actually has: outbound means
-            # we dialled out, inbound means somebody reached us (which is the
-            # only real proof we are publicly reachable).
             "peers": sum(1 for c in self.peers.values() if getattr(c, "alive", False)),
             "peers_outbound": sum(1 for c in self.peers.values() if getattr(c, "alive", False) and c.outbound),
             "peers_inbound": sum(1 for c in self.peers.values() if getattr(c, "alive", False) and not c.outbound),
-            # How many live links are actually private.  Reported rather than
-            # assumed: a peer that did not offer a key stays plaintext.
             "peers_encrypted": sum(1 for c in self.peers.values()
                                    if getattr(c, "alive", False) and getattr(c, "encrypted", False)),
-            # Datagram links are encrypted only where the punch carried a key
-            # exchange; the count is shown next to the hole count so a
-            # still-open plaintext path is visible instead of assumed.
             "udp_encrypted": len(self._udp_sessions),
             # ── guaranteed connectivity ───────────────────────────────────
-            # How many DHT endpoints we are working on and how many UDP holes
-            # are open right now.  The panel shows them so "the DHT found
-            # peers but nothing connects" has a visible answer.
             "punch_targets": len(self._recent_dht_peers),
             "udp_punched": len(self._udp_punched),
             "online_device_ids": self.online_device_ids(),
@@ -2639,9 +2341,6 @@ class FinetNode:
                 raise
             except Exception:
                 logger.debug("_mesh_expand_loop pass failed", exc_info=True)
-            # Fi.Connections members are dialled explicitly: unlike a generic
-            # DHT record, membership is a promise that these people share a
-            # private overlay and should be connected whenever possible.
             try:
                 await self._dial_network_members(limit=8)
             except Exception:
@@ -2670,30 +2369,22 @@ class FinetNode:
                         "last_seen": time.time(),
                     },
                 )
-                # Keep Fi.Connections membership + meta records fresh so they gossip.
                 try:
                     self._announce_all_networks()
                 except Exception:
                     logger.debug("network announce pass failed", exc_info=True)
-                # Keep public-server (same-bootstrap) records fresh so they gossip.
                 try:
                     self._announce_public_servers()
                 except Exception:
                     logger.debug("public server announce pass failed", exc_info=True)
-                # Field heartbeats: this is what keeps a field alive while we
-                # are in it, and what makes the caretaker election converge.
                 try:
                     self._announce_fields()
                 except Exception:
                     logger.debug("field announce pass failed", exc_info=True)
-                # Publish our presence under the shared bootstrap fingerprint so
-                # every node using the same bootstrap can be counted.
                 try:
                     self.announce_bootstrap_presence()
                 except Exception:
                     logger.debug("bootstrap presence pass failed", exc_info=True)
-                # Keep our relay role current and advertised: a node that can accept
-                # inbound connections offers itself, one that cannot finds a relay.
                 try:
                     self.refresh_role()
                     self.announce_relay_presence()
@@ -2701,7 +2392,6 @@ class FinetNode:
                         await self.ensure_relay()
                 except Exception:
                     logger.debug("relay upkeep failed", exc_info=True)
-                # Presence + DHT gossip
                 pkt = {
                     "action": "hello",
                     "protocol": "finet/control",
@@ -2717,9 +2407,6 @@ class FinetNode:
                     },
                 }
                 await self.broadcast(pkt)
-                # BayEvery presence heartbeat.  Lean on purpose: this packet is
-                # also broadcast over UDP, and the pictures are sent once by the
-                # start-up beat and again whenever the profile is edited.
                 env = self._presence_heartbeat_env()
                 packet = {"action": "gossip", "protocol": "finet/gossip", "payload": env}
                 await self.broadcast(packet)
@@ -2727,10 +2414,6 @@ class FinetNode:
             except asyncio.CancelledError:
                 raise
             except Exception:
-                # A transient failure must not kill the loop.  The
-                # heartbeat is what sends anything at all to our established
-                # peers, so once it died every read loop hit its idle timeout
-                # and dropped us - one failure, then a wave of disconnects.
                 logger.warning("heartbeat pass failed", exc_info=True)
             await asyncio.sleep(5)
 
@@ -2760,13 +2443,7 @@ class FinetNode:
             "/finet/net/",
             "/finet/bs/",
             "/finet/pub-srv/",
-            # Fields are discovered the same way public servers are, and their
-            # member heartbeats decide who hosts.  Losing them to the limit
-            # would make a room look empty and hand the caretaker role to the
-            # one member whose record happened to fit.
             "/finet/field/",
-            # Relay records decide whether a hard-NAT user is reachable at all,
-            # so they must not be pushed out by nID records either.
             "/finet/relay/",
             "/finet/relay-path/",
         ]
@@ -2791,8 +2468,6 @@ class FinetNode:
         peer_eph = payload.get("enc_eph") or ""
         keys = None
         if eph_private is not None and peer_eph:
-            # Four-way exchange: the static pair keeps the identity binding, the
-            # ephemeral pair is what a stolen long-term key cannot undo.
             keys = tcrypto.derive_session_keys_ephemeral(
                 self._enc_private, peer_pub, eph_private, peer_eph, initiator
             )
@@ -2842,36 +2517,17 @@ class FinetNode:
         """
         if self._enc_private is None:
             self._enc_private, self._enc_public = tcrypto.generate_keypair()
-        # A fresh X25519 pair for this one connection.  The public half rides in
-        # the signed hello, so nobody on the path can swap it; the private half
-        # stays in the caller's local variable until the peer's hello arrives.
-        # Per connection, not per node — that is what makes traffic captured
-        # today useless after the long-term key leaks tomorrow.
         eph_private, eph_public = tcrypto.generate_keypair()
         if eph_private is not None and eph_out is not None:
             eph_out["private"] = eph_private
         payload = {
-            # The handshake is a direct TCP exchange, so it can afford the
-            # pictures; the five-second heartbeat keeps the lean profile.
             "profile": self.profile(include_media=True), "peer_id": self.peer_id,
             "device_id": str(getattr(self.account, "device_id", "") or ""),
-            # Ephemeral X25519 public key.  A peer that answers with one gets an
-            # encrypted link; one that does not stays plaintext, so old clients
-            # keep working.
             "enc": self._enc_public,
-            # Per-connection X25519 key.  Signed together with ``enc`` above, so
-            # an attacker who rewrites it invalidates the hello signature.
             "enc_eph": eph_public,
-            # The encryption suite we speak (XChaCha20-Poly1305).  A peer that
-            # does not understand it falls back to the older envelope; both are
-            # accepted on read, so this is an upgrade, never a gate.
             "enc_suite": tcrypto.ENC_SUITE,
-            # What others must dial, so a router that renumbered our port does
-            # not turn every inbound connection into a timeout.
             "port": self.announced_port(),
             "transport_mode": self.transport_mode,
-            # Tells the other side whether we can be dialled back.  A peer that
-            # can, may be asked to relay; a peer that cannot, needs one.
             "reachable": self.is_reachable(),
             "relay_nid": self.relay_nid,
             "dht": self.dht.dump_for_gossip(120, self._gossip_priority()),
@@ -2881,10 +2537,6 @@ class FinetNode:
         if self._sign_private is not None:
             payload["nid"] = self.account.nid
             payload["sign_pub"] = self._sign_public
-            # ``sig`` covers the 1.2.5 field set so an older client still
-            # accepts the handshake; ``sig_eph`` additionally binds the
-            # per-connection key for 1.3+ peers.  Old clients ignore the extra
-            # field, and 1.3 verifiers prefer it when present.
             payload["sig"] = tcrypto.sign_hello(
                 self._sign_private, payload, legacy=not current_sig
             )
@@ -2899,11 +2551,6 @@ class FinetNode:
         """
         old = self.peers.get(conn.peer_id)
         if old is None and len(self.peers) >= MAX_PEERS:
-            # A peer we have never seen is only accepted while there is room.
-            # Replacing a connection for a peer we already know stays allowed,
-            # so a cross-dial can always settle on one socket.  Without this
-            # cap, a flood of handshakes with fresh peer ids would grow
-            # ``self.peers`` without limit.
             logger.warning("Peer limit reached (%d); rejecting %s", MAX_PEERS, conn.peer_id)
             return None
         if old and old.alive:
@@ -2924,9 +2571,6 @@ class FinetNode:
             old.close()
         self._track_read_loop(conn)
         if not conn.outbound:
-            # Someone opened a connection to us.  That is the only evidence of
-            # reachability that is not an inference from a port mapping, so it
-            # promotes us to a relay for the nodes that cannot do the same.
             self.note_inbound()
         if self.on_peer:
             address = conn.writer.get_extra_info("peername") or ("", 0)
@@ -2949,8 +2593,6 @@ class FinetNode:
         remote_dev_id = str(payload.get("device_id") or profile.get("device_id") or "").strip()
         own_dev_id = str(getattr(self.account, "device_id", "") or "").strip()
         if remote_id == self.peer_id:
-            # Same-account multi-device connections share ``peer_id``, so only
-            # allow them when they carry a distinct device identifier.
             if not (remote_dev_id and own_dev_id and remote_dev_id != own_dev_id):
                 return None
             link_peer_id = f"{remote_id}:{remote_dev_id[:8]}"
@@ -2960,8 +2602,6 @@ class FinetNode:
         signature_eph = payload.get("sig_eph")
         sign_pub = payload.get("sign_pub")
         if not sign_pub or not (signature or signature_eph):
-            # Every node signs its hello (see ``__init__``).  An unsigned one is
-            # an impostor's or a downgrade, so nothing it carries is believed.
             logger.warning("Rejected unsigned hello from %s", remote_id)
             return None
         if signature or signature_eph:
@@ -2972,14 +2612,6 @@ class FinetNode:
             if abs(time.time() - hello_ts) > HELLO_MAX_SKEW:
                 logger.warning("Rejected hello from %s: stale or future timestamp", remote_id)
                 return None
-            # 1.3.1 sends a second signature over the canonical form that
-            # includes ``enc_eph``; 1.3.0 signed that form under ``sig`` alone,
-            # and a 1.2.5 hello has neither ``enc_eph`` nor ``sig_eph``.
-            # Whenever an ephemeral key is present, demand a signature that
-            # covers it: otherwise an on-path attacker could strip ``sig_eph``
-            # from a 1.3.1 hello, leave the legacy ``sig`` valid, and swap in
-            # their own session key.  Only a hello without ``enc_eph`` may use
-            # the legacy encoding, which is exactly the 1.2.5 shape.
             if signature_eph:
                 signature_ok = tcrypto.verify_hello(
                     payload, signature_eph, sign_pub, allow_legacy=False
@@ -3074,19 +2706,12 @@ class FinetNode:
 
     def _remember_dial_error(self, key: tuple[str, int], reason: str) -> None:
         logger.info("Dial %s:%s failed: %s", key[0], key[1], reason)
-        # Bounded: only endpoints we actually dial end up here, but a long-lived
-        # node can still accumulate them across a session.
         if len(self._dial_error) > 256:
             self._dial_error.clear()
         self._dial_error[key] = reason
 
     async def _dial_once(self, host: str, port: int) -> Optional[PeerConnection]:
         key = (host, port)
-        # 1.2.5 and 1.3.1 accept the legacy signature.  A 1.3.0 listener knows
-        # only the form that covers ``enc_eph`` and closes the socket at once,
-        # so one quick retry switches to that form instead of dropping a whole
-        # version out of the mesh.  Real timeouts are not retried: they already
-        # consumed the five-second hello budget.
         for current_sig in (False, True):
             writer = None
             adopted = False
@@ -3110,8 +2735,6 @@ class FinetNode:
                 if conn is None:
                     self._remember_dial_error(key, "not a Fi.Net peer")
                     return None
-                # Both hellos are plaintext by necessity; encryption starts
-                # after them.  We dialled, so we are the initiator.
                 if not self._admit_transport(
                     conn, hello, initiator=True, eph_private=eph.get("private")
                 ):
@@ -3137,11 +2760,6 @@ class FinetNode:
         task = asyncio.current_task()
         self._conn_tasks.append(task)
         adopted = False
-        # Both gates run before the first byte of the hello is parsed.  The peer
-        # table limit used to be enforced only after a completed handshake, so a
-        # single host could open MAX_PEERS sockets and keep each one alive on a
-        # byte per read timeout: it never became visible as a peer, yet every
-        # other node was refused.
         try:
             peer_host = str(writer.get_extra_info("peername")[0])
         except (TypeError, IndexError, AttributeError, KeyError):
@@ -3168,25 +2786,17 @@ class FinetNode:
             return
         if peer_host:
             self._handshake_by_ip[peer_host] = self._handshake_by_ip.get(peer_host, 0) + 1
-        #: Filled by ``_hello`` with this connection's ephemeral private key.
         eph: Dict[str, Any] = {}
         try:
             hello = await read_packet(reader, timeout=10)
             conn = self._connection_from_hello(hello, reader, writer)
             if conn is None:
                 return
-            # A 1.3.0 peer signed the enc_eph form under ``sig`` and sends no
-            # ``sig_eph``; it cannot verify our usual pre-1.3 signature.  The
-            # hello we just verified tells us which form it speaks, so answer
-            # in that one.  Ongoing hellos are not signature-checked, so only
-            # the handshake needs this switch.
             incoming = hello.get("payload") or {}
             current_sig = bool(incoming.get("enc_eph")) and not incoming.get("sig_eph")
             await asyncio.wait_for(
                 write_packet(writer, self._hello(eph, current_sig=current_sig)), timeout=5
             )
-            # Our hello went out in the clear, so the exchange is complete and
-            # encryption can start.  We answered a dial, so we are the responder.
             if not self._admit_transport(
                 conn, hello, initiator=False, eph_private=eph.get("private")
             ):
@@ -3214,19 +2824,11 @@ class FinetNode:
         protocol = pkt.get("protocol", "")
         payload = pkt.get("payload") or {}
         peer_id = f"udp://{addr[0]}:{addr[1]}"
-        # Cheap DoS gate, before any parsing or relaying work.
         if not self._udp_allow(addr):
             return
-        # May this sender make us retransmit to everybody we know?  Unknown
-        # remote senders are heard but not amplified; see ``_udp_known``.
         relay = self._udp_known(addr)
 
         # ── NAT hole punching, and the key exchange it carries ──────────────
-        # Two nodes that only discovered each other's addresses through the
-        # Mainline DHT knock on each other's UDP endpoints.  Whoever's NAT is
-        # endpoint-independent (any cone NAT) lets the crossing packets
-        # through, after which gossip and t2t flow over the hole directly —
-        # sealed, because the knock handed over the datagram key.
         if action in ("punch", "punch_ack"):
             self._on_punch_datagram(addr, action, payload or {})
             return
@@ -3275,31 +2877,18 @@ class FinetNode:
             return
 
         if protocol == PROTOCOL_SERVER:
-            # Server traffic is authenticated over its TCP host connection.
-            # Accepting it over UDP bypasses membership and permission checks.
             logger.warning("Dropped unauthenticated server UDP packet from %s", peer_id)
             return
 
     # ── guaranteed connectivity (DHT punch) ─────────────────────────────────
-    #: How often the punch loop may knock on one endpoint.
     PUNCH_INTERVAL = 40.0
-    #: Knocks sent per pass; spaced out so one NAT mapping gets several
-    #: chances even if the first packet is lost.
     PUNCH_PER_TARGET = 3
-    #: A confirmed hole is trusted (and not re-knocked) for this long.
     PUNCH_TTL = 600.0
-    #: How long punch bookkeeping is kept for an endpoint nobody has heard from.
-    #: These maps are keyed by (host, port) and a source port is free to change,
-    #: so without an expiry a long-lived node is a memory leak.
     PUNCH_STATE_TTL = 3600.0
     MAX_PUNCH_STATE = 1024
-    #: Endpoints the DHT has not shown for this long are forgotten.
     PUNCH_TARGET_TTL = 1800.0
-    #: After a hole opens, TCP is retried a bounded number of times: the same
-    #: crossing packets can now reach the listener.
     PUNCH_TCP_RETRIES = 4
     PUNCH_TCP_RETRY_GAP = 120.0
-    #: Isolated-node engine cadence.
     CONNECTIVITY_INTERVAL = 60.0
 
     def _own_endpoints(self) -> Set[Tuple[str, int]]:
@@ -3335,12 +2924,7 @@ class FinetNode:
             return False
         return True
 
-    #: Pins are trust-on-first-use and never expire, so the table is capped:
-    #: past the cap a new identity simply is not pinned.  The signature is what
-    #: authenticates an entry; the pin is the extra guard against a re-key.
     MAX_SIGN_PINS = 4096
-    #: Pins change once per peer at most, so writes are batched instead of
-    #: hitting the disk inside the handshake path.
     PINS_SAVE_INTERVAL = 30.0
 
     def _load_transport_pins(self) -> None:
@@ -3498,8 +3082,6 @@ class FinetNode:
             and existing_auth.get("nid") == nid
             and existing_auth.get("sign_pub") != sign_pub
         ):
-            # Same publisher, different key: a re-key is not something a record
-            # can announce.  The pinned transport key is the only authority.
             return False
         return True
 
@@ -3515,8 +3097,7 @@ class FinetNode:
         """
         prefix = "/finet/nid/"
         if not isinstance(key, str):
-            # The key arrives off the wire: a number or an object here used to
-            # reach ``startswith`` and raise inside the packet handler.
+            # The key arrives off the wire: a number or an object here used to reach ``startswith`` and raise inside the...
             return False
         if not key.startswith(prefix):
             return True
@@ -3589,8 +3170,6 @@ class FinetNode:
         knock is a handshake, not an announcement.
         """
         if self._enc_private is None or self._sign_private is None:
-            # A node without an unlocked identity cannot sign a key exchange,
-            # but it still has to punch: knock with the legacy fields only.
             return {
                 "action": action,
                 "protocol": "finet/control",
@@ -3604,9 +3183,6 @@ class FinetNode:
             "ts": time.time(),
             "nonce": secrets.token_hex(8),
         }
-        # Capability only: the canonical form of the punch is unchanged, so an
-        # older peer verifies the signature just fine and simply keeps the
-        # envelope format it knows.  Both formats decrypt on our side.
         payload["enc_suite"] = tcrypto.ENC_SUITE
         payload["sig"] = tcrypto.sign_bytes(self._sign_private, tcrypto.punch_canonical(payload))
         return {"action": action, "protocol": "finet/control", "payload": payload}
@@ -3641,31 +3217,20 @@ class FinetNode:
             return False
         existing = self._udp_sessions.get(key)
         if existing and existing.get("nid") not in (None, nid):
-            # This endpoint already speaks as somebody else.  Accepting the
-            # switch would hand a live, known endpoint to a different identity
-            # and reset the counters that stop a replay — refuse, and let it
-            # through only once the old session has expired.
             logger.warning(
                 "Rejected UDP handshake from %s:%s: the endpoint is already a session for nID %s…",
                 *key, str(existing.get("nid"))[:12],
             )
             return False
         if existing and existing.get("enc") == enc:
-            # Same keys as before: keep the sequence counters running, or a
-            # captured frame would look fresh again.
             existing["last"] = time.monotonic()
             return True
-        # The role is decided by the peer ids rather than by who knocked first,
-        # so both ends agree on the directional keys even when the two knocks
-        # cross in the air and neither has seen the other's yet.
         keys = tcrypto.derive_session_keys(
             self._enc_private, enc, initiator=self.peer_id < peer_id, salt=tcrypto.UDP_SALT
         )
         if not keys:
             return False
         self._claim_sign_pin(nid, sign_pub)
-        # A re-key from the same identity starts from the counters it already
-        # had: replay protection is per endpoint, not per key material.
         session = {
             "send_key": keys[0],
             "recv_key": keys[1],
@@ -3683,9 +3248,6 @@ class FinetNode:
         logger.info("Datagram encryption negotiated with %s:%s", *key)
         return True
 
-    #: Concurrent datagram sessions.  An endpoint is only added here after a
-    #: handshake signed with a pinned key, but the table still needs a ceiling:
-    #: source ports are cheap to rotate.
     MAX_UDP_SESSIONS = 512
 
     def _cap_udp_sessions(self) -> None:
@@ -3774,8 +3336,6 @@ class FinetNode:
         blob = packet.get(tcrypto.ENVELOPE_KEY)
         if session is None:
             if isinstance(blob, str):
-                # Somebody sealed to us with keys we do not have — the handshake
-                # was lost, so re-knock rather than dropping the traffic for good.
                 self._knock(key)
                 return None
             return packet
@@ -3783,10 +3343,6 @@ class FinetNode:
             logger.warning(
                 "Dropping unencrypted datagram from %s:%s on an encrypted session", *key
             )
-            # The peer has not heard our handshake yet, so its frames in that
-            # window would otherwise be lost for good: knock so it derives the
-            # same keys.  Bounded by the punch cooldown, and a session only
-            # exists after a signed exchange, so this is not a reflection.
             self._knock(key)
             return None
         plain = tcrypto.open_envelope(session["recv_key"], blob, aad=self._udp_aad(session))
@@ -3844,9 +3400,6 @@ class FinetNode:
         if action == "punch_ack":
             sealed = self._open_udp_session(key, payload or {})
             if not sealed:
-                # Nothing was verified, so nothing is learned: an unverified ack
-                # must not make this endpoint a "known" UDP peer, because that
-                # is the status that lets a sender make us relay to everybody.
                 logger.debug("Ignored an unverifiable punch ack from %s:%s", *key)
                 return
             if not state.get("ack_seen"):
@@ -3854,16 +3407,12 @@ class FinetNode:
             state["ack_seen"] = now
             self._udp_punched[key] = now
             return
-        # "punch": somebody is knocking on our endpoint.
         sealed = self._open_udp_session(key, payload or {})
         if now - float(self._punch_reply.get(key, 0.0) or 0.0) < 30.0:
             return
         self._punch_reply[key] = now
-        # The hole is real either way, so the bounded TCP retry is allowed.
         state["ack_seen"] = now
         if sealed:
-            # …and the sender proved who it is, which is the only thing that
-            # makes its later datagrams worth re-relaying.
             self._udp_punched[key] = now
         self._send_udp_datagram(key, self._punch_packet("punch_ack"))
         logger.info("UDP punch from %s:%s — replied, the hole is open both ways", *key)
@@ -3920,9 +3469,6 @@ class FinetNode:
                         if not self._running:
                             return
                     knocked += 1
-                    # A hole that just opened (or a peer that was merely busy)
-                    # earns one more TCP attempt — bounded, so a dead endpoint
-                    # is not dialled forever.
                     if (
                         state.get("ack_seen")
                         and int(state.get("tcp_retries", 0) or 0) < self.PUNCH_TCP_RETRIES
@@ -3955,17 +3501,13 @@ class FinetNode:
                 if self.peers or not self._running:
                     await asyncio.sleep(self.CONNECTIVITY_INTERVAL)
                     continue
-                # 1. Do not wait for the slow steady-state sweep.
                 if self._rendezvous is not None:
                     try:
                         self._rendezvous.force_lookup()
                     except Exception:
                         pass
-                # 2. Re-dial recently discovered endpoints.
                 for host, port in list(self._recent_dht_peers.keys())[:8]:
                     self._spawn_bg(self._safe_dial(host, port))
-                # 3. A relay is the guarantee when NAT refuses direct links:
-                #    keep trying until some reachable node accepts us.
                 if not self.is_reachable() and self._relay_conn is None:
                     try:
                         await self.ensure_relay()
@@ -4006,9 +3548,6 @@ class FinetNode:
                 conn.close()
             return False
         conn._rate_tokens = tokens - 1.0
-        # Strikes are forgiven only once the peer has calmed down.  Resetting on
-        # every allowed packet let a sustained flood slightly above the refill
-        # rate alternate dropped/allowed packets and never reach the limit.
         if tokens >= PACKET_BURST / 2:
             conn._rate_strikes = 0
         return True
@@ -4059,8 +3598,6 @@ class FinetNode:
             bucket["tokens"] = 0.0
             return False
         bucket["tokens"] -= 1.0
-        # Keep the table from becoming its own memory leak: an attacker can
-        # rotate source addresses, so cap it and drop the quietest entries.
         if len(self._udp_rate) > 4096:
             for key in sorted(self._udp_rate, key=lambda k: self._udp_rate[k]["last"])[:1024]:
                 del self._udp_rate[key]
@@ -4081,20 +3618,12 @@ class FinetNode:
             ip = ipaddress.ip_address(host)
         except ValueError:
             return False
-        # LAN traffic (including broadcast discovery) is inherently local and
-        # cannot be amplified beyond the local network.  Named explicitly rather
-        # than "anything not global", which would also trust carrier-grade NAT
-        # (100.64/10) and the reserved/documentation ranges — address space an
-        # attacker can genuinely reach us from.
         if ip.is_loopback or ip.is_link_local:
             return True
         if ip.version == 4 and any(ip in net for net in _LAN_V4):
             return True
         if ip.version == 6 and ip in _LAN_V6:
             return True
-        # A punched endpoint answered our hole-punch knock (or knocked us):
-        # it is a real Fi.Net node that took part in the handshake, so its
-        # datagrams are treated like a connected peer's.
         if (host, port) in self._udp_punched:
             return True
         if time.monotonic() - self._udp_endpoints_ts > self.UDP_ENDPOINTS_TTL:
@@ -4119,10 +3648,8 @@ class FinetNode:
                 pkt = await read_packet(conn.reader, timeout=65.0)
                 if pkt is None:
                     break
-                # Cheap DoS gate: drop the packet before any parsing work.
                 if not self._rate_allow(conn):
                     continue
-                # Unwrap the encrypted envelope, if this link negotiated one.
                 pkt = conn.decrypt_packet(pkt)
                 if pkt is None:
                     continue
@@ -4131,23 +3658,13 @@ class FinetNode:
                 except asyncio.CancelledError:
                     raise
                 except Exception:
-                    # A handler bug or one malformed payload must not drop the
-                    # peer: log it and keep the socket alive for the next packet.
                     logger.warning("dispatch error for %s", conn.peer_id, exc_info=True)
             except asyncio.CancelledError:
                 raise
             except Exception:
-                # Reached only when reading itself fails (broken socket,
-                # oversize/garbled stream); the connection is unusable then,
-                # so closing it is correct.
                 logger.debug("read loop error for %s", conn.peer_id, exc_info=True)
                 break
         conn.close()
-        # A cross-dial replaces the peer entry with a newer connection.  This
-        # loop belongs to the *old* socket, so it must not evict its healthy
-        # successor: popping by peer_id alone used to silently disconnect peers
-        # that were actually online (server members and voice signalling then
-        # stopped reaching anyone).
         if self.peers.get(conn.peer_id) is not conn:
             return
         self.peers.pop(conn.peer_id, None)
@@ -4174,9 +3691,6 @@ class FinetNode:
                 return
             if inner.get("protocol") == PROTOCOL_T2T and inner.get("action") == "file_chunk":
                 self._rate_credit(conn, 1.0)
-            # ``from_peer`` is chosen by whoever sent this packet.  It must not
-            # name a peer id that already belongs to somebody else, or the inner
-            # packet would be dispatched as that peer (a room host, say).
             claimed_peer = str(payload.get("from_peer") or "")
             existing = self.peers.get(claimed_peer) if claimed_peer else None
             if existing is not None:
@@ -4193,15 +3707,10 @@ class FinetNode:
             peer = self._relay_peer_for(nid, payload)
             if payload.get("relay_nid"):
                 peer.relay_nid = str(payload["relay_nid"])
-            # Dispatch exactly as if it had arrived on a socket, so every
-            # protocol handler and the UI see a normal peer.
             await self._dispatch(peer, inner)
             return
 
         if sub == "roster":
-            # Who else is on our server.  Without this a client only knows the
-            # server itself, so two people on the same VPS could exchange
-            # BayEvery but saw each other as offline everywhere else.
             if conn is not self._relay_conn:
                 return
             entries = payload.get("clients")
@@ -4226,9 +3735,6 @@ class FinetNode:
                     },
                     from_roster=True,
                 )
-            # A member who quit the server must disappear again.  Only peers
-            # learned from a roster are pruned: a packet-forwarded peer may
-            # simply be somebody reachable through this relay, not a client.
             for nid, peer in list(self._relay_peers.items()):
                 if (
                     getattr(peer, "from_roster", False)
@@ -4283,10 +3789,6 @@ class FinetNode:
                 previous = dict(conn.profile or {})
                 merged = dict(previous)
                 for field, value in incoming.items():
-                    # Media keys are explicit on a rich profile: an empty value
-                    # means the picture was removed.  Status, description and
-                    # the mood are always named by our profiles, so their empty
-                    # value clears the old text instead of being a missing one.
                     if (
                         field in ("avatar", "banner")
                         or field in EMPTY_CLEARS_PROFILE_FIELDS
@@ -4296,8 +3798,6 @@ class FinetNode:
                 conn.profile = merged
                 if merged.get("device_id"):
                     conn.device_id = str(merged.get("device_id") or "")
-                # A member who edits their profile sends a rich hello; push the
-                # new card to everyone else in the rooms we host right away.
                 if ("avatar" in incoming or "banner" in incoming) and any(
                     previous.get(field) != merged.get(field)
                     for field in (
@@ -4312,12 +3812,6 @@ class FinetNode:
                                 await self._broadcast_member_snapshot(sid)
                             except Exception:
                                 logger.debug("member snapshot after profile change failed", exc_info=True)
-            # Reachability and relay attachment change while the link is up:
-            # a node behind NAT confirms inbound access later, and a hard-NAT
-            # node picks a relay after we first met it.  The heartbeat repeats
-            # these fields, so follow them instead of keeping the handshake
-            # snapshot forever — otherwise a peer that later became a usable
-            # relay stays invisible to relay routing.
             conn.reachable = bool(payload.get("reachable"))
             conn.relay_nid = str(payload.get("relay_nid") or "")
             port = payload.get("port")
@@ -4336,7 +3830,6 @@ class FinetNode:
                 return
             if self.gossip.ingest(env):
                 self._cache_gossip(env)
-                # Relay to other peers, to a bounded number of them.
                 await self._relay_gossip(env, exclude={conn.peer_id})
             return
 
@@ -4392,7 +3885,6 @@ class FinetNode:
                 self.own_server_state = dict(self.own_server_state, info=info)
             return
 
-        # Server room relay
         if protocol == PROTOCOL_SERVER:
             if not self._remember_packet(self._packet_id(pkt)):
                 return
@@ -4517,9 +4009,6 @@ class FinetNode:
         server_id = payload.get("server_id")
         if not server_id:
             return False
-        # Room content and the room key itself must never ride a cleartext
-        # link.  A peer that could not negotiate transport encryption is
-        # refused outright instead of silently falling back.
         if not conn.encrypted:
             if action == "join":
                 await conn.send({
@@ -4537,10 +4026,6 @@ class FinetNode:
             plain = self._open_server_packet(conn, str(action or ""), payload)
             if plain is None:
                 return True
-            # Rewrite the caller's packet in place: when this packet is not
-            # consumed here, ``_handle_packet`` hands it straight to the UI, so
-            # a local rebind would deliver the sealed blob instead of the
-            # decrypted payload.
             pkt["payload"] = plain
             payload = plain
         if action == "file_chunk" and payload.get("relay"):
@@ -4555,9 +4040,6 @@ class FinetNode:
                                  "payload": {"server_id": server_id, "reason": "invalid room key"}})
                 logger.warning("Rejected server join with invalid room key for %s", server_id)
                 return True
-            # The join packet carries a fresh rich profile.  It may update the
-            # media and text fields, but never the identity: only fields on a
-            # profile with the same nID as the handshake are accepted.
             profile = dict(conn.profile or {})
             join_profile = payload.get("profile")
             if (
@@ -4609,18 +4091,10 @@ class FinetNode:
                 }
             )
             await self._broadcast_member_snapshot(server_id)
-            # Tell the newcomer about any broadcast already in progress.
-            # Room state is only broadcast when it *changes*, so without this a
-            # member joining mid-demo sees no share at all and has no way to
-            # watch it.
             try:
                 await self._screen_relay.send_state_to(conn, server_id)
             except Exception:  # noqa: BLE001 - never fail a join over this
                 logger.debug("screen state on join failed", exc_info=True)
-            # Notify others — but only for a genuinely new member.  A repeat
-            # join from somebody already in the room is the reconnect path: it
-            # must refresh their membership silently, not look like a second
-            # arrival every time a flaky link re-establishes.
             if not already_member:
                 name = (conn.profile or {}).get("name") or "peer"
                 if srv.get("field"):
@@ -4639,9 +4113,6 @@ class FinetNode:
             return
 
         if action in ("msg", "file", "admin", "board_op", "voice", "signal", "file_chunk", "channel", "field_sync_req") and server_id in self.hosted_servers:
-            # The host is the authority: only a successfully joined connection
-            # may submit room events.  Never trust client-provided permission
-            # fields or an arbitrary sender_nid.
             if conn.peer_id not in self.server_members.get(server_id, set()):
                 logger.warning("Rejected %s from non-member on server %s", action, server_id)
                 return True
@@ -4652,9 +4123,6 @@ class FinetNode:
                 logger.warning("Rejected remote admin action on server %s", server_id)
                 return True
             if action == "channel":
-                # Discord's model, host-checked: the Field's creator shapes the
-                # channel list (add, rename, delete, reorder) and a caretaker
-                # keeps the room running without being able to touch it.
                 creator_nid = str(((srv.get("field") or {}).get("creator") or {}).get("nid") or "")
                 if not creator_nid or profile.get("nid") != creator_nid:
                     logger.warning("Rejected a channel request on server %s", server_id)
@@ -4679,8 +4147,6 @@ class FinetNode:
                     {"server_id": server_id, "config": cfg, "name": srv.get("name")},
                 )
                 await self.relay_server(server_id, admin_pkt)
-                # The caretaker relay does not send packets back to itself, so
-                # push the updated channel list into our own room window too.
                 if self.on_packet:
                     self.on_packet(self.peer_id, admin_pkt)
                 await self._announce_room(server_id, notice)
@@ -4727,9 +4193,6 @@ class FinetNode:
                     chan = str(payload.get("chan") or "")
                     payload["chan"] = chan if chan in text_ids else srv_proto.default_text_channel(cfg)
                     if payload["chan"] == srv_proto.ACTIONS_CHANNEL:
-                        # #Actions is the host's delivery/action log now.  No
-                        # member may post there, and that includes the creator:
-                        # the only writer is the host itself.
                         return True
                 attachment = payload.get("attachment")
                 if attachment:
@@ -4740,9 +4203,6 @@ class FinetNode:
                     except (TypeError, ValueError):
                         return True
                     inline = attachment.get("data_b64")
-                    # Inline bytes are kept in the room history and replayed to
-                    # every joiner, so their size is bounded separately from the
-                    # chunked path.
                     if inline is not None and (
                         not isinstance(inline, str)
                         or len(inline) > SERVER_INLINE_ACCEPT_BYTES * 4 // 3 + 4
@@ -4756,24 +4216,15 @@ class FinetNode:
                 if cfg.get("chat_mode") == "staff_only" and not is_mod and not is_creator:
                     return True
             if action == "voice":
-                # Media is WebRTC/RTP, not PCM/base64 inside server JSON.
                 if not cfg.get("voice_enabled", True) or payload.get("nid") != profile.get("nid"):
                     return True
                 if payload.get("sub") not in ("state", "leave", "signal", "screen") or "pcm_b64" in payload:
                     return True
                 if payload.get("sub") == "screen":
-                    # Screen sharing is its own control plane.  It is handled
-                    # here and *not* relayed verbatim: a member whose broadcast
-                    # the host refused must not be able to reach the other
-                    # clients with a "started sharing" message anyway.  The
-                    # relay host broadcasts the authoritative state itself.
                     await self._screen_relay.handle_control(conn, server_id, payload)
                     return True
                 if payload.get("sub") == "signal":
                     if payload.get("kind") in SCREEN_KINDS:
-                        # Screen signalling is host <-> member only; the host
-                        # generates its own signals to viewers, so relaying the
-                        # member's copy onward would just be noise.
                         await self._screen_relay.handle_signal(conn, server_id, payload)
                         return True
                     target = payload.get("to_nid")
@@ -4798,23 +4249,15 @@ class FinetNode:
                     }
                     roster = srv.setdefault("voice_members", {})
                     roster[state["nid"]] = state
-                    # Relay the *sanitised* state so a member cannot impersonate
-                    # another display name inside the room roster.
                     pkt["payload"] = {"server_id": server_id, **state}
-                    # A new joiner must learn who is already in voice even if
-                    # they have not spoken since this client opened the room.
                     for existing in roster.values():
                         await conn.send(self._seal_server_packet(server_id, {
                             "action": "voice", "protocol": PROTOCOL_SERVER,
                             "payload": {"server_id": server_id, **existing}}))
-                    # A ГЧ joiner must also learn which demonstrations are
-                    # already running: their state only goes to voice members,
-                    # so this is the moment they enter that audience.
                     if self._screen_relay.shares(server_id):
                         await self._screen_relay.send_state_to(conn, server_id)
                 elif payload.get("sub") == "leave":
                     srv.setdefault("voice_members", {}).pop(profile.get("nid", ""), None)
-            # Persist short history
             if action == "field_sync_req":
                 try:
                     since_ts = float(payload.get("since_ts") or 0.0)
@@ -4846,8 +4289,6 @@ class FinetNode:
             if action == "msg":
                 srv_proto.append_history(srv, payload)
             if action == "file_chunk":
-                # The host validates each chunk and passes it on as a relay
-                # chunk of its own; the member's packet is never forwarded as is.
                 await self.ingest_file_chunk(server_id, payload, conn)
                 return True
             if action == "admin":
@@ -4862,9 +4303,6 @@ class FinetNode:
                     return True
             await self.relay_server(server_id, pkt, exclude={conn.peer_id})
             if action == "msg" and str(payload.get("kind") or "") == "system":
-                # ``relay_server`` already handed the host its own copy of a
-                # system line; letting ``_dispatch`` deliver it again would show
-                # and store the same notice twice.
                 return True
 
     def _apply_hosted_board_packet(self, conn: PeerConnection, server_id: str, payload: Dict[str, Any]) -> bool:
@@ -4885,12 +4323,7 @@ class FinetNode:
             board = payload.get("board") or {}
             board_id = board.get("id") if isinstance(board, dict) else None
             if not isinstance(board_id, str) or not board_id:
-                # An accepted create is relayed to the room, so an entry with no
-                # usable id would broadcast an empty board nobody can open.
                 return False
-            # The creator is whoever the encrypted link says it is, not
-            # whoever the packet claims: a member must not be able to open
-            # a board in somebody else's name.
             board["creator_nid"] = my_nid
             board["creator_name"] = str(profile.get("name") or "")
             board["creator_snpid"] = creator_snpid
@@ -4907,9 +4340,6 @@ class FinetNode:
                     server_id, my_nid[:12], claimed[:12],
                 )
                 return False
-            # Stamped from the handshake, and the relayed packet carries this
-            # same dict — so what the other members see is the host's
-            # attribution, never the sender's.
             op["author_nid"] = my_nid
             op["author_name"] = str(profile.get("name") or "")
             op["author_color"] = str(profile.get("color") or "#ffffff")
@@ -4930,21 +4360,7 @@ class FinetNode:
         return True
 
     # ── chunked server attachment transfer ──────────────────────────────────
-    # A file larger than the inline threshold is split client-side into chunks
-    # and sent as ``file_chunk`` packets.  The host never reassembles it: each
-    # chunk is validated and passed on to the other members straight away as a
-    # ``relay`` chunk, and the members write the chunks to disk.  The host keeps
-    # only per-transfer bookkeeping — plus, for a member's upload, a staging
-    # file so that its own window can show what was sent.
-    #
-    # The previous design collected every chunk in memory, joined them,
-    # base64-encoded the whole file and relayed it as one ``msg``.  That took
-    # about eleven times the file size in RAM and produced a packet larger than
-    # MAX_PACKET_BYTES, so sending a big video exhausted the host's memory and
-    # disconnected every member of the room.
 
-    #: Concurrent uploads per room, and per sender within it.  Each costs a
-    #: bookkeeping entry and, for a member's upload, a staging file.
     MAX_ROOM_TRANSFERS = 8
     MAX_MEMBER_TRANSFERS = 3
 
@@ -5004,8 +4420,6 @@ class FinetNode:
             return
         if not file_id or not chunk_size or total < 1 or index < 0 or index >= total:
             return
-        # A malicious ``total`` must not describe a transfer larger than any
-        # room accepts.
         if total > SERVER_CHUNK_MAX_BYTES // chunk_size + 8:
             return
         if conn is not None and conn.peer_id not in self.server_members.get(server_id, set()):
@@ -5069,14 +4483,10 @@ class FinetNode:
             }
             self._chunk_buffers[key] = buf
         elif buf["total"] != total or buf["chunk_size"] != chunk_size:
-            # A second transfer reused the file_id with a different shape;
-            # ignore it rather than corrupt the first.
             return
         if index in buf["seen"]:
             return
         if buf["bytes"] + len(chunk) > buf["cap"]:
-            # Over the room's limit mid-transfer.  The members drop their
-            # partial copy by themselves once no further chunk arrives.
             self._drop_chunk_buffer(key)
             return
         if buf["path"] is not None and not self._disk_has_room(len(chunk)):
@@ -5090,8 +4500,6 @@ class FinetNode:
         buf["received"] += 1
         buf["bytes"] += len(chunk)
         buf["ts"] = now
-        # Solicited traffic: a chunk of a transfer the room already accepted
-        # must not count against the flood budget, or the sender is kicked.
         self._rate_credit(conn, 1.0)
         if is_first_chunk and total > 1:
             await self.relay_server(
@@ -5141,9 +4549,6 @@ class FinetNode:
             self._trim(path, buf["bytes"])
         msg = self._chunk_message(server_id, buf["meta"], buf["bytes"], path)
         if conn is not None:
-            # Later joiners learn that a file was posted, but not its bytes:
-            # the history is replayed in a single packet.  (The host's own
-            # upload is already in the history, entered when it was sent.)
             srv_proto.append_history(srv, srv_proto.strip_attachment_data(msg))
         if path is not None and self.on_packet:
             self.on_packet(self.peer_id, srv_proto.make_server_packet("msg", msg))
@@ -5163,8 +4568,6 @@ class FinetNode:
         if path is not None:
             attachment["local_path"] = str(path)
         if meta.get("id"):
-            # Without a stable id the receiver digests name+size+first bytes,
-            # and two attachments with equal name and size share cached media.
             attachment["id"] = str(meta.get("id"))
         for field in ("duration", "width", "height"):
             if meta.get(field) is not None:
@@ -5189,17 +4592,11 @@ class FinetNode:
         """Create an empty temp file for an incoming transfer, or ``None``."""
         try:
             TEMP_DIR.mkdir(parents=True, exist_ok=True)
-            # Keep the real extension: QMediaPlayer (and every other demuxer)
-            # picks the container from it, so an extensionless temp file plays
-            # as "unsupported format".
             suffix = Path(safe_filename(str(name or "file.bin"))).suffix
             if len(suffix) > 16 or not suffix.startswith("."):
                 suffix = ".bin"
-            # Keep the staging directory bounded before adding to it.
             self._prune_relay_temp()
             path = TEMP_DIR / f"recv_{uuid.uuid4().hex}{suffix}"
-            # Not pre-sized: extending the file to the declared total reserved
-            # the whole size on disk before a single byte had arrived.
             path.touch()
             return path
         except Exception:
@@ -5257,17 +4654,6 @@ class FinetNode:
         if server_id and peer_id:
             self.server_hosts[str(server_id)] = str(peer_id)
 
-    # NOTE: there is deliberately no ``forget_server_host``.  Nothing in the app
-    # leaves a joined room — closing the window keeps you in it so messages keep
-    # arriving — so such a method would have no caller, and an uncalled cleanup
-    # is worse than none: it reads as if the leak is handled.  The leak it would
-    # have covered (an abandoned transfer's buffer and staged file) is handled by
-    # ``_prune_relay_buffers`` instead, which does not depend on anyone leaving.
-
-    #: A transfer that has seen no chunk for this long is abandoned.  The ingest
-    #: side applies the same window, but only when the *next* chunk arrives — a
-    #: transfer that simply stops would otherwise hold its bookkeeping and its
-    #: staged file until the process exits.
     RELAY_BUFFER_IDLE_SECONDS = 120
 
     def _prune_relay_buffers(self) -> None:
@@ -5313,9 +4699,8 @@ class FinetNode:
         if not entries:
             return
         now = time.time()
-        entries.sort()  # oldest first
+        entries.sort()
 
-        # 1. Age: anything past the TTL is stale by definition.
         kept = []
         for mtime, size, path in entries:
             if now - mtime > RELAY_TEMP_TTL_SECONDS:
@@ -5326,13 +4711,11 @@ class FinetNode:
                     pass
             kept.append((mtime, size, path))
 
-        # 2. Size: drop the oldest that are old enough to be safe to drop.
         total = sum(size for _, size, _ in kept)
         for mtime, size, path in kept:
             if total <= RELAY_TEMP_MAX_BYTES:
                 break
             if now - mtime < RELAY_TEMP_MIN_KEEP_SECONDS:
-                # Still plausibly in use; the cap yields to that.
                 continue
             try:
                 path.unlink(missing_ok=True)
@@ -5413,8 +4796,6 @@ class FinetNode:
 
         if index in buf["seen"]:
             return
-        # The host is not trusted with our disk: a transfer may not outgrow the
-        # size it declared (or the global ceiling), nor the free space we have.
         try:
             declared = int(buf["meta"].get("size") or 0)
         except (TypeError, ValueError):
@@ -5431,8 +4812,6 @@ class FinetNode:
         buf["received"] += 1
         buf["bytes"] += len(chunk)
         buf["ts"] = now
-        # Solicited traffic: it must not count against the flood budget, or the
-        # receiver would drop the host mid-transfer.
         self._rate_credit(conn, 1.0)
         if buf["received"] < buf["total"]:
             return
@@ -5441,11 +4820,6 @@ class FinetNode:
         path = buf["path"]
         self._trim(path, int(buf["bytes"]))
         msg = self._chunk_message(server_id, buf["meta"], int(buf["bytes"]), path)
-        # Delivered *as the host*, not as ourselves.  ``msg`` is
-        # host-authoritative in ServerService (``_from_host``), so injecting it
-        # with our own peer_id would be dropped as a forged room event — and
-        # the host is the truthful author here anyway: it is the peer that
-        # relayed these chunks to us over its own connection.
         if self.on_packet:
             origin = self.server_hosts.get(str(server_id)) or self.peer_id
             self.on_packet(origin, srv_proto.make_server_packet("msg", msg))
@@ -5472,9 +4846,6 @@ class FinetNode:
         ]
         delivered: Set[str] = set()
         if targets:
-            # Fan out concurrently.  Sequential awaits let one stalled viewer
-            # block every other member (and the heartbeat behind it), which
-            # tripped the 65 s read timeout and kicked healthy peers in waves.
             results = await asyncio.gather(
                 *(peer.send(pkt) for peer in targets), return_exceptions=True
             )
@@ -5551,8 +4922,6 @@ class FinetNode:
         if sender_nid:
             people.setdefault(sender_nid, sender_name)
         if len(people) < 2:
-            # A solo room has no delivery to report; logging every line would
-            # turn the audit log into a duplicate of the chat.
             return
         profiles = self.server_member_profiles.get(server_id) or {}
         delivered_ids = {str(getattr(self.account, "nid", "") or "")}
@@ -5598,8 +4967,6 @@ class FinetNode:
         if not cfg.get("actions_enabled", True):
             return
         pkt = srv_proto.actions_packet(notice, server_id)
-        # ``relay_server`` hands system lines to the host's own window and
-        # storage as well as to the members, so one path keeps the log complete.
         await self.relay_server(server_id, pkt)
 
     async def _announce_room(self, server_id: str, notice: Dict[str, Any]) -> None:
@@ -5634,10 +5001,6 @@ class FinetNode:
         except Exception:
             return False
         key = (host, port)
-        # Sealed whenever we hold keys for this endpoint.  Without keys we ask
-        # for them and let the legacy frame through — a peer that has never
-        # taken part in the handshake is assumed to be an old client, not an
-        # attacker.  A session that exists but cannot seal is never downgraded.
         data = self._seal_udp(key, packet)
         if data is None:
             if key in self._udp_sessions:
@@ -5681,8 +5044,6 @@ class FinetNode:
         exclude = exclude or set()
         targets = [peer for pid, peer in list(self.peers.items()) if pid not in exclude]
         if targets:
-            # Same rationale as relay_server: never let one slow peer stall
-            # the whole fan-out.
             await asyncio.gather(*(peer.send(packet) for peer in targets), return_exceptions=True)
 
     async def send_to_peer(self, peer_id: str, packet: Dict[str, Any]) -> bool:
@@ -5694,18 +5055,11 @@ class FinetNode:
             elif action == "join":
                 peer = self.peers.get(peer_id)
                 if peer is None or not peer.encrypted:
-                    # The join carries the room key in the clear.  A relay or a
-                    # plaintext link would expose it, so refuse instead of
-                    # silently downgrading; the caller retries once the direct
-                    # encrypted handshake completes.
                     logger.warning("Refusing to send a room key to %s without encryption", peer_id)
                     return False
         peer = self.peers.get(peer_id)
         if peer is not None and getattr(peer, "alive", True):
             return await peer.send(packet)
-        # Not connected directly.  A relay that knows the person still reaches
-        # them, which is what lets a member talk to a room host behind hard NAT
-        # (and every client of a user-run server talk to every other).
         nid = self._nid_for_peer_id(peer_id)
         if nid:
             return await self.send_via_relay(nid, packet)
@@ -5738,9 +5092,6 @@ class FinetNode:
                 host, port = self._parse_tcp_addr(addr)
             except Exception:
                 continue
-            # A record lists loopback and LAN addresses too.  With the same
-            # port as ours they lead back to this very process, and a dial to
-            # ourselves costs a full handshake timeout per send.
             if (host, port) in own:
                 continue
             try:
@@ -5750,8 +5101,6 @@ class FinetNode:
             if conn is None:
                 continue
             if pid and conn.peer_id != pid:
-                # Somebody else answers on that address — a stale record, or a
-                # different Fi.Net instance on this machine's loopback.
                 continue
             return await conn.send(packet)
         for addr in rec.get("udp_addrs") or []:
@@ -5762,7 +5111,6 @@ class FinetNode:
     async def send_to_nid(self, nid: str, packet: Dict[str, Any]) -> bool:
         if self.transport_mode == TRANSPORT_SERVER and not self.dedicated:
             return await self._send_via_own_server(nid, packet)
-        # Prefer the active Fi.Connections network so all modules route through it.
         if self.active_network_id:
             scoped = self.dht.get(self._net_member_key(self.active_network_id, nid))
             if await self._deliver_via_record(scoped, packet):
@@ -5770,13 +5118,9 @@ class FinetNode:
         rec = self.dht.get_nid(nid)
         if await self._deliver_via_record(rec, packet):
             return True
-        # Fallback: search connected peers by profile nid
         for peer in self.peers.values():
             if (peer.profile or {}).get("nid") == nid:
                 return await peer.send(packet)
-        # A brand-new node has nobody to gossip *to* us, so the record above
-        # may simply not exist yet: ask the worldwide DHT where this person
-        # lives and dial them.  A recent miss is not retried on every send.
         last_miss = self._nid_resolve_misses.get(nid, 0.0)
         if time.monotonic() - last_miss > self.NID_RESOLVE_MISS_COOLDOWN:
             rec = await self.resolve_nid(nid, timeout=self.NID_RESOLVE_TIMEOUT)
@@ -5788,9 +5132,6 @@ class FinetNode:
                         return await peer.send(packet)
             else:
                 self._nid_resolve_misses[nid] = time.monotonic()
-        # Last resort: neither of us may be dialable — a hard-NAT user on a 4G
-        # link cannot accept an inbound connection at all, so without this the
-        # message is simply lost.
         return await self.send_via_relay(nid, packet)
 
     async def send_to_linklocal(self, linklocal: str, packet: Dict[str, Any]) -> bool:
@@ -5814,10 +5155,7 @@ class FinetNode:
                 return {"peer_id": p.peer_id, "profile": p.profile, "addrs": []}
         return None
 
-    #: Default patience for a worldwide nid lookup (DHT sweep + dial + gossip).
     NID_RESOLVE_TIMEOUT = 20.0
-    #: After a failed lookup, send_to_nid skips re-resolving this nid for a
-    #: while: a message to an offline friend must not stall 20 s every send.
     NID_RESOLVE_MISS_COOLDOWN = 30.0
 
     async def resolve_nid(self, nid: str, timeout: Optional[float] = None) -> Optional[Dict]:
@@ -5847,8 +5185,6 @@ class FinetNode:
         )
         try:
             rendezvous.register(key, 0)
-            # A key registered by an earlier lookup is not "new", so it would
-            # not be due: force a sweep to start now rather than next tick.
             rendezvous.force_lookup()
             while time.monotonic() < deadline and self._running:
                 rec = self.find_peer_by_nid(nid)
@@ -5915,8 +5251,6 @@ class FinetNode:
             media = self.profile(include_media=True)
             payload["avatar"] = media.get("avatar", "")
             payload["banner"] = media.get("banner", "")
-            # Without this the public-square profile card had no games while
-            # the same card opened from a chat or a room did.
             payload["favorite_games"] = media.get("favorite_games", [])
         return payload
 
@@ -5947,16 +5281,10 @@ class FinetNode:
             "ts": time.time(),
         }
         env = self.gossip.make_envelope(MESH_TOPIC_BAYEVERY, payload, self.peer_id)
-        # A receiver drops an envelope above GOSSIP_MAX_BYTES, so an oversized
-        # attachment was accepted here and silently never arrived.  Refuse it
-        # at the publisher instead of losing it somewhere in the mesh.
         if self._byte_size(env, self.GOSSIP_MAX_BYTES) > self.GOSSIP_MAX_BYTES:
             raise ValueError("BayEvery packet exceeds the gossip size limit")
-        # The UI displays its outgoing message itself.  Remember it here so a
-        # mesh echo is not dispatched as a second incoming message.
         self.gossip.remember(env["msg_id"])
         self._cache_gossip(env)
-        # Don't ingest locally to avoid duplication - let UI handle display
         packet = {"action": "gossip", "protocol": "finet/gossip", "payload": env}
         await self.broadcast(packet)
         await self._broadcast_udp_known(packet)
@@ -6003,11 +5331,7 @@ class FinetNode:
                 "host_peer": self.peer_id,
                 "name": server.get("name"),
                 "admin_nid": self.account.nid,
-                # What a joiner has to dial, which is the mapped port when the
-                # router picked a different one.
                 "port": self.announced_port(),
-                # Deliberately no join_code: it embeds the room key, and
-                # anything in the DHT is readable by every node that gossips.
                 "addrs": self._advertised_addresses(public_ip),
                 "udp_addrs": self._advertised_udp_addresses(),
                 "stun": self.stun_mapping,
@@ -6016,9 +5340,6 @@ class FinetNode:
 
     def _members_payload(self, server_id: str) -> Dict[str, Dict[str, Any]]:
         members = dict(self.server_member_profiles.get(server_id, {}))
-        # Room snapshots travel over the members' TCP links, so they can carry
-        # the pictures; without them an avatar clicked in a room had nothing to
-        # show.
         members[self.peer_id] = dict(self.profile(include_media=True))
         return members
 
@@ -6100,10 +5421,6 @@ class FinetNode:
                         "voice", {"server_id": server_id, "sub": "leave", "nid": nid}
                     ),
                 )
-                # A member who left cannot keep broadcasting, and cannot keep
-                # watching: both of their sessions belong to a peer that is
-                # gone, and leaving them registered would show a thumbnail for
-                # a share nobody can serve.
                 try:
                     await self._screen_relay.drop_member(server_id, nid)
                 except Exception as exc:
@@ -6154,7 +5471,7 @@ class FinetNode:
         if not code.startswith("FINETINVITE|"):
             raise ValueError("Invalid invite code format")
         
-        code = code[12:]  # Remove "FINETINVITE|"
+        code = code[12:]
         pad = "=" * (-len(code) % 4)
         try:
             raw = base64.urlsafe_b64decode(code + pad).decode()
@@ -6237,9 +5554,6 @@ class FinetNode:
         net_id = (net_id or "").strip()
         if not net_id:
             return None
-        # The network already exists on its creator's node and, if any gossip
-        # reached us, in our store.  Taking its real name and owner from there
-        # is what keeps a joiner from showing up as the owner.
         meta = self.dht.get(self._net_meta_key(net_id)) or {}
         if not isinstance(meta, dict):
             meta = {}
@@ -6250,8 +5564,6 @@ class FinetNode:
         )
         self._register_network(net_id)
         self._announce_network(net_id)
-        # Connect to the members we can already see instead of waiting for the
-        # periodic mesh pass; joining an overlay should show people promptly.
         try:
             self._spawn_bg(self._dial_network_members(limit=8))
         except RuntimeError:
@@ -6292,9 +5604,6 @@ class FinetNode:
         if not target_nid or target_nid == self.account.nid:
             return False
         net["owner_nid"] = target_nid
-        # Write the meta record first.  _announce_network treats an existing
-        # meta owner as authoritative (that is what stops a stale member from
-        # rolling a transfer back), so the new owner must already be in it.
         self.dht.put(
             self._net_meta_key(net_id),
             {
@@ -6322,12 +5631,7 @@ class FinetNode:
             "members": self.network_peers(net_id),
         }
 
-    #: How long a rendezvous sighting keeps a member visible in the roster.
     NET_SEEN_TTL = 600.0
-    #: A member record whose ``last_seen`` is further in the future than this
-    #: is treated as bogus.  Small clock differences between machines are
-    #: normal; an attacker-supplied "year 2100" record would otherwise stay
-    #: fresh forever and never leave the roster.
     MEMBER_CLOCK_SKEW = 300.0
 
     def _member_record_fresh(self, value: Dict[str, Any], now_wall: float) -> bool:
@@ -6389,8 +5693,6 @@ class FinetNode:
         out: List[Dict[str, Any]] = []
         seen: Set[str] = set()
         now_wall = time.time()
-        # A peer restarting gets a new peer_id; matching by nID keeps the
-        # roster honest instead of showing a connected member as offline.
         live_by_nid = {
             nid: peer
             for peer in self.peers.values()
@@ -6403,8 +5705,6 @@ class FinetNode:
             if not nid or nid in seen:
                 continue
             is_self = nid == self.account.nid
-            # The DHT keeps a record for an hour, so a member who stopped
-            # announcing long ago must not stay in the roster as a ghost.
             if not is_self and not self._member_record_fresh(value, now_wall):
                 continue
             seen.add(nid)
@@ -6423,9 +5723,6 @@ class FinetNode:
                     "profile": profile,
                 }
             )
-        # A member found through the overlay's DHT infohash may be connected
-        # before their membership record gossips to us.  Match the live link
-        # against the endpoints that lookup returned so they appear anyway.
         now = time.monotonic()
         overlay = self._net_seen.get(net_id) or {}
         for endpoint, ts in list(overlay.items()):
@@ -6488,8 +5785,6 @@ class FinetNode:
         for net_id in list(self.networks.keys()):
             prefix = f"/finet/net/{net_id}/"
             for _key, value in self.dht.scan_prefix(prefix):
-                # Never dial an address from a member who stopped announcing:
-                # it is usually a recycled IP or a closed port.
                 if not self._member_record_fresh(value, now_wall):
                     continue
                 for addr in value.get("addrs") or []:
@@ -6552,8 +5847,6 @@ class FinetNode:
                 rendezvous_forced = True
             except Exception:
                 logger.debug("refresh rendezvous failed", exc_info=True)
-        # A hello round makes every live peer send back its gossip table, so
-        # the roster and t2t records update in one round instead of five seconds.
         hello = {
             "action": "hello",
             "protocol": "finet/control",
@@ -6626,15 +5919,11 @@ class FinetNode:
                 await self._broadcast_member_snapshot(server_id)
             except Exception:
                 logger.debug("profile member snapshot failed", exc_info=True)
-        # Keep the DHT card current too: a lookup by nID must not return the
-        # previous status just because the heartbeat has not run yet.
         record = dict(self.dht.get_nid(self.account.nid) or {})
         if record:
             record["profile"] = self.profile()
             record["last_seen"] = time.time()
             self.dht.put_nid(self.account.nid, record)
-        # Fi.Connections rosters read the per-network member records, not the
-        # nID card; refresh those too so the new status shows up there at once.
         self._announce_all_networks()
 
     def _register_network(self, net_id: str) -> None:
@@ -6648,9 +5937,6 @@ class FinetNode:
         infohash = network_infohash(net_id)
         if self._rendezvous:
             try:
-                # Announce the port a stranger must dial, not the bound one —
-                # with a NAT mapping the bound port is unreachable from outside
-                # and every lookup would return dead endpoints.
                 self._rendezvous.register(infohash, self.announced_port())
                 self._rendezvous.force_lookup()
             except Exception as exc:
@@ -6661,9 +5947,6 @@ class FinetNode:
         if not net:
             return
         public_ip = str(self.stun_mapping.get("address") or "")
-        # A gossiped meta owner beats the local guess.  Otherwise a member who
-        # joined while the meta was still unknown (or an old owner after a
-        # transfer) would publish their own stale owner and overwrite the truth.
         meta = self.dht.get(self._net_meta_key(net_id)) or {}
         if not isinstance(meta, dict):
             meta = {}
@@ -6672,8 +5955,6 @@ class FinetNode:
         if existing_owner:
             net["owner_nid"] = existing_owner
         created = meta.get("created") or net.get("created")
-        # Without an owner there is nothing true to publish; the member record
-        # below is what makes us visible in the meantime.
         if owner:
             self.dht.put(
                 self._net_meta_key(net_id),
@@ -6700,9 +5981,6 @@ class FinetNode:
             self._announce_network(net_id)
 
     # ── public servers scoped to a shared bootstrap node ─────────────────────
-    #: A public-room record is refreshed every heartbeat.  One that stopped
-    #: being refreshed is a room whose host is gone; the DHT's hour-long TTL
-    #: would otherwise keep advertising it long after it closed.
     PUBLIC_SERVER_TTL = 900.0
 
     def announce_public_server(self, server: Dict[str, Any]) -> None:
@@ -6716,14 +5994,10 @@ class FinetNode:
                 "name": server.get("name", sid[:8]),
                 "host_peer": server.get("host_peer", self.peer_id),
                 "host_nid": self.account.nid,
-                # No join code here: it embeds the room key.  The listing only
-                # says the room exists; the owner hands out the code directly.
                 "invite_required": True,
                 "host": server.get("ipv4", ""),
                 "port": self.announced_port() if server.get("ipv4") == server.get("public_ip") and server.get("public_ip") else server.get("port", self.announced_port()),
                 "bootstrap": self._bootstrap_fingerprint(),
-                # Which discovery method(s) this room is reachable through,
-                # so the client list can name the network instead of guessing.
                 "network": server.get("network") or self.network_tokens(),
                 "ts": time.time(),
             },
@@ -6740,17 +6014,9 @@ class FinetNode:
                 ts = float(value.get("ts") or 0.0)
             except (TypeError, ValueError):
                 continue
-            # Same rule as the DHT merge: a record dated far into the future
-            # would outrank every refresh forever and never expire.
             if ts <= 0 or ts > now + self.MEMBER_CLOCK_SKEW or now - ts > self.PUBLIC_SERVER_TTL:
                 continue
             theirs = {a.strip() for a in (value.get("bootstrap") or "").split("|") if a.strip()}
-            # An empty set means "the global network" (Mainline DHT or a mode
-            # with no bootstrap configured).  The old rule required a non-empty
-            # intersection, which hid every room whenever either side used the
-            # default setup — the room was announced, gossiped, and then
-            # filtered out on display.  Two *different* private bootstraps
-            # still do not see each other.
             if not mine or not theirs or (mine & theirs):
                 out.append(value)
         out.sort(key=lambda v: v.get("ts") or 0, reverse=True)
@@ -6774,8 +6040,6 @@ class FinetNode:
         except Exception:
             logger.debug("public server re-announce failed", exc_info=True)
         try:
-            # Only the bootstrap group carries these records, so waking its probe
-            # is what makes a server published seconds ago discoverable now.
             self._bootstrap_wake.set()
             await self.broadcast(self._hello())
         except Exception:
@@ -6784,10 +6048,6 @@ class FinetNode:
         return self.list_public_servers()
 
     def _announce_public_servers(self) -> None:
-        # No bootstrap is required: the record travels with hello/gossip to
-        # whoever this node is connected to, which is exactly the group that
-        # should see it.  Gating on a configured bootstrap kept every public
-        # room invisible in the default DHT mode and in server mode.
         for server in self.hosted_servers.values():
             if (server.get("config") or {}).get("public"):
                 self.announce_public_server(server)
@@ -6835,8 +6095,6 @@ class FinetNode:
         }
         if room_key:
             self.remember_server_room_key(field_id, room_key)
-        # Publish the heartbeat at once so the field is joinable without waiting
-        # for the next five-second pass.
         try:
             self._announce_field(field_id)
         except Exception:
@@ -6848,8 +6106,6 @@ class FinetNode:
         entry = self.joined_fields.pop(field_id, None)
         if entry is None:
             return False
-        # Removing our heartbeat record clears the local slot; a separate signed
-        # tombstone propagates via gossip so remote peers evict us right away.
         try:
             self.dht.delete(field_proto.field_member_key(field_id, self.account.nid))
             tombstone = field_proto.make_member_record(
@@ -6903,9 +6159,6 @@ class FinetNode:
             nid = str(value.get("nid") or "")
             if not nid:
                 continue
-            # A hello pins a nID to its signing key.  A heartbeat claiming a
-            # known member with a different key is an impersonation attempt,
-            # and the pin is the only thing that can catch it.
             pinned = self._nid_sign_pins.get(nid)
             if pinned and pinned != str(value.get("sign_pub") or ""):
                 continue
@@ -6918,7 +6171,6 @@ class FinetNode:
             current = out.get(nid)
             if current is None or ts >= float(current.get("ts") or 0.0):
                 out[nid] = value
-        # Drop any member whose newest signed record or leave tombstone is an exit.
         left_nids: List[str] = []
         left_prefix = f"{field_proto.FIELD_PREFIX}{field_id}/left/"
         for _key, value in self.dht.scan_prefix(left_prefix):
@@ -6958,8 +6210,6 @@ class FinetNode:
             if now - float(rec.get("ts") or 0.0) <= field_proto.FIELD_ONLINE_TTL
         }
         total = len(records)
-        # A field's membership never shrinks just because a heartbeat was late:
-        # the listing would flicker between "12" and "2" all evening otherwise.
         total = max(total, int(self._field_totals.get(field_id) or 0))
         if total:
             self._field_totals[field_id] = total
@@ -7064,9 +6314,6 @@ class FinetNode:
             caretaker_nid = field_proto.elect(online_records.keys(), creator_nid)
             record = field_proto.listing(head, online, total)
             caretaker = online_records.get(caretaker_nid) or {}
-            # The endpoint comes from the *member heartbeat*, not from the head
-            # record: the heartbeat is signed by the caretaker itself, so a
-            # stale head cannot send joiners to the wrong machine.
             caretaker_name = str(caretaker.get("name") or "")
             if not caretaker_name and caretaker_nid and caretaker_nid == self.account.nid:
                 caretaker_name = str(self.account.name or "")
@@ -7142,7 +6389,6 @@ class FinetNode:
     async def _get_public_ip(self) -> str:
         """Get public IP address for global connectivity."""
         try:
-            # Try aiohttp first
             try:
                 import aiohttp
                 timeout = aiohttp.ClientTimeout(total=5.0)
@@ -7153,15 +6399,12 @@ class FinetNode:
             except Exception:
                 pass
                 
-            # Fallback to socket-based approach
             import socket
             try:
-                # Create a socket connection to a public DNS server
                 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
                     s.connect(("8.8.8.8", 80))
                     public_ip = s.getsockname()[0]
                 
-                # This might still be local, but it's our best effort
                 if public_ip and not public_ip.startswith("127.") and not public_ip.startswith("192.168."):
                     return public_ip
             except Exception:

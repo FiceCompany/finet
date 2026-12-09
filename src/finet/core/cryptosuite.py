@@ -52,16 +52,12 @@ try:
 except Exception:  # pragma: no cover - cryptography is a hard dependency
     AVAILABLE = False
 
-#: The suite, as one line worth putting in documentation.
 SUITE_NAME = "XChaCha20-Poly1305 + X25519 + Ed25519"
 SUITE_ID = "xchacha20poly1305-x25519-ed25519"
 
 KEY_LEN = 32
 NONCE_LEN = 24
 TAG_LEN = 16
-#: First byte of every envelope sealed by this suite.  The AES-256-GCM
-#: envelopes of earlier builds began with a zero byte (a left-padded counter),
-#: so the two are told apart by this byte alone.
 TAG_SUITE = 0x02
 
 
@@ -102,7 +98,6 @@ def hchacha20(key: bytes, nonce16: bytes) -> bytes:
         int.from_bytes(nonce16[i : i + 4], "little") for i in range(0, 16, 4)
     ]
     for _ in range(10):
-        # column rounds, then diagonal rounds
         _quarter_round(state, 0, 4, 8, 12)
         _quarter_round(state, 1, 5, 9, 13)
         _quarter_round(state, 2, 6, 10, 14)
@@ -118,8 +113,6 @@ def hchacha20(key: bytes, nonce16: bytes) -> bytes:
 def _subkey_and_nonce(key: bytes, nonce: bytes) -> Tuple[bytes, bytes]:
     """Split the 24-byte nonce into an HChaCha20 subkey and an IETF nonce."""
     subkey = hchacha20(key, nonce[:16])
-    # The IETF AEAD takes 12 bytes; XChaCha pads the second half with four
-    # zero bytes, exactly as libsodium does.
     return subkey, b"\x00\x00\x00\x00" + nonce[16:24]
 
 

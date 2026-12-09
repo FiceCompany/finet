@@ -31,9 +31,6 @@ SSDP_TARGETS = (
 )
 LEASE_SECONDS = 3600
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
-#: Ranges a router can report as its "WAN" address while being behind another
-#: NAT.  Documentation ranges (TEST-NET) are deliberately *not* listed: they are
-#: never assigned to a real uplink, and tests use them as stand-in public IPs.
 _NON_PUBLIC_V4 = tuple(
     ipaddress.ip_network(net)
     for net in (
@@ -183,9 +180,7 @@ def _internal_client() -> str:
         return "127.0.0.1"
 
 
-#: NAT-PMP lives on this UDP port of the default gateway (RFC 6886).
 NATPMP_PORT = 5351
-#: Mapping lifetime we ask for, matching the UPnP lease.
 NATPMP_LIFETIME = LEASE_SECONDS
 
 
@@ -203,9 +198,6 @@ def _gateway_candidates() -> List[str]:
         host = urllib.parse.urlsplit(location).hostname or ""
         if host:
             hosts.append(host)
-    # ``.1`` of every local subnet, not only of the default route: on a machine
-    # running WSL or a VPN the default route belongs to a virtual switch, and
-    # the real home router is behind a different interface.
     locals_: List[str] = []
     try:
         _name, _aliases, addresses = socket.gethostbyname_ex(socket.gethostname())
@@ -239,7 +231,6 @@ def _natpmp_request(host: str, payload: bytes, expect: int, timeout: float = 1.0
         return None
     if data[1] != (payload[1] | 0x80):
         return None
-    # Result code 0 means "success" for NAT-PMP versions 0/1 (2-byte big-endian).
     return data if int.from_bytes(data[2:4], "big") == 0 else None
 
 
@@ -294,8 +285,6 @@ def map_port(local_port: int, stun_ip: str = "") -> Optional[Tuple[str, str, str
     location = discover_igd()
     found = control_url(location) if location else None
     if not found:
-        # No UPnP router (or none that answered): try the protocol the ISPs'
-        # own boxes speak before giving up on a cross-network link.
         return natpmp_map_port(local_port, stun_ip)
     control, service = found
     public = external_address(control, service)
@@ -321,7 +310,6 @@ def map_port(local_port: int, stun_ip: str = "") -> Optional[Tuple[str, str, str
         )
         if _soap(control, service, "AddPortMapping", fields) is not None:
             return control, service, public, ext_port
-    # UPnP answered but refused the mapping; NAT-PMP may still agree.
     return natpmp_map_port(local_port, stun_ip)
 
 

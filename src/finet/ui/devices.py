@@ -20,16 +20,8 @@ from finet.ui.i18n import T
 
 logger = logging.getLogger("finet.ui.devices")
 
-#: Probes whose worker thread has not finished yet.  A probe has to outlive the
-#: window that started it: it used to be a child of that window, so closing the
-#: dialog deleted the C++ object while the thread was still inside a camera
-#: driver, and the next emission hit freed memory — a RuntimeError followed by
-#: an access violation with no traceback (the "crashes right after login"
-#: report).  The registry keeps the Python reference, and the probe releases it
-#: on its own thread once the work is done.
 _LIVE_PROBES: "set[DeviceProbe]" = set()
 
-#: The three device kinds an account can pin a default for.
 KINDS = ("input", "output", "camera")
 
 
@@ -78,8 +70,6 @@ def fill_camera_combo(
     combo.clear()
     combo.addItem(T("device_camera_default"), None)
     try:
-        # Lazy: ``screen_share`` imports DeviceProbe from this module, so a
-        # module-level import would be circular.
         from finet.ui.screen_share import camera_device_names
 
         names = camera_device_names()
@@ -139,18 +129,12 @@ class DeviceProbe(QObject):
 
     cameras_ready = pyqtSignal(list)
     audio_ready = pyqtSignal(bool)
-    #: The worker is done; the probe no longer needs to be kept alive.
     finished = pyqtSignal()
 
     def __init__(self, parent=None) -> None:
-        # ``parent`` is accepted for call-site compatibility but deliberately
-        # not used: a parent destroys the probe together with its window, while
-        # the daemon thread may still be blocked inside a camera driver.
         super().__init__(None)
         self._alive = True
         self._thread: Optional[threading.Thread] = None
-        #: Cameras Qt sees, asked here so the worker does not touch Qt
-        #: Multimedia from a non-GUI thread.  ``-1`` means "not known".
         self._qt_camera_count = -1
         self.finished.connect(self._release, Qt.ConnectionType.QueuedConnection)
 
@@ -187,8 +171,6 @@ class DeviceProbe(QObject):
             try:
                 self.finished.emit()
             except RuntimeError:
-                # The C++ half is gone, so the queued ``finished`` will never
-                # be delivered: release the keep-alive slot here.
                 try:
                     self._release()
                 except Exception:  # noqa: BLE001 - a dead wrapper must not crash
@@ -214,10 +196,6 @@ class DeviceProbe(QObject):
         return count if count >= 0 else -1
 
     def _probe_once(self) -> None:
-        # Both callables are looked up on ``finet.ui.screen_share`` at call time:
-        # that module owns how a device is opened, and this keeps a patched
-        # ``screen_share.list_camera_indexes`` (or ``system_audio_status``) in
-        # effect for the probe as well.
         from finet.ui import screen_share as ui_screen
 
         cameras: List[int] = []
@@ -243,10 +221,6 @@ class DeviceProbe(QObject):
         _LIVE_PROBES.discard(self)
 
     def _emit(self, signal_name: str, *args) -> None:
-        # The signal must be looked up *inside* the guard: evaluating
-        # ``self.cameras_ready`` on a wrapper whose C++ object is already gone
-        # raises before this method is even entered, which killed the probe
-        # thread with "wrapped C/C++ object ... has been deleted".
         try:
             if not self._alive or sip.isdeleted(self):
                 return

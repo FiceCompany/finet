@@ -41,25 +41,15 @@ class MissingKeyError(ValueError):
 
 
 class T2TService:
-    #: Messages kept per recipient while their key is still unknown.
     MAX_QUEUED_PER_TARGET = 200
 
-    #: A packet dated further than this from our clock is refused.  A replay of
-    #: a captured packet is thus useless after a few minutes even if it is not
-    #: caught by the nonce cache.
     MAX_CLOCK_SKEW = 300.0
 
-    #: Encrypted packets are remembered for this long so a captured packet can
-    #: not be replayed: the nonce is unique per encryption.
     REPLAY_TTL = 600.0
     REPLAY_MAX = 4096
 
-    #: Call signalling is sealed as soon as a key is known.  It carries SDP and
-    #: ICE candidates, i.e. the peers' addresses, so it is private too.
     CALL_ACTIONS = frozenset({"call_offer", "call_answer", "call_ice", "call_hangup", "call_state"})
 
-    #: A quote rides inside the message it answers, so its size is limited here
-    #: rather than trusted from the peer that wrote it.
     MAX_REPLY_ID = 64
     MAX_REPLY_TEXT = 300
     MAX_REPLY_NAME = 48
@@ -78,18 +68,13 @@ class T2TService:
         self.submit = network_submit
         self.db = db
         self.private_material = private_material
-        #: nID -> the Ed25519 key the transport already pinned for it.  Used to
-        #: refuse a t2t key binding signed under a key the transport never saw.
         self._sign_pin_lookup = sign_pin_lookup
         if self.private_material and not self.account.ecdh_pub:
             self.account.ecdh_pub = public_key_b64(self.private_material)
         self._incoming_files: Dict[str, Dict[str, Any]] = {}
         self._profiles_by_nid: Dict[str, Dict[str, Any]] = {}
         self._profiles_by_linklocal: Dict[str, Dict[str, Any]] = {}
-        #: (mode, target) -> messages written before the recipient's key arrived.
         self._outbox: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
-        #: Trust-on-first-use pins survive a restart: losing them would let the
-        #: first key announcement after a restart replace the real key.
         self._key_pins_path = (
             Path(key_pins_path) if key_pins_path is not None else self._default_key_pins_path()
         )
@@ -198,9 +183,6 @@ class T2TService:
         offered = str(profile.get("ecdh_pub") or "")
         binding_ok = self._key_binding_ok(profile, nid)
         if offered and not binding_ok:
-            # The key was published without a valid identity signature (or
-            # under a signing key the transport has never seen).  Keeping it
-            # would let anyone on the mesh redirect this person's messages.
             profile = {
                 k: v
                 for k, v in profile.items()
@@ -210,8 +192,6 @@ class T2TService:
         if pinned and offered and offered != pinned:
             logger.warning("Ignoring a changed encryption key for %s", (nid or linklocal)[:16])
         if not pinned and offered:
-            # First key seen for this person: pin it, on disk as well, so a
-            # restart cannot be used to swap the key under the same nid.
             self._pin_key(nid, linklocal, offered)
             pinned = offered
         for store, key in ((self._profiles_by_nid, nid), (self._profiles_by_linklocal, linklocal)):
@@ -219,10 +199,6 @@ class T2TService:
                 continue
             merged = dict(store.get(key) or {})
             for field_name, value in profile.items():
-                # A rich presence names both media fields, so an empty value
-                # is an explicit removal.  The text fields below are also always
-                # named by our profiles, where empty means the user cleared it.
-                # Fields the sender omits are simply not known and stay as-is.
                 if field_name in ("ecdh_pub", "ecdh_sig", "sign_pub"):
                     continue
                 if field_name in ("avatar", "banner") or field_name in EMPTY_CLEARS_PROFILE_FIELDS:
@@ -233,9 +209,6 @@ class T2TService:
                 merged[field_name] = value
             if pinned:
                 merged["ecdh_pub"] = pinned
-            # The binding is only stored together with the key it was checked
-            # against, so a stale signature cannot point at a newer key.  An
-            # unsigned refresh leaves the binding we already hold alone.
             if (
                 offered and offered == pinned
                 and profile.get("ecdh_sig") and profile.get("sign_pub")
@@ -258,8 +231,6 @@ class T2TService:
         if not offered:
             return False
         if not nid:
-            # A local-mode profile may name no nID at all; there is nothing to
-            # bind the key to, so this stays trust-on-first-use.
             return True
         if not sign_pub and not signature:
             return True
@@ -302,11 +273,6 @@ class T2TService:
         return self._profiles_by_nid.get(target, {})
 
     def _e2ee_context(self, mode: str, target: str) -> str:
-        # The context must be identical on both ends.  In "locals" mode the
-        # routing target is a linklocal, so the local identifier must also be
-        # our linklocal — otherwise the sender pairs (own nid, peer linklocal)
-        # while the receiver pairs (own linklocal, peer nid) and AES-GCM
-        # decryption always fails.  In "enet" mode both ends use nid.
         local = self.account.linklocal if mode == "locals" else self.account.nid
         local = local or self.account.nid or self.account.linklocal
         pair = ":".join(sorted([local, target or "unknown"]))
@@ -340,9 +306,6 @@ class T2TService:
 
     def _target_public_key(self, mode: str, target: str) -> str:
         remote = self._remote_profile(mode, target)
-        # After a restart the profile maps are empty; the routing target is
-        # still the nid (enet) or the linklocal (locals), so persistent pins
-        # remain usable without waiting for a new presence.
         nid = str(remote.get("nid") or ("" if mode == "locals" else target))
         linklocal = str(remote.get("linklocal") or (target if mode == "locals" else ""))
         return (
@@ -398,8 +361,6 @@ class T2TService:
 
     def _require_e2ee_key(self, mode: str, target: str) -> None:
         if not self.has_key(mode, target):
-            # A private message must never silently degrade to plaintext.  The
-            # caller queues it and asks for the key (see ``queue_text``).
             raise MissingKeyError("e2ee_no_recipient_key")
 
     def can_encrypt(self) -> bool:
@@ -456,8 +417,6 @@ class T2TService:
         """Send our profile (with our key) and ask the peer to answer with theirs."""
         if not target:
             return
-        # A direct, targeted exchange: the pictures fit, and this is what lets
-        # the contact card show them.
         presence = t2t_proto.make_presence(self.account.public_profile(include_media=True))
         presence["payload"]["transport"] = mode
         if mode == "locals":
@@ -549,9 +508,6 @@ class T2TService:
     def _decrypt_payload(self, payload: Dict[str, Any], action: str = "") -> Dict[str, Any]:
         e2ee = payload.get("e2ee")
         if not e2ee:
-            # Presence, and call signalling before a key is known, are cleartext
-            # by design.  ``handle_packet`` refuses cleartext content actions
-            # and cleartext signalling from peers whose key is already pinned.
             return payload
         sender = payload.get("sender") or {}
         transport = payload.get("transport", "enet")
@@ -559,8 +515,6 @@ class T2TService:
         claimed = str(e2ee.get("from_pub") or sender.get("ecdh_pub") or "")
         pinned = self._pinned_key(sender.get("nid") or "", sender.get("linklocal") or "")
         if pinned and claimed and claimed != pinned:
-            # Somebody is writing under a known person's name with a different
-            # key.  The pinned key is the person; this is not them.
             return self._encrypted_failure(payload, "key-mismatch", "e2ee_fail_mismatch")
         remote_pub = pinned or claimed
         if not self.private_material or not remote_pub or not target:
@@ -683,8 +637,7 @@ class T2TService:
             outbox_meta["reply_to"] = reply_to
         if silent:
             outbox_meta["silent"] = True
-        # The persistent outbox is written in the same lane as the send, so a
-        # fast "sent" update can never race ahead of the row it describes.
+        # The persistent outbox is written in the same lane as the send, so a fast "sent" update can never race ahead...
         outbox = {
             "msg_id": str(payload.get("id") or ""),
             "contact_id": cid,
@@ -743,8 +696,6 @@ class T2TService:
         self._require_e2ee_key(mode, target)
         file_id = str(uuid.uuid4())
         profile = self.account.public_profile()
-        # The network thread consumes this factory sequentially.  Only one
-        # chunk is resident at a time; the UI returns immediately.
         def make_packet(offset: int, part: bytes) -> Dict[str, Any]:
             pkt = t2t_proto.make_file_chunk(
                 file_id,
@@ -779,24 +730,14 @@ class T2TService:
         )
         return file_id
 
-    #: Actions that carry user content and therefore must be end-to-end
-    #: encrypted.  Presence stays cleartext: it is how two peers discover each
-    #: other's keys in the first place.  A receipt names a private message and
-    #: its state, so a relay must not be able to forge one.
     ENCRYPTED_ACTIONS = frozenset({"msg", "file_chunk", "receipt"})
 
-    #: Maximum simultaneous incoming transfers.  Each one holds an open scratch
-    #: file, so without a cap a peer could exhaust file handles and disk space.
     MAX_INCOMING_TRANSFERS = 32
 
-    #: Absolute ceiling for an announced transfer size, regardless of mode.
     MAX_INCOMING_BYTES = max(T2T_LOCAL_MAX_FILE, T2T_ENET_MAX_FILE)
 
-    #: Transfers one person may have in flight at once.  The global cap above
-    #: alone lets a single peer take every slot and starve everybody else.
     MAX_TRANSFERS_PER_SENDER = 4
 
-    #: Free space that must remain on the downloads volume after a transfer.
     DISK_RESERVE_BYTES = 512 * 1024 * 1024
 
     def handle_packet(self, peer_id: str, packet: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -805,26 +746,16 @@ class T2TService:
         action = packet.get("action")
         raw_payload = packet.get("payload") or {}
         if action in self.ENCRYPTED_ACTIONS and not raw_payload.get("e2ee"):
-            # Anyone on the mesh can inject a t2t packet with a forged ``sender``
-            # profile.  Without the E2EE envelope there is nothing binding the
-            # claimed identity to the content, so the packet is dropped rather
-            # than shown to the user as a genuine message.
             logger.warning("Dropped unencrypted t2t %s from %s", action, peer_id)
             return None
         if action in self.CALL_ACTIONS and not raw_payload.get("e2ee"):
             claimed = raw_payload.get("sender") or {}
             known = self._pinned_key(claimed.get("nid") or "", claimed.get("linklocal") or "")
             if known:
-                # The key is known, so cleartext signalling under this name is
-                # either an old peer or an injected call/hangup.  Refusing it is
-                # what stops a relay from ringing the user in someone's name.
                 logger.warning("Dropped unencrypted t2t %s from a known peer", action)
                 return None
         payload = self._decrypt_payload(raw_payload, action)
         if action in self.ENCRYPTED_ACTIONS and payload.get("e2ee_status") != "encrypted":
-            # A content-carrying packet whose envelope did not verify is not a
-            # message: showing the stand-in text would let a relay put words in
-            # the sender's mouth under a valid-looking E2EE blob.
             logger.warning("Dropped undecryptable t2t %s from %s", action, peer_id)
             return None
         if action in self.CALL_ACTIONS:
@@ -852,8 +783,6 @@ class T2TService:
         if action == "file_chunk":
             return self._assemble_file(payload, peer_id)
         if action == "receipt":
-            # A peer only ever states "read" or "delivered"; anything else is
-            # treated as the weaker claim rather than trusted into the history.
             payload["state"] = (
                 "read" if str(payload.get("state") or "") == "read" else "delivered"
             )
@@ -913,8 +842,6 @@ class T2TService:
 
         if total > self.MAX_INCOMING_BYTES:
             return fail("transfer exceeds size limit")
-        # The sender enforces the per-mode limits, but nothing obliges a peer to
-        # be honest, so the receiver applies the same ones.
         local_mode = payload.get("transport", "enet") == "locals"
         if payload.get("is_photo"):
             mode_limit = T2T_LOCAL_MAX_PHOTO if local_mode else T2T_ENET_MAX_PHOTO
@@ -922,7 +849,6 @@ class T2TService:
             mode_limit = T2T_LOCAL_MAX_FILE if local_mode else T2T_ENET_MAX_FILE
         if total > mode_limit:
             return fail("transfer exceeds size limit")
-        # The identity the decrypted packet proved (see ``_decrypt_payload``).
         claimed_sender = payload.get("sender") or {}
         owner = (
             str(claimed_sender.get("nid") or ""),
@@ -937,8 +863,6 @@ class T2TService:
         entry = self._incoming_files.get(fid)
         if entry is None:
             if offset != 0:
-                # A chunk that is not the first must never create a scratch file:
-                # starting from the middle would produce a corrupt download.
                 return fail("missing or out-of-order chunk")
             if len(self._incoming_files) >= self.MAX_INCOMING_TRANSFERS:
                 return fail("too many concurrent transfers")
@@ -951,9 +875,6 @@ class T2TService:
                 free = None
             if free is not None and total + self.DISK_RESERVE_BYTES > free:
                 return fail("not enough disk space")
-            # ``fid`` is attacker-controlled.  The partial file name is derived
-            # from a digest of it, so a peer cannot use ``../`` to escape the
-            # temp directory or collide with another transfer's scratch file.
             part_path = incoming_part_path(fid)
             entry = self._incoming_files[fid] = {
                 "name": safe_filename(payload.get("name") or "file.bin"), "total": total,
@@ -964,13 +885,10 @@ class T2TService:
                 "transport": payload.get("transport", "enet"), "updated": time.monotonic(),
             }
         if entry.get("owner") != owner:
-            # ``file_id`` travels in the clear, so another peer can know it.  Its
-            # chunks are ignored: appending them would corrupt the real
-            # transfer, and failing it would let anybody abort it.
             return None
         if entry["total"] != total:
             return fail("conflicting transfer metadata")
-        if offset < entry["expected"]:  # duplicate retransmission
+        if offset < entry["expected"]:
             return {"kind": "file_progress", "file_id": fid, "got": entry["expected"], "total": total}
         if offset != entry["expected"]:
             return fail("missing or out-of-order chunk")
@@ -993,14 +911,10 @@ class T2TService:
                 "transport": entry.get("transport", "enet"),
             }
         ensure_dirs(self.downloads_dir)
-        # ``unique_path`` reduces the peer-supplied name to one safe component
-        # and re-checks containment, so a crafted name cannot escape the folder.
         path = unique_path(self.downloads_dir, entry["name"])
         try:
             entry["part_path"].replace(path)
         except OSError:
-            # A user-chosen downloads folder may live on another drive, where an
-            # atomic rename is impossible; fall back to a copy.
             try:
                 shutil.move(str(entry["part_path"]), str(path))
             except OSError:

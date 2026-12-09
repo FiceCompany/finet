@@ -7,8 +7,6 @@ from typing import Any, Dict, List, Optional
 
 
 def board_display_title(title: str, creator_name: str) -> str:
-    # Creator metadata is kept separately.  Appending it to a new board title
-    # resembles an unexplained coloured annotation on an otherwise empty board.
     return (title or "Untitled board").strip()
 
 

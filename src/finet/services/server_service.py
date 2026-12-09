@@ -26,8 +26,6 @@ from finet.network.protocols import server as srv_proto
 
 logger = logging.getLogger("finet.servers")
 
-#: Actions whose payload updates authoritative room state.  These are honoured
-#: only when they arrive from the host named in the join code.
 _HOST_AUTHORITATIVE = frozenset(
     {
         "join_ok", "join_denied", "admin", "members", "msg",
@@ -44,12 +42,9 @@ def _from_host(srv: Dict[str, Any], peer_id: str) -> bool:
     ``join_ok``, an admin push or a chat line and have our client apply it.
     """
     if srv.get("is_host"):
-        return True  # this is our own room
+        return True
     host_peer = str(srv.get("host_peer") or "")
     if not host_peer or not peer_id:
-        # A room whose host is not known yet (a Field waiting for its election)
-        # cannot verify anything.  Accepting the packet would let any mesh peer
-        # forge room state, so the authoritative action waits for the host.
         return False
     return peer_id == host_peer
 
@@ -69,12 +64,10 @@ def _get_ipv4() -> str:
 def _get_ipv6() -> str:
     """Get local IPv6 address."""
     try:
-        # Try to get IPv6 address
         hostname = socket.gethostname()
         ipv6_info = socket.getaddrinfo(hostname, None, socket.AF_INET6)
         for addr in ipv6_info:
             ip = addr[4][0]
-            # Filter out link-local and loopback addresses
             if not ip.startswith("fe80:") and not ip.startswith("::1"):
                 return ip
         return ""
@@ -106,13 +99,9 @@ class ServerService:
         self.submit = network_submit
         self.current_port = current_port or (lambda: DEFAULT_TCP_PORT)
         self.current_public_ip = current_public_ip or (lambda: "")
-        self.active: Dict[str, Dict[str, Any]] = {}  # server_id -> state
+        self.active: Dict[str, Dict[str, Any]] = {}
         self.current_id: Optional[str] = None
-        #: Installed by the hub: ``notifier(who, text)`` shows a tray balloon for
-        #: a room message nobody has a window open for.
         self.notifier: Optional[Callable[[str, str], None]] = None
-        #: The room whose window is raised and focused right now.  A message in
-        #: that room is being read, so it must not badge or ping.
         self.foreground_room: str = ""
 
     @staticmethod
@@ -185,10 +174,6 @@ class ServerService:
         ipv6 = _get_ipv6()
         port = int(self.current_port() or DEFAULT_TCP_PORT)
         
-        # The FMS code is the invitation itself: it carries the room key in a
-        # compact base64 body the way any invite link does.  It is deliberately
-        # not encrypted — the person holding the code is the intended reader,
-        # and a readable body is what makes the code pasteable and parseable.
         join_code = srv_proto.make_join_code(sid, host_peer, room_key, ipv6, ipv4, port)
         
         config = srv_proto.default_server_config()
@@ -216,15 +201,12 @@ class ServerService:
         return server
 
     def join_server(self, join_code: str, host: str = "", port: int = 0) -> Dict[str, Any]:
-        # Handle FMS code format
         if not join_code.startswith("FMS"):
             raise ValueError("Invalid FMS code format - must start with FMS")
             
         try:
-            # Try to parse as new format with IPv6/IPv4
             sid, host_peer, room_key, ipv6, ipv4, invite_port = srv_proto.parse_join_code(join_code)
         except Exception as e:
-            # Fallback to old format without IPv6/IPv4
             try:
                 sid, host_peer, room_key = srv_proto.parse_join_code_old(join_code)
                 ipv6 = ""
@@ -234,8 +216,6 @@ class ServerService:
                 raise ValueError(f"Invalid FMS code format: {e2}")
 
         if sid in self.active:
-            # Joining twice used to replace the room record while an open window
-            # kept the old one, so its roster and chat silently diverged.
             raise DuplicateServerError("already-joined", sid)
 
         server = {
@@ -275,11 +255,7 @@ class ServerService:
                 "field": bool(srv.get("field")),
             },
         )
-        # Tell the network layer who hosts this room.  A file relayed as chunks
-        # makes us write a file, so the host's identity has to be recorded
-        # before its chunks can be trusted.
         self.submit({"op": "server_host", "server_id": sid, "peer_id": srv.get("host_peer", "")})
-        # The node seals room content with this key; it never goes to the DHT.
         self.submit({"op": "server_room_key", "server_id": sid, "room_key": srv.get("room_key")})
         self.submit({"op": "send_peer", "peer_id": srv.get("host_peer", ""), "packet": pkt})
 
@@ -406,8 +382,6 @@ class ServerService:
         ipv4 = str(srv.get("ipv4") or "")
         port = int(srv.get("port") or 0)
         try:
-            # The FMS code carries the host's addresses and port; the stored
-            # server record may never have been filled in (join_code-only join).
             _sid, host_peer, _key, p_ipv6, p_ipv4, p_port = srv_proto.parse_join_code(
                 str(srv.get("join_code") or "")
             )
@@ -418,8 +392,6 @@ class ServerService:
         else:
             host_peer = str(host_peer or srv.get("host_peer") or "")
         dialled = False
-        # ``explicit_host`` is empty here: the candidates come from the code's
-        # own addresses, newest parse winning over the (possibly stale) record.
         for dial_host, dial_port in self._dial_candidates("", 0, ipv6, ipv4, port):
             self.submit({"op": "dial", "host": dial_host, "port": dial_port})
             dialled = True
@@ -459,8 +431,6 @@ class ServerService:
         }
         field = srv.get("field")
         if isinstance(field, dict) and field:
-            # A Field has no join code to reconstruct its endpoint from, so the
-            # endpoint travels with the field metadata.
             row["field"] = {
                 **field,
                 "host": srv.get("ipv4", ""),
@@ -474,8 +444,6 @@ class ServerService:
         meta = {
             "sender": str(payload.get("sender") or ""),
             "nid": str(payload.get("sender_nid") or ""),
-            # The channel is part of the transcript: without it a restored
-            # room can only draw every line into whatever channel is open.
             "chan": str(payload.get("chan") or ""),
             "snpid": str(payload.get("sender_snpid") or ""),
             "color": payload.get("color", ""),
@@ -501,8 +469,6 @@ class ServerService:
                 if att.get(key) not in (None, "")
             }
             data = att.get("data_b64")
-            # Small inline pictures are worth keeping (history then shows them
-            # after a restart); a multi-megabyte blob is not.
             if data and len(data) <= 1_500_000:
                 keep["data_b64"] = data
             elif not keep.get("local_path"):
@@ -560,8 +526,6 @@ class ServerService:
         field = row.get("field") if isinstance(row.get("field"), dict) else {}
         ipv6 = ipv4 = ""
         if field:
-            # Fields have no join code; their endpoint is whatever the last
-            # caretaker election produced, and the next heartbeat refreshes it.
             ipv4 = str(field.get("host") or "")
             port = int(field.get("port") or 0)
         else:
@@ -590,9 +554,6 @@ class ServerService:
             "boards": {},
         }
         if field:
-            # A restart says nothing about the current election: the saved
-            # "host" flag is last run's verdict, and trusting it would keep a
-            # former caretaker from registering the room again.
             server["is_host"] = False
             server["field"] = {k: v for k, v in field.items() if k not in ("host", "port")}
             server["config"] = srv_proto.ensure_field_channels(server["config"])
@@ -600,18 +561,12 @@ class ServerService:
         if room_key:
             self.submit({"op": "server_room_key", "server_id": sid, "room_key": room_key})
         if field:
-            # Re-register with the network so this member starts heartbeating
-            # and can take over as caretaker again; the election decides who
-            # actually hosts, so we never restore straight into "host".
             record = field.get("record") or {}
             if record:
                 self.submit({"op": "field_join", "record": record, "room_key": room_key})
             self.submit({"op": "unhost_server", "server_id": sid})
             if host_peer and ipv4 and port:
                 self.submit({"op": "dial", "host": ipv4, "port": port})
-            # Rejoin now, not when somebody happens to poll the caretaker
-            # election: the transcript on screen is the database's until the
-            # host answers, and "later" reads as history that never loads.
             if host_peer:
                 self._send_join(sid)
         elif server["is_host"]:
@@ -627,8 +582,6 @@ class ServerService:
         msg_id = payload.get("id")
         if msg_id and any(m.get("id") == msg_id for m in hist[-200:]):
             return
-        # Budgeted like the host's copy (for a hosted room it *is* the host's
-        # copy): every inline attachment used to stay in memory for good.
         srv_proto.append_history(self.active[server_id], payload)
         self._persist_message(server_id, payload)
 
@@ -713,8 +666,6 @@ class ServerService:
             return None
         srv = self.active[sid]
         cfg = srv.get("config") or {}
-        # #Actions is written by the host only: it carries delivery and room
-        # history, so a member (or the creator) must not be able to post there.
         if str(channel or "") == srv_proto.ACTIONS_CHANNEL:
             return None
         max_len = int(cfg.get("max_msg_len", 500) or 500)
@@ -724,12 +675,7 @@ class ServerService:
             if not self._room_admin(srv):
                 return None
 
-        # The declared size stays authoritative.  Decoding ``data_b64`` just to
-        # measure it would silently shrink a payload whose stub data is shorter
-        # than the file it stands for, which is exactly how a size limit ends up
-        # not being enforced.
         declared = int((attachment or {}).get("size", 0) or 0)
-        # Only reach for the bytes when they are actually needed to chunk.
         if (
             raw_bytes is None
             and attachment
@@ -742,12 +688,6 @@ class ServerService:
                 raw_bytes = None
         size = len(raw_bytes) if raw_bytes is not None else declared
 
-        # Check attachment limits.  The administrator's setting is the only
-        # ceiling now — the old hard 25 MB inline cap is gone.  0 means
-        # "unlimited", bounded at SERVER_CHUNK_MAX_BYTES so one file cannot
-        # starve the host.  The larger of the declared and the real size is
-        # what is checked: measuring decoded stub bytes alone let a payload
-        # claiming any size slip under the limit.
         if attachment or raw_bytes is not None:
             if attachment and attachment.get("is_video"):
                 if not cfg.get("videos_enabled", True):
@@ -799,30 +739,17 @@ class ServerService:
             payload["chan"] = channel
         if attachment or raw_bytes is not None:
             att = dict(attachment or {})
-            # A caller may hand the payload over *inline*, as ``data_b64``, with
-            # no ``raw_bytes`` — the GIF picker does exactly that.  In that case
-            # the base64 **is** the content, so it must survive; popping it
-            # unconditionally sent a GIF with a declared size and no bytes, and
-            # it rendered as a broken image at both ends.  It is still removed
-            # from ``att`` here because the chunked branch below reuses ``att``
-            # for every chunk payload, and carrying the whole file in each chunk
-            # would be catastrophic.
             inline_b64 = str(att.get("data_b64") or "")
             att.pop("data_b64", None)
             att.pop("_file_path", None)
-            # Transport-only keys.  Stripped here as well as at the call site so
-            # a caller that forgets cannot put a local path or a raw buffer on
-            # the wire.
+            # Transport-only keys.
             att.pop("raw_bytes", None)
             att.pop("file_path", None)
             att["size"] = size
-            # Files above the inline threshold ride the chunked transfer.
             if (raw_bytes is not None or file_path) and size > SERVER_INLINE_ATTACHMENT_BYTES:
                 att_local = dict(att)
                 if file_path:
-                    # Render the sender's own copy from disk: base64-encoding a
-                    # multi-gigabyte file just to preview it is what turned a
-                    # large send into an out-of-memory crash.
+                    # Render the sender's own copy from disk: base64-encoding a multi-gigabyte file just to preview it is what tu...
                     att_local["local_path"] = str(file_path)
                     att["_file_path"] = str(file_path)
                 else:
@@ -844,7 +771,6 @@ class ServerService:
             if raw_bytes is not None:
                 att["data_b64"] = base64.b64encode(raw_bytes).decode("ascii")
             elif inline_b64:
-                # Handed over inline and not replaced: put the payload back.
                 att["data_b64"] = inline_b64
             payload["attachment"] = att
             payload["kind"] = "attachment" if not text else "text_with_attachment"
@@ -899,8 +825,6 @@ class ServerService:
             "duration": att.get("duration"),
             "width": att.get("width"),
             "height": att.get("height"),
-            # The same id the sender's own copy carries, so every member's
-            # message is the same message (and deduplicates as one).
             "id": msg_id or str(uuid.uuid4()),
             "ts": ts or time.time(),
         }
@@ -1045,8 +969,6 @@ class ServerService:
             asked = updates["add_channel"] or {}
             made = srv_proto.make_channel(asked.get("name"), asked.get("kind"))
             if made and str(asked.get("id") or ""):
-                # The caller already minted this id and may be switching to it
-                # right now; re-minting here would store a channel nobody can open.
                 made["id"] = str(asked["id"])[:32]
             creator_nid = str(((self.active[sid].get("field") or {}).get("creator") or {}).get("nid") or "")
             channels = srv_proto.channels_of(cfg)
@@ -1058,8 +980,6 @@ class ServerService:
                     kind_key="chan_kind_voice" if made["kind"] == "voice" else "chan_kind_text",
                 )
         if "channel_op" in updates and isinstance(updates["channel_op"], dict):
-            # Rename, delete and reorder travel through the same host-checked
-            # path as adding: one place decides what a Field's owner may do.
             asked = updates["channel_op"]
             creator_nid = str(((self.active[sid].get("field") or {}).get("creator") or {}).get("nid") or "")
             if creator_nid == self.account.nid:
@@ -1099,7 +1019,6 @@ class ServerService:
             note("notice_kick_snpid", id=updates["kick_snpid"])
         if "kick_name" in updates:
             note("notice_kick_name", name=updates["kick_name"])
-        # Broadcast config + system messages
         pkt = srv_proto.make_server_packet(
             "admin",
             {"server_id": sid, "config": cfg, "name": self.active[sid].get("name")},
@@ -1162,9 +1081,6 @@ class ServerService:
         request = {"op": op, "chan": chan}
         request.update({k: v for k, v in extra.items() if v is not None})
         if srv.get("is_host"):
-            # Validate on a copy first: ``apply_admin`` must never be handed an
-            # edit it would refuse silently, or the caller (and the user) is
-            # told a rename or delete succeeded when the list did not move.
             probe = {"channels": [dict(c) for c in srv_proto.channels_of(srv.get("config") or {})]}
             changed, _notice = srv_proto.apply_channel_op(probe, op, **{
                 k: v for k, v in extra.items() if k in ("name", "kind", "index")
@@ -1248,16 +1164,11 @@ class ServerService:
                     cfg = srv_proto.ensure_field_channels(cfg)
                 self.active[sid]["config"] = cfg
                 self.active[sid]["name"] = payload.get("name") or self.active[sid].get("name")
-                # The host's live discovery methods; the list shows them next
-                # to the room when the client uses several networks at once.
                 if payload.get("network"):
                     self.active[sid]["network"] = payload.get("network")
                 self.active[sid]["history"] = payload.get("history") or []
                 self.active[sid]["members"] = payload.get("members") or self.active[sid].get("members", {})
                 self.active[sid]["boards"] = payload.get("boards") or self.active[sid].get("boards", {})
-                # The host replays its history on every (re)join.  Storing it
-                # here is what lets the room reopen with its conversation even
-                # if no window was open when those lines were sent.
                 for entry in self.active[sid]["history"]:
                     if isinstance(entry, dict):
                         self._persist_message(sid, entry)
@@ -1305,8 +1216,6 @@ class ServerService:
                 self.active[sid]["members"] = payload.get("members") or {}
             return {"kind": "members", "payload": payload}
         if action in ("board_op", "voice", "signal"):
-            # Screen sharing rides the voice envelope but is its own thing for
-            # the UI, which has to show a thumbnail rather than a call state.
             if action == "voice" and payload.get("sub") == "screen":
                 return {"kind": "screen", "payload": payload, "peer_id": peer_id}
             return {"kind": action, "payload": payload, "peer_id": peer_id}
@@ -1382,7 +1291,5 @@ async def stream_server_chunks(
             except Exception:
                 pass
         if sent < size:
-            # Aborted part-way (unreadable file, short read, send error): say
-            # so, or the bar sits at 40 % forever and looks like a stuck send.
             _progress(total, sent, True, truncated=True)
     return sent

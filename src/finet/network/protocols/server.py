@@ -11,13 +11,7 @@ from typing import Any, Dict, List, Optional
 from finet.core.config import SERVER_HISTORY_ATTACHMENT_BUDGET
 from finet.core.crypto import aes_decrypt, aes_encrypt, sha256_bytes
 
-#: Envelope marker for a payload encrypted with the room key.  Actions that
-#: carry user content are sealed with it; routing/state packets stay readable
-#: so a host can still run a room for clients that predate the feature.
 ROOM_ENVELOPE = "room-v1"
-#: Content actions that must never travel in the clear inside a room.  Voice
-#: and signalling are included because SDP and ICE candidates carry the
-#: members' addresses, and a screen share is nobody's business but the room's.
 ROOM_ENCRYPTED_ACTIONS = frozenset(
     {"msg", "file_chunk", "board_op", "voice", "signal", "channel"}
 )
@@ -30,8 +24,6 @@ def generate_server_id() -> str:
 
 
 def generate_room_key() -> str:
-    # 256 random bits, not a uuid4: the room key grants access to the room and
-    # must not be guessable from a timestamp + MAC the way uuid1 would be.
     return secrets.token_hex(32)
 
 
@@ -131,9 +123,6 @@ def open_room_payload(
         return None
     if not isinstance(payload, dict):
         return None
-    # The header is authenticated, but a buggy sender could still put values
-    # into it that disagree with the sealed payload.  Consumers key off the
-    # plaintext fields, so refuse the mismatch rather than guessing.
     if str(payload.get("server_id") or "") != sid:
         return None
     if payload.get("id") not in (None, "") and str(payload.get("id")) != mid:
@@ -204,14 +193,8 @@ def parse_join_code_old(code: str) -> tuple[str, str, str]:
     return server_id, host_peer, room_key
 
 
-#: A Field is a list of chats and voice channels, not one flat room.  The list
-#: lives in the room config, so it travels with the same host-authoritative
-#: broadcast as every other setting and survives a caretaker handover.
 GENERAL_CHANNEL = "general"
 VOICE_CHANNEL = "voice"
-#: A Field's fixed administration channel.  It is created with the room, cannot
-#: be renamed or deleted, and can be hidden or switched off from the creator's
-#: channel tools.
 ACTIONS_CHANNEL = "actions"
 CHANNEL_LIMIT = 24
 CHANNEL_NAME_MAX = 40
@@ -301,11 +284,7 @@ def make_channel(name: str, kind: str) -> Optional[Dict[str, Any]]:
     return {"id": uuid.uuid4().hex[:8], "kind": kind, "name": label}
 
 
-#: Channel edits a Field's creator may make.  Discord's model: the owner shapes
-#: the list, everybody else only reads and posts in it.
 CHANNEL_OPS = ("add", "rename", "delete", "move", "actions")
-#: Channels a Field cannot lose.  ``#Actions`` is recreated by
-#: ``ensure_field_channels`` and must not be renamed either.
 CHANNEL_LOCKED = frozenset({GENERAL_CHANNEL, VOICE_CHANNEL, ACTIONS_CHANNEL})
 
 
@@ -404,8 +383,6 @@ def apply_channel_op(
             "args": {"name": target["name"] or _channel_label("", target["kind"])},
         }
     if op == "move":
-        # Ordering is within a kind: chats and voice channels are two lists, so
-        # moving past the other kind's rows would have no visible effect.
         same = [c for c in channels if c["kind"] == target["kind"]]
         if len(same) < 2 or index is None:
             return False, None
@@ -419,8 +396,6 @@ def apply_channel_op(
         order.remove(target["id"])
         order.insert(wanted, target["id"])
         by_id = {c["id"]: c for c in channels}
-        # Keep each kind in the slots it already occupies, so the stored order
-        # never drifts into chats and voice channels interleaved.
         rebuilt = list(channels)
         slots = [i for i, c in enumerate(channels) if c["kind"] == target["kind"]]
         for slot, cid in zip(slots, order):
@@ -445,35 +420,26 @@ def _channel_label(name: str, kind: str) -> str:
 def default_server_config(field: bool = False) -> Dict[str, Any]:
     config = {
         "channels": default_field_channels() if field else default_channels(),
-        "max_file_bytes": 0,  # 0 = unlimited (capped at 50GB by UI)
+        "max_file_bytes": 0,
         "max_msg_len": 500,
         "files_enabled": True,
         "photos_enabled": True,
         "videos_enabled": True,
-        "max_video_bytes": 0,  # 0 = use the built-in inline-attachment cap
-        "max_video_seconds": 0,  # 0 = no length limit
+        "max_video_bytes": 0,
+        "max_video_seconds": 0,
         "gifs_enabled": True,
-        "chat_mode": "all",  # all | staff_only
+        "chat_mode": "all",
         "boards_enabled": True,
         "boards_admin_only": False,
-        "moderators": {},  # snpid -> permissions dict
+        "moderators": {},
         "banlist_nid": [],
         "banlist_snpid": [],
         "banlist_ip": [],
         "voice_enabled": True,
         "screen_share_enabled": True,
-        # all | admins — who may broadcast.  "admins" means the host and the
-        # moderators, matching how boards_admin_only already reads.
         "screen_share_mode": "all",
-        #: May viewers draw on a broadcast?  On by default: the point of a demo
-        #: is usually to point at things, and a room that has to opt in never
-        #: discovers the feature.  A host can turn it off.
         "screen_annotate": True,
-        "public": False,  # discoverable by clients on the same bootstrap node
-        # What a guest may read in the room's status line.  The addresses, the
-        # port and the participant count are never sent to a guest at all; this
-        # only decides whether the FMS code it already typed in stays visible,
-        # and a host who wants the line blank turns it off.
+        "public": False,
         "guests_see_fms": True,
         "actions_enabled": True,
         "actions_admin_only": False,
@@ -520,7 +486,6 @@ def actions_packet(notice: Dict[str, Any], server_id: str = "") -> Dict[str, Any
     return pkt
 
 
-#: How many participant names one delivery line lists before it is shortened.
 ACTIONS_NAME_LIMIT = 12
 
 
@@ -571,9 +536,7 @@ def append_history(srv: Dict[str, Any], payload: Dict[str, Any]) -> None:
         if not isinstance(att, dict):
             continue
         if att.get("local_path"):
-            # The host keeps its own path so it can still serve the file to a
-            # late joiner.  join_ok serialises a stripped copy: a path on the
-            # host's disk means nothing (and must not leak) on the wire.
+            # The host keeps its own path so it can still serve the file to a late joiner.
             att.pop("data_b64", None)
             continue
         data = att.get("data_b64")

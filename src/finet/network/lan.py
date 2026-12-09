@@ -89,8 +89,6 @@ class LANDiscovery:
     Optional: mDNS via zeroconf when available.
     """
 
-    #: Seconds a discovered peer stays listed after its last announce.
-    #: Announces repeat every ~3 s, so this only hides peers that left the LAN.
     PEER_TTL = 25.0
 
     def __init__(
@@ -123,8 +121,6 @@ class LANDiscovery:
     def start(self) -> None:
         self._running = True
         self._start_udp()
-        # mDNS optional — disabled by default (zeroconf often hangs on Windows)
-        # Enable with FINET_MDNS=1
         import os
         if os.environ.get("FINET_MDNS", "").strip() in ("1", "true", "yes"):
             self._start_mdns()
@@ -180,9 +176,6 @@ class LANDiscovery:
             sock.bind(("", self.udp_port))
         except OSError as e:
             logger.warning("UDP discovery bind failed: %s", e)
-            # Another Fi.Net process holds 9401.  Announcing from an ephemeral
-            # port still works because peers answer to the source address they
-            # saw, not to the well-known port.
             try:
                 sock.bind(("", 0))
             except OSError:
@@ -219,8 +212,6 @@ class LANDiscovery:
                     try:
                         self._handle_udp(data, addr)
                     except Exception:
-                        # One malformed announce must not kill the discovery
-                        # thread for the whole session.
                         logger.debug("UDP announce handling failed", exc_info=True)
 
         self._thread = threading.Thread(target=loop, daemon=True)
@@ -236,10 +227,7 @@ class LANDiscovery:
             except Exception:
                 logger.debug("LAN broadcast to %s failed", target, exc_info=True)
 
-    #: An announce is a few hundred bytes; anything bigger is not one.
     MAX_DATAGRAM = 4096
-    #: Live LAN peers kept at once.  Anybody on the segment can broadcast
-    #: announces with invented identities, so the table is bounded.
     MAX_LAN_PEERS = 512
 
     def _handle_udp(self, data: bytes, addr) -> None:
@@ -258,8 +246,6 @@ class LANDiscovery:
             try:
                 sock = self._sock
                 if sock:
-                    # Answer where we were actually reached: a second Fi.Net
-                    # process may own 9401 and never see a reply sent there.
                     sock.sendto(self._announce_payload(), (addr[0], int(addr[1] or self.udp_port)))
             except Exception:
                 logger.debug("LAN discover reply failed", exc_info=True)
@@ -278,9 +264,6 @@ class LANDiscovery:
         if not isinstance(name_value, str):
             name_value = linklocal
         name_value = name_value[:64]
-        # The UDP source is where the announce actually came from; the ``host``
-        # field is self-reported and is 127.0.0.1 on a machine with no routable
-        # address, which made every receiver dial its own loopback instead.
         host = (addr[0] if addr else "") or pkt.get("host") or ""
         try:
             port = int(pkt.get("port") or self.port)
@@ -289,7 +272,6 @@ class LANDiscovery:
         if not 0 < port < 65536:
             port = self.port
         if linklocal == self.linklocal and host in self._own_ips() and port == self.port:
-            # Same account, same machine, same listener: that is us.
             return
         key = f"{linklocal}|{host}:{port}"
         peer = {

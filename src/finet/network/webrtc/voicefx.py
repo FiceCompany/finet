@@ -22,28 +22,18 @@ except ImportError:  # pragma: no cover - numpy is a hard dependency of voice
     FX_AVAILABLE = False
 
 
-#: Pitch ratio of the effect.  0.62 drops the voice by roughly 8 semitones —
-#: deep enough to sound like a giant, high enough to stay intelligible.
 DEFAULT_PITCH = 0.62
 
-#: Sweep range of the pitch-shifter delay line, in samples.  Larger values mean
-#: a slower (less audible) crossfade warble, at the cost of added latency.
 _SPAN = 4096
 
-#: Minimum delay of the pitch shifter.  Keeps the read head strictly behind the
-#: write head, so the effect never reads samples that have not arrived yet.
 _DELAY_MIN = 256
 
-#: Circular buffer size — a power of two so the wrap is a cheap mask.
 _BUF_SIZE = 8192
 
-#: Ring-modulator frequency — the metallic "monster" wobble.
 _RING_HZ = 34.0
 
-#: Bit depth of the "nuclear grit" quantiser.  Fewer bits = more radiation.
 _CRUSH_BITS = 6
 
-#: Amount of envelope-gated static mixed in.
 _STATIC = 0.030
 
 
@@ -63,8 +53,6 @@ def _bandpass_taps(sample_rate: int, f_lo: float, f_hi: float, taps: int = 127):
 
     coeffs = _ideal_lowpass(f_hi) - _ideal_lowpass(f_lo)
     coeffs *= np.hamming(taps)
-    # A band-pass has zero DC gain by construction, so normalise on the centre
-    # frequency instead of on the coefficient sum.
     centre = 2.0 * np.pi * (0.5 * (f_lo + f_hi)) / sample_rate
     response = complex(np.sum(coeffs * np.exp(-1j * centre * np.arange(taps))))
     gain = abs(response)
@@ -101,8 +89,6 @@ class _PitchShifter:
         self.buf = np.zeros(self.size, dtype=np.float32)
         self.write = 0
         self.phase = 0.0
-        #: Phase advance per sample: the read head must move at ``ratio``
-        #: relative to the write head, so the delay grows at ``1 - ratio``.
         self.step = (1.0 - self.ratio) / self.span
 
     def process(self, x):
@@ -122,8 +108,6 @@ class _PitchShifter:
         phase0 = np.mod(self.phase + self.step * index, 1.0)
         phase1 = np.mod(phase0 + 0.5, 1.0)
 
-        # sin^2(pi*p) + cos^2(pi*p) == 1, and both terms vanish at their own
-        # wrap point, so the crossfade is click-free and level-stable.
         for phase in (phase0, phase1):
             weight = np.sin(np.pi * phase) ** 2
             delay = self.delay_min + phase * self.span
@@ -199,17 +183,13 @@ class VoiceModifier:
         y = self._bandpass(y)
         y = self._ring_modulate(y)
 
-        # Nuclear overdrive: hard-ish saturation plus even-harmonic asymmetry,
-        # which is what makes a cheap megaphone sound "radioactive".
         driven = np.tanh(y * 6.0)
         asymmetry = np.sign(y) * np.tanh(np.abs(y) * 3.0) ** 2
         y = 0.82 * driven + 0.18 * asymmetry
 
-        # Radiation grit: quantise to a handful of levels.
         levels = float(2**_CRUSH_BITS)
         y = np.round(np.clip(y, -1.0, 1.0) * levels) / levels
 
-        # Envelope-gated static, so silence stays silent and speech crackles.
         envelope = np.abs(y)
         kernel = 64
         if len(envelope) >= kernel:
@@ -219,7 +199,6 @@ class VoiceModifier:
         noise = self._rng.standard_normal(len(y)).astype(np.float32)
         y = y + noise * (_STATIC * np.clip(envelope * 4.0, 0.0, 1.0))
 
-        # Soft limiter: loud, but never a painful digital clip.
         return np.tanh(y * 1.35)
 
     # -- public ------------------------------------------------------------
@@ -235,7 +214,6 @@ class VoiceModifier:
         frames = arr.reshape(arr.shape[0], -1)
         mono = frames.astype(np.float32) / 32768.0
         if mono.shape[1] > 1:
-            # The capture path is mono; downmix defensively for anything else.
             mono = mono.mean(axis=1, keepdims=True)
         shaped = self._chain(np.ascontiguousarray(mono[:, 0]))
         shaped = np.nan_to_num(shaped, nan=0.0, posinf=1.0, neginf=-1.0)

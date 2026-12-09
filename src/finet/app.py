@@ -21,7 +21,6 @@ from finet.ui.themes import apply_interface_font, apply_theme
 
 #: Where unhandled errors and native crash dumps are written.
 CRASH_LOG = DATA_ROOT / "finet-crash.log"
-#: Keeps the faulthandler's file open for the life of the process.
 _FAULT_FILE: list = []
 
 
@@ -134,12 +133,6 @@ def main() -> int:
         app = QApplication(sys.argv)
         app.setApplicationName("Fi.Net")
 
-        # The lock is only an occupancy marker for the launcher, which uses it
-        # to give a second window its own profile folder.  It is deliberately
-        # not a refusal: two Fi.Net windows may run at once.  A busy folder
-        # here means the launch explicitly reused another window's profile (or
-        # two launches raced); the window still starts, and the existing
-        # profile picker is what keeps the ordinary case isolated.
         instance_lock = None
         if not os.environ.get("FINET_SMOKE", "").strip() and not os.environ.get(
             "FINET_NO_INSTANCE_LOCK", ""
@@ -158,7 +151,6 @@ def main() -> int:
                     DATA_ROOT,
                 )
 
-        # Set application icon for all windows and taskbar
         icon_path = ICONS_DIR / "logo-icon.ico"
         if icon_path.exists():
             app.setWindowIcon(QIcon(str(icon_path)))
@@ -177,18 +169,12 @@ def main() -> int:
         def on_auth(account, password: str) -> None:
             try:
                 logging.info("Authentication successful, creating MainHub...")
-                # Hand the GIF catalogue the account's key before any picker can
-                # be opened: the key decides which provider answers, and the
-                # search box's placeholder depends on that choice.
                 try:
                     from finet.services.gif_service import apply_account_key
 
                     apply_account_key(account)
                 except Exception as exc:  # noqa: BLE001 - never block sign-in
                     logging.info("GIF provider key not applied: %s", exc)
-                # The account's chosen interface font has to be in place before
-                # the hub is built, otherwise already-created widgets keep the
-                # old family until the next restart.
                 try:
                     apply_interface_font(app, getattr(account, "interface_font", ""))
                     apply_theme(
@@ -221,7 +207,7 @@ def main() -> int:
         auth.authenticated.connect(on_auth)
         logging.info("Showing AuthUI...")
         auth.show()
-        auth.raise_()  # Bring to front
+        auth.raise_()
         
         logging.info("Starting event loop...")
         result = app.exec()

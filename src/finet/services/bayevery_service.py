@@ -79,10 +79,6 @@ class BayEveryService:
                     ts = now
             if now - ts > 90.0:
                 return None
-            # Presence is authoritative for the small fields — it is how a
-            # cleared mood or status reaches the square.  Media is different:
-            # only the rich start-up/change beat names avatar and banner, so
-            # keep the last picture across the lean 30-second beats.
             entry = {
                 "nid": nid,
                 "snpid": snpid or previous.get("snpid", ""),
@@ -105,12 +101,8 @@ class BayEveryService:
             self.active_users[nid] = entry
             return {"kind": "presence", "payload": payload}
         if kind == "chat":
-            # refresh presence
             if nid:
                 previous = self.active_users.get(nid) or {}
-                # Chat packets carry the sender's profile too; do not replace a
-                # known status/description with blanks if an older client omits
-                # them.  Media never rides on a chat packet.
                 entry = dict(previous)
                 entry.update(
                     {
@@ -125,8 +117,6 @@ class BayEveryService:
                         "ts": time.time(),
                     }
                 )
-                # A named field may be empty: that is how a cleared mood or
-                # status arrives.  Fields an older client omits stay as they are.
                 for field in ("gender", "mood_color", "mood_label"):
                     if field in payload and payload[field] is not None:
                         entry[field] = payload[field]

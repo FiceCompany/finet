@@ -65,68 +65,30 @@ from finet.version import VERSION
 
 logger = logging.getLogger("finet.gifs")
 
-#: Requests are identified politely; some CDNs reject the default urllib agent.
 _USER_AGENT = f"FiNet/{VERSION} (+https://finet.local)"
 
-#: Hard cap on a single downloaded GIF, in bytes.
 MAX_GIF_BYTES = 20 * 1024 * 1024
 
-#: A GIF at or below this is preferred when ranking: it sends quickly and is
-#: comfortably inside every server's inline attachment cap.  Bigger ones are
-#: still listed when there is nothing else, just ranked below the small ones —
-#: an animation is worth less if pressing it fails.
 PREFERRED_GIF_BYTES = 6 * 1024 * 1024
 
-#: Above this a GIF is dropped outright.  The picker could download it, but the
-#: send would be refused by the server — or, worse, accepted and then crawl
-#: through the mesh as one base64 JSON packet — so offering it only wastes the
-#: user's time.  Never larger than the inline attachment cap, so the two cannot
-#: drift apart and start promising something the server will reject.
-#: Above this a GIF is demoted to the back of the grid.  It used to be derived
-#: from the inline attachment cap, because a server would refuse anything
-#: larger — but that cap is gone (big files ride the chunked transfer), so this
-#: is now purely a UX threshold: a multi-megabyte animation is slow to download
-#: and slow to send, so it should only ever fill leftover slots.
 HARD_GIF_BYTES = 10 * 1024 * 1024
 
-#: A chat GIF is watched at a few hundred pixels wide, so an enormous canvas is
-#: usually a scan or a plot rather than something anybody wants to send.  This
-#: is a soft preference, not a filter: 2048x2048 stickers are small files and
-#: stay highly ranked.
 COMFORTABLE_EDGE = 1600
 
-#: Network timeout for search and download, in seconds.
 TIMEOUT = 20.0
 
-#: How many favourites one account may keep.
 MAX_FAVOURITES = 500
 
-#: Sensible upper bound on a single page of results.
 MAX_PAGE_SIZE = 48
 
-#: Bytes fetched when a provider has no usable thumbnail.  A GIF stores its
-#: first frame near the front of the file, so a ranged read of this size is
-#: enough to decode a grid preview without downloading the whole animation.
 PREVIEW_FETCH_BYTES = 192 * 1024
 
-#: The keyless index is a *crawled* one: roughly half of its entries point at
-#: files that have since been deleted or renamed, and the provider's own
-#: thumbnail proxy answers 424/403.  So a search over-fetches candidates and
-#: keeps only the ones that actually answer, which is also what builds the
-#: previews — one ranged request per candidate serves both purposes.
 CANDIDATE_FACTOR = 2.0
 MAX_CANDIDATE_PAGES = 3
-#: How many candidate URLs are probed concurrently.
 PROBE_WORKERS = 16
 
-#: Wall-clock budget for probing a crawled provider's candidates, in seconds.
-#: Past this the search returns whatever has answered instead of waiting for
-#: every dead entry to time out.
 PROBE_BUDGET = 5.0
 
-#: Timeout for one probe fetch.  Much shorter than :data:`TIMEOUT`, which is
-#: sized for downloading a whole GIF: a probe that has not answered in a few
-#: seconds is not going to be the tile the user is waiting for.
 PROBE_TIMEOUT = 6.0
 
 
@@ -159,17 +121,14 @@ class GifResult:
 
     id: str
     title: str = ""
-    url: str = ""       # direct .gif
-    preview: str = ""   # smaller image for the grid ("" = decode locally)
+    url: str = ""
+    preview: str = ""
     width: int = 0
     height: int = 0
-    source: str = ""    # landing page
+    source: str = ""
     creator: str = ""
     license: str = ""
-    filesize: int = 0   # bytes, when the provider reports it (0 = unknown)
-    #: Where the bytes live on this machine.  Set for favourites, which are
-    #: downloaded once and kept, so a favourite keeps working after the
-    #: catalogue drops the GIF (catalogues are not archives).
+    filesize: int = 0
     local_path: str = ""
 
     def to_dict(self) -> Dict[str, object]:
@@ -218,7 +177,7 @@ def _decode_first_frame(data: bytes) -> Optional[GifFrame]:
     if not data:
         return None
     try:
-        import av  # imported lazily so the service stays usable without it
+        import av
 
         with av.open(io.BytesIO(data)) as container:
             stream = container.streams.video[0]
@@ -230,17 +189,9 @@ def _decode_first_frame(data: bytes) -> Optional[GifFrame]:
     return None
 
 
-#: Minimum spacing between *API* calls, per provider.  The keyless tiers allow
-#: only a small number of requests per minute from one IP, and a user typing
-#: several searches in a row would otherwise trip the quota.  CDN downloads
-#: (the actual GIF files) are never throttled — different host, different
-#: budget, and they are what the user is actually waiting for.
 _MIN_API_INTERVAL = {
     "commons": 0.30,
     "openverse": 1.0,
-    # A keyed catalogue is a per-key budget rather than a per-IP one, and the
-    # free KLIPY tier allows 100 requests/hour while testing.  A short gate is
-    # still worth having: it stops a held-down Enter key from spending the hour.
     "klipy": 0.40,
     "giphy": 0.40,
 }
@@ -248,12 +199,8 @@ _DEFAULT_API_INTERVAL = 1.0
 _throttle_lock = threading.Lock()
 _last_api_call: Dict[str, float] = {}
 
-#: Guards the runtime provider keys handed in by the Settings panel.
 _keys_lock = threading.Lock()
 
-#: Search caches, kept here so :func:`clear_cache` can drop them from outside
-#: the service.  A key change swaps which catalogue answers, and results cached
-#: under the old provider must not survive it.
 _cache_lock = threading.Lock()
 _services: weakref.WeakSet["GifService"] = weakref.WeakSet()
 
@@ -297,14 +244,9 @@ def _fetch_prefix(url: str, max_bytes: int, timeout: float = TIMEOUT) -> bytes:
 
 
 # ---------------------------------------------------------------------------
-# Providers
 # ---------------------------------------------------------------------------
-#: Licences that forbid commercial use.  The default provider's catalogue is
-#: freely licensed, but a handful of files carry a non-commercial variant, and
-#: shipping one inside a commercial product would be a licence violation.
 _NON_COMMERCIAL_MARKERS = ("nc", "noncommercial", "non-commercial", "nd-nc")
 
-#: Search that only returns real GIF files.
 _COMMONS_API = "https://commons.wikimedia.org/w/api.php"
 _COMMONS_LICENSE_OK = ("cc0", "public domain", "cc by", "cc-by", "gfdl", "attribution")
 
@@ -314,7 +256,6 @@ def _commons_license_ok(short_name: str) -> bool:
     text = (short_name or "").strip().lower()
     if not text:
         return False
-    # "CC BY-NC-SA" / "CC BY-NC-ND" contain "nc"; "CC BY-SA" does not.
     tokens = {t for t in text.replace("_", "-").replace(" ", "-").split("-") if t}
     if "nc" in tokens:
         return False
@@ -335,7 +276,6 @@ def _clean_media_url(url: str) -> str:
     if "?" not in raw:
         return raw
     base, query = raw.split("?", 1)
-    # Keep genuinely meaningful parameters, drop analytics noise.
     keep = [p for p in query.split("&") if p and not p.startswith(("utm_", "uselang="))]
     return base + ("?" + "&".join(keep) if keep else "")
 
@@ -397,9 +337,6 @@ def _search_commons(query: str, limit: int, page: int) -> List[GifResult]:
                     id=f"wc:{item.get('pageid') or url}",
                     title=re.sub(r"\.gif$", "", title, flags=re.IGNORECASE) or "GIF",
                     url=url,
-                    # The catalogue cannot rasterise an animated GIF, so its
-                    # "thumbnail" is the original file.  Leave it empty and let
-                    # the picker decode a real first frame from a bounded prefix.
                     preview="",
                     width=_as_int(info.get("width")),
                     height=_as_int(info.get("height")),
@@ -414,11 +351,6 @@ def _search_commons(query: str, limit: int, page: int) -> List[GifResult]:
     return [result for _index, result in ranked]
 
 
-#: Openverse serves thumbnails through its own proxy at this path.  The proxy
-#: is unreliable — it answers ``424 Failed Dependency`` (upstream thumbnail
-#: generation failed) or ``403`` for most records, which is what made every
-#: tile in the picker render as "no preview".  Such URLs are dropped here so
-#: the picker falls back to decoding a preview locally from the real file.
 _DEAD_THUMB_HOST = "api.openverse.org"
 _DEAD_THUMB_SUFFIX = "/thumb/"
 
@@ -536,7 +468,6 @@ def _search_klipy(query: str, limit: int, page: int, key: str) -> List[GifResult
     their results with another provider's, and forbid caching or re-hosting
     their media.
     """
-    # The API rejects anything outside 8..50 rather than clamping it.
     per_page = max(8, min(50, int(limit or 24)))
     params = {
         "q": query,
@@ -568,8 +499,6 @@ def _search_klipy(query: str, limit: int, page: int, key: str) -> List[GifResult
             continue
         preview = _klipy_file(files, "sm") or _klipy_file(files, "xs") or full
         slug = str(item.get("slug") or "").strip()
-        # There is no human title in the response, but the slug is one:
-        # "hello-hi-662" reads far better as a tooltip than a bare id.
         title = slug.rsplit("-", 1)[0].replace("-", " ").strip()
         results.append(
             GifResult(
@@ -580,8 +509,6 @@ def _search_klipy(query: str, limit: int, page: int, key: str) -> List[GifResult
                 width=_as_int(full.get("width")),
                 height=_as_int(full.get("height")),
                 source=f"https://klipy.com/gifs/{slug}" if slug else "",
-                # No per-file creator in the response, and the licence *is* the
-                # attribution here — setting both rendered "KLIPY · KLIPY".
                 creator="",
                 license="klipy",
                 filesize=_as_int(full.get("size")),
@@ -590,8 +517,6 @@ def _search_klipy(query: str, limit: int, page: int, key: str) -> List[GifResult
     return results
 
 
-#: provider name -> (search function, environment variable holding the key).
-#: The default provider needs no key at all.
 _PROVIDERS: Dict[str, tuple] = {
     "klipy": (_search_klipy, "FINET_KLIPY_KEY"),
     "giphy": (_search_giphy, "FINET_GIPHY_KEY"),
@@ -599,62 +524,25 @@ _PROVIDERS: Dict[str, tuple] = {
     "openverse": (_search_openverse, ""),
 }
 
-#: Keyed catalogues in the order we would rather use them.  Giphy first: it is
-#: the catalogue Discord itself uses, so it is the reaction-GIF experience the
-#: user expects, and Giphy issues a *free* API key with no credit card.  KLIPY
-#: is the fallback — but KLIPY disabled new key registration on 2026-01-13, so a
-#: fresh account can no longer obtain one; existing keys still work.
-#:
-#: Tenor is deliberately absent.  Google retired its public API on 2026-06-30
-#: and disabled new key registration on 2026-01-13, so a Tenor entry here could
-#: only ever add a round trip that fails.
 _KEYED_PREFERENCE = ("giphy", "klipy")
 
-#: Where a user gets a free Giphy key.  Shown in Settings and the picker so the
-#: "no key" state is actionable instead of a wall of archive results.
 GIPHY_SIGNUP_URL = "https://developers.giphy.com/dashboard/?create=true"
-#: Where a user gets a Klipy key (new registration disabled 2026-01-13, but
-#: existing keys keep working).
 KLIPY_SIGNUP_URL = "https://partner.klipy.com/"
-#: The keyed catalogues the user may choose between in Settings.
 GIF_KEYED_PROVIDERS = ("giphy", "klipy")
-#: Signup page per provider, so the "get a key" link follows the choice.
 PROVIDER_SIGNUP_URLS = {"giphy": GIPHY_SIGNUP_URL, "klipy": KLIPY_SIGNUP_URL}
 
-#: The keyed provider we steer new users towards.  Giphy: free, and it is what
-#: Discord uses, so it is the least-surprising "Discord-like" choice.
 RECOMMENDED_KEYED_PROVIDER = "giphy"
 
-#: Who owns a key saved before the provider selector existed.  KLIPY was the
-#: only keyed catalogue then, so an unlabelled key is a KLIPY key.  Getting this
-#: wrong is not cosmetic: it sends the key to the other vendor, which rejects it.
 LEGACY_KEYED_PROVIDER = "klipy"
 
-#: Providers whose listing can be taken at face value: every entry is a file
-#: that exists right now and comes with its real size and licence.  Such a
-#: provider needs no reachability probe, which is the difference between a
-#: search that takes a second and one that fetches a hundred URLs first.
-#: The crawled aggregator is *not* in here — that is exactly the one whose
-#: index drifts away from reality.
 _TRUSTED_PROVIDERS = {"commons", "klipy", "giphy"}
 
 DEFAULT_PROVIDER = "commons"
 
-#: Keyless catalogues tried in order by :meth:`GifService.discover`.  The
-#: curated archive is exact but narrow; the crawled aggregator is broad but
-#: stale, so it only tops up what the first catalogue could not supply.
-#: A keyed provider, when configured, replaces the chain entirely.
 _PROVIDER_CHAIN = ("commons", "openverse")
 
-#: Keys handed in by the UI at runtime, which win over the environment.  The
-#: Settings field is how a normal user supplies one — asking somebody to set an
-#: environment variable before launching the app is not a feature.
 _RUNTIME_KEYS: Dict[str, str] = {}
-#: Optional stable identifier sent to KLIPY, used for their moderation/reporting.
 _RUNTIME_CUSTOMER = ""
-#: The catalogue the user explicitly chose in Settings.  When it has a key, it
-#: wins over the preference order so the picker answers with the source the
-#: user actually selected (Giphy or Klipy) rather than always Giphy.
 _PREFERRED_PROVIDER: str = ""
 
 
@@ -669,8 +557,6 @@ def set_api_key(provider: str, key: str) -> None:
             _RUNTIME_KEYS[name] = value
         else:
             _RUNTIME_KEYS.pop(name, None)
-    # The key changes which catalogue answers, so the cached pages belong to a
-    # provider that is no longer in use.
     clear_cache()
 
 
@@ -709,25 +595,16 @@ def apply_account_key(account) -> None:
     choice = str(getattr(account, "gif_provider", "") or "").strip().lower()
     key = str(getattr(account, "gif_api_key", "") or "")
     if choice not in GIF_KEYED_PROVIDERS:
-        # No explicit choice: this is a key from before the selector existed,
-        # and back then KLIPY was the only keyed catalogue.  Attribute it there
-        # rather than to Giphy, or the key is handed to a provider that rejects
-        # it.  Nothing is cleared, because the user has not chosen anything.
         choice = ""
         provider = LEGACY_KEYED_PROVIDER if key else ""
         if provider:
             set_api_key(provider, key)
     else:
         provider = choice
-        # The key is a single field, so it belongs to one catalogue at a time:
-        # drop any key held for the other provider or the switch would look inert.
         for other in _KEYED_PREFERENCE:
             if other != provider:
                 set_api_key(other, "")
         set_api_key(provider, key)
-    # Strictness follows the *explicit* choice only.  With nothing chosen, the
-    # preference order may still find a key, and a wrong guess degrades to the
-    # keyless catalogue instead of showing an empty picker.
     set_preferred_provider(choice)
     set_customer_id(str(getattr(account, "nid", "") or ""))
 
@@ -812,7 +689,6 @@ def search_placeholder(fallback: str = "") -> str:
 
 
 # ---------------------------------------------------------------------------
-# Service
 # ---------------------------------------------------------------------------
 class GifService:
     """Search + favourites.  Safe to call from any thread."""
@@ -820,20 +696,13 @@ class GifService:
     def __init__(self, favorites_path: Optional[Path] = None, cache_dir: Optional[Path] = None):
         self._lock = threading.Lock()
         self._cache: Dict[tuple, List[GifResult]] = {}
-        # Registered so a provider-key change can drop it from outside.
         with _cache_lock:
             _services.add(self)
         self._frames: Dict[str, Optional[GifFrame]] = {}
         self._dead: set = set()
         self._favorites_path = Path(favorites_path) if favorites_path else (DATA_DIR / "gif_favorites.json")
-        # Deliberately *not* TEMP_DIR: a favourite is meant to outlive the
-        # session, and a temp sweep would take the user's saved GIFs with it.
         self._cache_dir = Path(cache_dir) if cache_dir else (DATA_DIR / "gif_favorites")
         self._favorites: Optional[Dict[str, List[dict]]] = None
-        #: Last non-fatal problem, e.g. "the key was refused so the keyless
-        #: catalogue answered".  Kept on the service rather than raised because
-        #: the picker must still show GIFs — but the user has to be told why
-        #: their key is being ignored.
         self.last_warning: str = ""
 
     # -- search ------------------------------------------------------------
@@ -851,10 +720,6 @@ class GifService:
         page = max(1, int(page or 1))
 
         name = (provider or "").strip().lower() or active_provider()
-        # The provider is part of the key.  Without it the fallback catalogue
-        # always hit the primary one's cache entry and returned its results —
-        # so the chain never actually consulted a second source, and the picker
-        # silently showed one catalogue's hits while believing it had two.
         key = (name, query.lower(), limit, page)
         with self._lock:
             cached = self._cache.get(key)
@@ -864,17 +729,12 @@ class GifService:
         func, key_env = _PROVIDERS.get(name, (_search_commons, ""))
         kwargs = {}
         if key_env:
-            # The UI's key wins over the environment; ``_key_for`` reads both.
             kwargs["key"] = _key_for(name)
         fell_back = False
         try:
             results = self._search_with_retry(func, query, limit, page, kwargs, name)
             self.last_warning = ""
         except GifAuthError as exc:
-            # A rejected key is the user's to fix, but it must not take every
-            # GIF with it.  Fall back to the keyless catalogue so the picker
-            # still works — and record why, so the UI can say so instead of
-            # leaving the user staring at a key that silently does nothing.
             fallback = next((p for p in _PROVIDER_CHAIN if not provider_needs_key(p)), "")
             if not fallback:
                 raise
@@ -915,11 +775,6 @@ class GifService:
                         "GIF search is rate limited right now — please wait a few seconds and try again."
                     ) from exc
                 if exc.code in (401, 403, 404):
-                    # With a keyed catalogue this is nearly always the key and
-                    # not the quota: KLIPY rejects an unapproved key with 403
-                    # and answers an unknown one with 404, and either way the
-                    # user needs "check your key", not "rate limited" or a bare
-                    # HTTP code that skips the keyless fallback entirely.
                     if provider_needs_key(provider):
                         raise GifAuthError(
                             "The GIF service rejected the API key — check it in Settings. "
@@ -934,9 +789,6 @@ class GifService:
             except urllib.error.URLError as exc:
                 last = RuntimeError(f"GIF service is unreachable: {exc.reason}")
             except GifAuthError:
-                # A deliberate signal, not a provider hiccup: re-wrapping it in
-                # a generic message would hide the one failure the caller can
-                # actually act on (degrade to the keyless catalogue).
                 raise
             except Exception as exc:  # noqa: BLE001 - surface a readable message
                 raise RuntimeError(f"GIF search failed: {exc}") from exc
@@ -991,9 +843,6 @@ class GifService:
                     out.append(item)
             if len(out) >= target:
                 break
-        # Relevance order is preserved — the sort is stable — but GIFs too big
-        # for a server to accept inline drop to the back so they only ever fill
-        # leftover slots.
         out.sort(key=_oversized)
         return out
 
@@ -1012,9 +861,7 @@ class GifService:
         limited never breaks the picker.
         """
         want = max(1, min(MAX_PAGE_SIZE, int(want or 24)))
-        # Cleared up front so a warning from an unrelated earlier search can
-        # never be shown against these results.  A fallback inside ``search``
-        # (reached through ``_candidates``) will set it again if it applies.
+        # Cleared up front so a warning from an unrelated earlier search can never be shown against these results.
         self.last_warning = ""
 
         def _collect(names: List[str], live: List[GifResult]) -> tuple[List[str], bool, int]:
@@ -1041,9 +888,6 @@ class GifService:
                 except Exception as exc:  # noqa: BLE001 - try the next catalogue
                     errors.append(describe_error(exc))
                     continue
-                # A GIF the server will refuse is worse than no GIF: the user
-                # clicks, waits for the download, and only then learns it cannot
-                # be sent.  So oversized entries are dropped here, not demoted.
                 sendable = [r for r in candidates if not _oversized(r)]
                 if candidates and not sendable:
                     oversized_only = True
@@ -1058,13 +902,7 @@ class GifService:
         chain = provider_chain()
         errors, oversized_only, attempted = _collect(chain, live)
         if not live and errors and all(provider_needs_key(n) for n in chain):
-            # The whole grid rode on one keyed catalogue and it failed (bad
-            # key, dead service): the keyless archives still work, so show
-            # them instead of a bare error line in the picker.
             keyless = [p for p in _PROVIDER_CHAIN if not provider_needs_key(p)]
-            # Only when there is somewhere to fall back to.  Running the retry
-            # with an empty list would replace `errors` with nothing and return
-            # an empty grid — the user's broken key would go unmentioned.
             if keyless:
                 errors, oversized_only, attempted = _collect(keyless, live)
         if not live:
@@ -1105,9 +943,6 @@ class GifService:
                         pending.cancel()
                     break
         finally:
-            # Never wait for the probes still in flight: a context manager would
-            # block here until every one of them had hit its own timeout, which
-            # is exactly the delay the budget above exists to avoid.
             pool.shutdown(wait=False, cancel_futures=True)
         return [alive[i] for i in sorted(alive)][:want]
 
@@ -1130,14 +965,10 @@ class GifService:
             if len(self._frames) > 256:
                 self._frames.pop(next(iter(self._frames)))
             self._frames[key] = frame
-        # Reachable but undecodable still counts: it can be sent, it just has
-        # no grid preview.
         return True
 
     def _load_frame(self, result: GifResult) -> Optional[GifFrame]:
         """Fetch and decode a preview, raising :class:`GifUnavailable` on 404."""
-        # A favourite's own copy first: it works with no network at all, which
-        # is the whole point of keeping it.
         local = str(getattr(result, "local_path", "") or "")
         if local:
             try:
@@ -1276,10 +1107,6 @@ class GifService:
             items.insert(0, entry)
             del items[MAX_FAVOURITES:]
             self._save()
-        # Keep the bytes, not just the link.  A catalogue is not an archive: the
-        # GIF a user starred today is routinely gone next month, and a favourite
-        # that no longer loads is worse than no favourite at all.  Fetched off
-        # the GUI thread because it is a network round-trip.
         self._cache_favourite(owner, result)
         return True
 

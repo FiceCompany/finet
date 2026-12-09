@@ -15,7 +15,6 @@ from finet.core.config import ICONS_DIR
 from finet.ui.i18n import T, current_lang
 from finet.version import PRODUCT, version_string  # noqa: F401 - re-exported
 
-#: The owner-approved disclaimer, Russian original.
 IMPORTANT_INFO_TEXT_RU = (
     "Fice Company и Автор Fi.Net (Fice Company) никак не обязаны отвечать "
     "за Ваши сообщения, видео, гифки, звонки, гч, доски и т. д. "

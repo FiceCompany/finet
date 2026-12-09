@@ -2390,8 +2390,6 @@ def T(key: str, **kwargs) -> str:
     return text
 
 
-#: The account file stores gender as a pronoun token; only the label follows the
-#: language, the stored value never changes.
 GENDER_KEYS: Dict[str, str] = {"she/her": "gender_she", "he/him": "gender_he", "nb": "gender_nb"}
 
 

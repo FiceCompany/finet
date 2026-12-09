@@ -32,9 +32,6 @@ class VoiceActivityDetector:
 
     def is_speech(self, pcm16: bytes, sample_rate: Optional[int] = None) -> bool:
         sr = sample_rate or self.sample_rate
-        # WebRTC VAD accepts 8/16/32/48 kHz and exactly 10, 20 or 30 ms.
-        # The old fixed byte lengths only worked at 16 kHz, while the actual
-        # aiortc microphone track is 48 kHz/20 ms and therefore never used it.
         valid_lengths = {int(sr * duration / 1000) * 2 for duration in (10, 20, 30)}
         if self._vad and sr in (8000, 16000, 32000, 48000) and len(pcm16) in valid_lengths:
             try:

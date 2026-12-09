@@ -28,10 +28,6 @@ from finet.services.server_service import ServerService
 
 logger = logging.getLogger("finet.fields")
 
-#: One Field per four hours.  Network time is preferred, but a machine with no
-#: route to NTP (a LAN-only session, a blocked UDP port) must still be able to
-#: create a Field.  The timestamp lives in the account so copying the account
-#: file does not reset the window; a backwards clock only makes the wait full.
 FIELD_CREATE_COOLDOWN = 4 * 60 * 60
 
 
@@ -56,19 +52,12 @@ class FieldService:
         self.account = account
         self.network = network
         self.servers = server_service
-        #: Needed to persist the creation timestamp; empty in tests that do not
-        #: save the account.
         self.password = password
-        #: Network time when it can be reached.  :meth:`_now` falls back to the
-        #: local clock, because an offline or NTP-blocked machine still has to
-        #: be able to open a Field.
         self._time_source = time_source or net_time.internet_time
         self._sign_private, self._sign_public = tcrypto.signing_keypair(
             private_material or b""
         )
-        #: Latest listing pushed by the network thread.
         self.fields: List[Dict[str, Any]] = []
-        #: Latest elected role per joined field.
         self.roles: Dict[str, Dict[str, Any]] = {}
         try:
             network.fields_changed.connect(self.on_fields)
@@ -98,7 +87,7 @@ class FieldService:
                 stamp = float(value)
             except (TypeError, ValueError):
                 stamp = 0.0
-            if stamp > 0:  # also rejects NaN, which compares false
+            if stamp > 0:
                 return stamp
         return time.time()
 
@@ -161,11 +150,6 @@ class FieldService:
             raise ValueError("empty-name")
         if self._sign_private is None:
             raise ValueError("field-signing-unavailable")
-        # Network time is preferred so a device clock edit or a copied account
-        # file cannot shorten the wait.  Offline, the local clock carries the
-        # same window rather than blocking creation outright; a clock moved
-        # backwards can only make the wait longer.  A timestamp more than a
-        # whole window in the future is discarded as clock skew.
         now = self._now()
         last_created = self._creation_start(now)
         if last_created > 0:
@@ -200,11 +184,8 @@ class FieldService:
         signed = field_proto.sign_field(self._sign_private, record)
         if not signed:
             raise ValueError("field-signing-unavailable")
-        # The room record carries the signed field so the network thread can
-        # republish it and a restart can rebuild the same identity.
         server = self.servers.join_field(signed, room_key)
         self.network.submit({"op": "field_join", "record": signed, "room_key": room_key})
-        # Persist only after the Field exists, so a failed create costs nothing.
         self.account.field_created_ts = float(now)
         if self.password:
             try:
@@ -239,7 +220,6 @@ class FieldService:
         field_id = str(record.get("field_id") or "")
         if not field_id:
             raise ValueError("field-record-invalid")
-        # A discovered listing carries live endpoints; a stored record does not.
         full = dict(record)
         if not isinstance(full.get("caretaker"), dict):
             full["caretaker"] = {}

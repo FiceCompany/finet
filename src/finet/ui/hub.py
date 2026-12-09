@@ -115,10 +115,7 @@ logger = logging.getLogger("finet.ui.hub")
 
 
 class SettingsTab(QWidget):
-    #: Emitted after Save applies a new application icon, so the tray can follow.
     icon_changed = pyqtSignal()
-    #: Emitted after a saved theme/font restyle, so the hub can refresh the
-    #: theme-dependent tab icons without repolishing widgets inside the slot.
     look_changed = pyqtSignal()
 
     def __init__(
@@ -135,10 +132,6 @@ class SettingsTab(QWidget):
         self.password = password
         self.on_language_changed = on_language_changed
         self.on_connections_tab_changed = on_connections_tab_changed
-        # The form is long — identity, profile, GIFs.  Laid out directly on the
-        # widget it used to grow past the bottom of the monitor with no way to
-        # reach the lower half, so the content now lives in a scroll area:
-        # every setting stays reachable on any screen size.
         self._scroll = QScrollArea(self)
         self._scroll.setWidgetResizable(True)
         self._scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -159,20 +152,13 @@ class SettingsTab(QWidget):
         self.lang = QComboBox()
         self.lang.addItems(["RU", "EN"])
         self.lang.setCurrentText(account.lang)
-        # Every installed family, with a live preview.  Kept separate from the
-        # nickname font: the nickname font is part of the locked identity,
-        # while this only changes how the application itself is drawn.
         self.interface_font = QFontComboBox()
         self._saved_interface_font = str(getattr(account, "interface_font", "") or "")
         if self._saved_interface_font:
             from PyQt6.QtGui import QFont
 
             self.interface_font.setCurrentFont(QFont(self._saved_interface_font))
-        # Saving unrelated settings must not silently pin the default family:
-        # only a family the user actually picked is written to the account.
         self._initial_interface_font = self.interface_font.currentFont().family()
-        # Fi.Connections is an advanced overlay, not something a new user should
-        # have to scroll past; it appears in the tab bar only when asked for.
         self.connections_tab = QCheckBox(T("connections_tab_toggle"))
         self.connections_tab.setChecked(bool(getattr(account, "connections_tab", False)))
         self.connections_tab.setToolTip(T("connections_tab_hint"))
@@ -194,8 +180,6 @@ class SettingsTab(QWidget):
         self._reload_sounds()
         notify_row = self._row_with_button(self.notify, self.btn_notify_add)
         call_row = self._row_with_button(self.call_sound, self.btn_call_add)
-        # Downloads folder.  Empty means the default `files` folder next to the
-        # executable; the placeholder shows that so the field can stay blank.
         self.downloads_dir = QLineEdit(getattr(account, "downloads_dir", "") or "")
         self.downloads_dir.setPlaceholderText(DOWNLOADS_DIR.name)
         self.btn_downloads = QPushButton(T("browse"))
@@ -228,10 +212,6 @@ class SettingsTab(QWidget):
         self._build_gif_group(account)
         self._build_devices_group(account)
         self.account_devices = AccountDevicesBox(account, password, network=network)
-        # Fields that write through the moment they are touched (the GIF key,
-        # the Fi.Connections checkbox, the whole network tab) are deliberately
-        # not watched here — reminding about a change that already applied is
-        # noise.  These are the ones that only take effect on Save.
         self.unsaved = UnsavedBar(self._save)
 
         self._add_row("nid_label", self.nid)
@@ -262,19 +242,12 @@ class SettingsTab(QWidget):
             self.downloads_dir, self.device_input, self.device_output,
             self.device_camera,
         )
-        # What is on screen right now; _save compares against these so an
-        # ordinary save no longer reapplies the whole application stylesheet.
         self._applied_theme = normalize_theme(account.theme)
         self._applied_font = str(getattr(account, "interface_font", "") or "")
-        # An empty setting means "the shipped logo", which is what the picker
-        # shows as selected — compare effective tokens, not the raw field.
         self._applied_icon = (
             str(getattr(account, "app_icon", "") or "") or DEFAULT_ICON_TOKEN
         )
-        # The probe is deliberately not started here: it opens every camera,
-        # and doing that on each sign-in was both needless work and a native
-        # crash surface in drivers that dislike a cold open.  It starts when
-        # this tab is actually shown — see ``showEvent``.
+        # The probe is deliberately not started here: it opens every camera, and doing that on each sign-in was both...
         self._devices_probe_started = False
 
     def showEvent(self, event) -> None:  # noqa: N802 - Qt override
@@ -353,8 +326,6 @@ class SettingsTab(QWidget):
         self.device_camera = QComboBox()
         camera_probing_combo(self.device_camera)
         self._cameras: List[int] = []
-        #: Whether the probe has answered.  Until then the camera picker holds a
-        #: placeholder, and saving that would erase a pin instead of keeping it.
         self._cameras_ready = False
 
         self._box_row(form, "device_microphone", self.device_input)
@@ -390,7 +361,7 @@ class SettingsTab(QWidget):
                 ),
             )
         except RuntimeError:
-            pass  # the settings tab was destroyed while the probe was running
+            pass
 
     # ── GIF catalogue ────────────────────────────────────────────────────────
     def _build_gif_group(self, account) -> None:
@@ -408,14 +379,9 @@ class SettingsTab(QWidget):
         box = QGroupBox(T("gif_group"))
         form = QFormLayout(box)
 
-        # Which keyed catalogue the key unlocks.
         self.gif_provider_combo = QComboBox()
         for name in gif_service.GIF_KEYED_PROVIDERS:
             self.gif_provider_combo.addItem(name.upper(), name)
-        # Show the catalogue that actually owns the saved key.  An unset field
-        # is not "Giphy": a key saved before this selector existed belongs to
-        # KLIPY, and claiming Giphy here would misdescribe a key that the user
-        # then cannot understand being rejected.
         current_provider = str(getattr(account, "gif_provider", "") or "").strip().lower()
         if current_provider not in gif_service.GIF_KEYED_PROVIDERS:
             if str(getattr(account, "gif_api_key", "") or "").strip():
@@ -429,7 +395,6 @@ class SettingsTab(QWidget):
         self.gif_key = QLineEdit(str(getattr(account, "gif_api_key", "") or ""))
         self.gif_key.setPlaceholderText(T("gif_key_placeholder"))
         self.gif_key.setEchoMode(QLineEdit.EchoMode.Password)
-        # Applied on focus-out, so the key can be tried without hunting for Save.
         self.gif_key.focusOutEvent = self._wrap_focus_out(
             self.gif_key.focusOutEvent, self._on_gif_key_changed
         )
@@ -498,10 +463,6 @@ class SettingsTab(QWidget):
         if key == str(getattr(self.account, "gif_api_key", "") or ""):
             return
         provider = str(self.gif_provider_combo.currentData() or "")
-        # The key belongs to the catalogue shown in the combo.  Storing only
-        # the key left gif_provider empty, and an unlabelled key is read as the
-        # legacy Klipy one — a Giphy key would then be sent to Klipy and
-        # rejected with an opaque error.
         self.account.gif_provider = provider
         self.account.gif_api_key = key
         gif_service.apply_account_key(self.account)
@@ -511,8 +472,6 @@ class SettingsTab(QWidget):
                 self.account, self.password, gif_api_key=key, gif_provider=provider
             )
         except Exception as exc:  # noqa: BLE001 - the field still applies live
-            # Logged rather than shown: this is reachable from a focus-out, and
-            # a modal dialog on a headless run blocks forever.
             logger.warning("could not persist the GIF key: %s", exc)
 
     @staticmethod
@@ -593,7 +552,6 @@ class SettingsTab(QWidget):
             ),
         )
         if not self._cameras_ready:
-            # The picker still holds the "still probing" row; only its text changes.
             self.unsaved.fill(self.device_camera, lambda: camera_probing_combo(self.device_camera))
             return
         self.unsaved.fill(
@@ -620,8 +578,6 @@ class SettingsTab(QWidget):
                 DEFAULT_CALL_SOUND, CALL_LIMIT_SECONDS,
             ),
         ):
-            # A picker only offers sounds that fit its slot: the call tone is
-            # nine seconds long and must not be selectable as a notification.
             names = [
                 name for name in all_names
                 if name == default or validate_sound(SOUNDS_DIR / name, limit)[0]
@@ -728,9 +684,6 @@ class SettingsTab(QWidget):
         font = self._chosen_interface_font()
         icon_token = str(self.app_icon.currentData() or "") or DEFAULT_ICON_TOKEN
         previous_lang = str(getattr(self.account, "lang", "") or "")
-        # A plain save must not repolish the whole window: the stylesheet is
-        # only reapplied when the theme or the font really changed, which also
-        # keeps the common path away from Qt's style reapplication.
         restyle = (
             normalize_theme(theme) != self._applied_theme
             or font != self._applied_font
@@ -771,15 +724,12 @@ class SettingsTab(QWidget):
                 **extra_theme,
             )
             self.unsaved.set_saved()
-            # The key may have been typed and never focused out of.
             from finet.services import gif_service
 
             gif_service.apply_account_key(self.account)
             self._refresh_gif_provider()
             set_lang(self.account.lang)
-            # Retranslating every tab rebuilds their widgets; doing that on a
-            # save that did not touch the language was both wasted work and the
-            # place the native crash showed up.
+            # Retranslating every tab rebuilds their widgets; doing that on a save that did not touch the language was bo...
             if self.on_language_changed and self.account.lang != previous_lang:
                 self.on_language_changed()
             app = QApplication.instance()
@@ -791,8 +741,6 @@ class SettingsTab(QWidget):
             self._applied_font = str(getattr(self.account, "interface_font", "") or "")
             QMessageBox.information(self, T("save"), T("ok"))
             if restyle:
-                # Run after the dialog is gone: repolishing widgets from inside
-                # the button slot crashed natively on Windows.
                 QTimer.singleShot(0, self._apply_look)
             return True
         except Exception as e:
@@ -925,9 +873,6 @@ class ProfileSettingsTab(QWidget):
 
         self.btn_save = QPushButton(T("save"))
         self.btn_save.clicked.connect(self._save)
-        # Same reminder as the general settings: these fields only reach other
-        # people once Save is pressed, and the previews make it look as if they
-        # already had.
         self.unsaved = UnsavedBar(self._save)
 
         self._layout.addRow(self.banner_widget)
@@ -1080,8 +1025,6 @@ class ProfileSettingsTab(QWidget):
             QMessageBox.critical(self, T("msg_err"), str(exc))
             return False
         self.unsaved.set_saved()
-        # Before the confirmation modal: the edit reaches other people while
-        # the user reads it, not after they dismiss the dialog.
         if self.on_profile_saved:
             self.on_profile_saved()
         QMessageBox.information(self, T("save"), T("ok"))
@@ -1182,9 +1125,6 @@ class MainHub(QWidget):
         self.password = password
         self._last_net_error = ""
         self._last_net_error_at = 0.0
-        #: Set once the unsaved prompt has been answered and shutdown began.
-        #: A second close request must not ask again, and must not destroy a
-        #: network thread that is still winding down.
         self._closing = False
         self.setWindowTitle(f"Fi.Net — {account.name}")
         self.resize(1100, 700)
@@ -1193,9 +1133,6 @@ class MainHub(QWidget):
         layout.setContentsMargins(14, 12, 14, 14)
         layout.setSpacing(12)
 
-        # App bar: the profile on the left, the link state as a pill and the
-        # About action on the right.  The frame gives it its own surface and a
-        # hairline under it, the way the modern sheets draw a top bar.
         self.app_bar = QFrame()
         self.app_bar.setObjectName("HubAppBar")
         head = QHBoxLayout(self.app_bar)
@@ -1228,16 +1165,12 @@ class MainHub(QWidget):
         self.tabs.currentChanged.connect(self._on_tab_changed)
         layout.addWidget(self.tabs, 1)
 
-        # Network
         try:
             private_material = unlock_peer_private(account, password)
         except Exception as exc:  # noqa: BLE001 - a broken key is not a silent mode
             logger.exception("could not unlock the account identity key")
             raise RuntimeError(T("identity_unlock_failed")) from exc
         if not private_material:
-            # Starting without it would leave the node unable to sign its
-            # hello, unable to read sealed room secrets and refused by every
-            # peer — a broken session that looks like a network outage.
             raise RuntimeError(T("identity_unlock_failed"))
         self.network = NetworkThread(account, identity_secret=private_material)
         self.network.status_changed.connect(self._on_status)
@@ -1247,17 +1180,14 @@ class MainHub(QWidget):
         self.network.error.connect(self._on_network_error)
         self.network.ready.connect(self._on_ready)
         self.network.nid_lookup.connect(self._on_nid_lookup)
-        # If shutdown ran out of patience, the window waits hidden-free and
-        # closes itself the moment the thread really stops.
         self.network.finished.connect(self._on_network_finished)
 
-        # Services (submit bound after thread starts; use network.submit)
         set_custom_ice_servers(
             getattr(account, "turn_servers", []) or [],
             getattr(account, "own_server", "") or "",
         )
         self.t2t_svc = T2TService(
-            account, self.network.submit, None,  # db set on ready
+            account, self.network.submit, None,
             private_material=private_material,
             sign_pin_lookup=self._transport_sign_pin,
         )
@@ -1269,8 +1199,6 @@ class MainHub(QWidget):
             current_public_ip=self._current_public_ip,
         )
         self.board_svc = BoardService(account, self.network.submit, self.server_svc)
-        # Fields reuse the room engine; the service only decides who holds the
-        # room right now (the elected caretaker) and keeps the record current.
         self.field_svc = FieldService(
             account,
             self.network,
@@ -1287,11 +1215,7 @@ class MainHub(QWidget):
         self.fields_view = FieldsView(
             account, self.network, self.field_svc, self.servers_view
         )
-        # Fi.Drop needs no service object: the network thread owns the transfer
-        # engine and the view only speaks to it through the drop signals.
         self.drop_view = DropView(account, self.network)
-        # Rooms saved by a previous run reappear with their transcripts; the
-        # view connects to that itself, so the hub does not route it.
         self.connections_view = ConnectionsView(
             account, password, self.network, on_open_chat=self._open_t2t_chat
         )
@@ -1322,8 +1246,6 @@ class MainHub(QWidget):
         self.network.network_status.connect(self._on_network_status)
         self.network.device_revoked_self.connect(self._on_self_device_revoked)
         self.network.device_sync.connect(self.t2t_view.on_device_sync)
-        # A dropped peer link has to reach the rooms that peer hosted, or a
-        # member sits in a window that will never receive anything again.
         self.network.peer_lost.connect(self._on_peer_lost)
 
         self.tabs.addTab(self.t2t_view, T("tab_t2t"))
@@ -1334,14 +1256,9 @@ class MainHub(QWidget):
         self.tabs.addTab(self.network_tab, T("tab_network"))
         self.tabs.addTab(self.settings, T("tab_settings"))
         self.tabs.addTab(self.profile_settings, T("tab_profile_settings"))
-        # Fi.Connections is opt-in: the tab exists in memory so its networks
-        # survive a hide/show cycle, but it only joins the tab bar when enabled.
         self._sync_connections_tab()
 
         self.network.start()
-        # A message the user is not looking at has to reach them anyway: the
-        # tray is the only surface that exists when the window is hidden and
-        # when a room has no window open at all.
         self._tray = self._make_tray()
         self.settings.icon_changed.connect(self._refresh_app_icon)
         self.settings.look_changed.connect(self._apply_tab_icons)
@@ -1376,7 +1293,6 @@ class MainHub(QWidget):
             icon = QIcon.fromTheme("network-server", QIcon())
         tray = QSystemTrayIcon(icon, self)
         tray.setToolTip(f"Fi.Net — {self.account.name}")
-        # QMenu wants a QWidget parent and a QSystemTrayIcon is only a QObject.
         menu = QMenu(self)
         self._tray_status_action = menu.addAction(
             T("tray_status", name=self.account.name, state=T("connecting"))
@@ -1407,8 +1323,6 @@ class MainHub(QWidget):
         self._tray_notify_action = act_notify
         menu.addSeparator()
         act_quit = menu.addAction(T("tray_quit"), self._quit_from_tray)
-        # The menu is built once, at sign-in, so without this its entries keep
-        # whichever language was active then.
         self._tray_menu = menu
         self._tray_actions = (
             (act_open, "tray_open"),
@@ -1565,8 +1479,6 @@ class MainHub(QWidget):
         if not notification_allowed(getattr(self, "account", None), source):
             return
         src = str(source or "t2t").strip().lower()
-        # T2T and calls already play their cue inside T2TView; rooms rely on
-        # the hub so their toggle controls both audio and tray banners.
         if src in ("servers", "fields"):
             try:
                 name = str(getattr(self.account, "notify_sound", "") or "")
@@ -1630,8 +1542,6 @@ class MainHub(QWidget):
     def _sync_connections_tab(self) -> None:
         """Add or remove the Fi.Connections tab without losing its state."""
         wanted = bool(getattr(self.account, "connections_tab", False))
-        # The tab can also be enabled from the Network page, so keep the
-        # Settings switch honest and let it turn the tab back off.
         if self.settings.connections_tab.isChecked() != wanted:
             self.settings.connections_tab.blockSignals(True)
             self.settings.connections_tab.setChecked(wanted)
@@ -1762,16 +1672,11 @@ class MainHub(QWidget):
         self.network.submit({"op": "set_bootstrap", "peers": list(peers)})
 
     def _update_transport_mode(self, mode: str, peers: list[str], own_server: str = "") -> None:
-        # Assign the server address first: switching mode starts the link loop,
-        # and an address applied afterwards would dial the previous server once.
         extras = list(getattr(self.account, "active_networks", []) or [])
         if mode == TRANSPORT_SERVER or TRANSPORT_SERVER in extras:
             self.network.submit({"op": "set_own_server", "address": own_server or ""})
         self.network.submit({"op": "set_transport_mode", "mode": mode, "peers": list(peers)})
         if mode == TRANSPORT_CONNECTIONS:
-            # The settings page already persisted ``connections_tab=True``, so
-            # the flag cannot be used as "did this change": sync unconditionally
-            # or the tab only appears after a restart.
             self.account.connections_tab = True
             self._sync_connections_tab()
 
@@ -1788,18 +1693,13 @@ class MainHub(QWidget):
             "multi": bool(multi),
         })
         if TRANSPORT_SERVER in networks:
-            # The address may have been saved while the network was inactive.
             self.network.submit({
                 "op": "set_own_server",
                 "address": str(getattr(self.account, "own_server", "") or ""),
             })
         if TRANSPORT_CONNECTIONS in networks:
-            # Adding Fi.Connections as a network is the same request as choosing
-            # it as the method: the tab has to appear immediately.
             self.account.connections_tab = True
             self._sync_connections_tab()
-        # The tab titles and the per-room network badges are drawn from the
-        # account, so they have to be redrawn when the scope changes.
         for view in (self.bay_view, self.servers_view):
             refresh = getattr(view, "refresh_network_label", None)
             if refresh:
@@ -1929,9 +1829,6 @@ class MainHub(QWidget):
             logger.exception("on_peer handler failed")
 
     def _on_packet(self, peer_id: str, packet: dict) -> None:
-        # PyQt6 aborts the process when a slot raises, so every handler
-        # reached from a network packet is isolated here: one malformed
-        # packet must never take the whole client down.
         try:
             self.t2t_view.on_packet(peer_id, packet)
         except Exception:
@@ -1953,10 +1850,6 @@ class MainHub(QWidget):
             self.close()
 
     def closeEvent(self, event) -> None:
-        # Settings that only apply on Save would otherwise vanish with the
-        # window that holds them.  Cancel must leave the hub running, so this
-        # check comes before anything is flushed or stopped.  Once the prompt
-        # was answered, a second close request must not ask again.
         if not self._closing:
             if (
                 event.spontaneous()
@@ -1983,8 +1876,6 @@ class MainHub(QWidget):
                 event.ignore()
                 return
             self._closing = True
-            # A queued draft command cannot survive the thread stop, and a tray
-            # icon outlives the window if we do not hide it here.
             try:
                 self.t2t_view.flush_draft()
             except Exception:
@@ -2001,10 +1892,6 @@ class MainHub(QWidget):
             if getattr(self, "_tray", None) is not None:
                 self._tray.hide()
             self.network.stop_network()
-        # Destroying a running QThread aborts the process.  If the node is
-        # still closing a socket or a relay, keep the window alive and let the
-        # ``finished`` signal call us back; QThread.wait() is not allowed to
-        # block the GUI forever.
         if self.network.isRunning() and not self.network.wait(3000):
             logger.info("network thread is still stopping; waiting for it")
             event.ignore()

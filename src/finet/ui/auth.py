@@ -35,7 +35,7 @@ from finet.ui.themes import (
 
 
 class AuthUI(QWidget):
-    authenticated = pyqtSignal(object, str)  # Account, password
+    authenticated = pyqtSignal(object, str)
 
     def __init__(self):
         super().__init__()
@@ -60,7 +60,6 @@ class AuthUI(QWidget):
         self.tabs = QTabWidget()
         self.tabs.setDocumentMode(True)
 
-        # Login
         login_tab = QWidget()
         l_layout = QVBoxLayout(login_tab)
         self.btn_select = QPushButton(T("login_btn"))
@@ -76,8 +75,6 @@ class AuthUI(QWidget):
         l_layout.addWidget(self.log_pw)
         l_layout.addWidget(self.btn_log)
 
-        # Account license: the copy/paste channel that moves an account to a
-        # new device (or refreshes this one) without a server.
         self.license_title = QLabel(T("license_title"))
         self.license_title.setStyleSheet("font-weight: bold; margin-top: 6px;")
         self.license_note = QLabel(T("license_note"))
@@ -104,7 +101,6 @@ class AuthUI(QWidget):
         l_layout.addWidget(license_buttons)
         l_layout.addStretch()
 
-        # Register
         reg_tab = QWidget()
         r_layout = QVBoxLayout(reg_tab)
         self.lang_cb = QComboBox()
@@ -120,8 +116,6 @@ class AuthUI(QWidget):
         self.reg_n_font = QComboBox()
         self.reg_n_font.addItems(AVAILABLE_FONTS)
         self.reg_n_font.setCurrentText("Verdana")
-        # Pronouns are part of the identity: they are chosen once here and the
-        # account file refuses to change the field afterwards.
         self.reg_gender = QComboBox()
         for value in GENDERS:
             self.reg_gender.addItem(gender_text(value), value)
@@ -130,8 +124,6 @@ class AuthUI(QWidget):
         self.btn_color.setStyleSheet(
             f"color: white; background-color: {self.chosen_color}; font-weight: bold;"
         )
-        # The HEX code is part of the account identity: show it at registration
-        # so the exact nickname colour can be copied and reused elsewhere.
         self.color_hex = QLabel(f"HEX: {self.chosen_color.upper()}")
         self.color_hex.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.btn_reg = QPushButton(T("reg"))

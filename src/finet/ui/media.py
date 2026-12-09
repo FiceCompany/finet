@@ -33,7 +33,7 @@ from finet.core.config import TEMP_DIR
 from finet.storage.files import safe_token
 from finet.ui.i18n import T
 
-try:  # Qt Multimedia is part of PyQt6, but never let it break the app.
+try:
     from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer
     from PyQt6.QtMultimediaWidgets import QVideoWidget
 
@@ -54,17 +54,12 @@ except ImportError:  # pragma: no cover
 
 logger = logging.getLogger("finet.media")
 
-#: Containers accepted by the "Video" button.
 VIDEO_SUFFIXES = (".mp4", ".mov", ".avi", ".mkv", ".webm")
 
-#: ``QFileDialog`` filter string.
 VIDEO_DIALOG_FILTER = "Video (*.mp4 *.mov *.avi *.mkv *.webm);;All files (*)"
 
-#: Longest edge of the generated thumbnail, in pixels.
 _POSTER_WIDTH = 480
 
-#: A poster is never narrower than this.  Tiny source videos would otherwise
-#: produce a thumbnail whose play badge covers the whole frame.
 _MIN_POSTER_WIDTH = 240
 
 
@@ -117,7 +112,6 @@ def _qimage_from_rgb(array) -> Optional[QImage]:
         if height <= 0 or width <= 0:
             return None
         raw = np.ascontiguousarray(array).tobytes()
-        # QImage does not take ownership of the buffer, so copy immediately.
         image = QImage(raw, width, height, 3 * width, QImage.Format.Format_RGB888)
         return image.copy()
     except Exception as exc:  # noqa: BLE001
@@ -147,7 +141,6 @@ def _draw_play_badge(image: QImage) -> None:
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         width, height = image.width(), image.height()
         centre_x, centre_y = width / 2.0, height / 2.0
-        # Proportional to the frame, but never a speck and never a billboard.
         radius = max(14.0, min(64.0, min(width, height) * 0.17))
 
         painter.setPen(Qt.PenStyle.NoPen)
@@ -332,7 +325,6 @@ class VideoPlayerDialog(QDialog):
 
         self.audio.setVolume(1.0)
 
-        # Keyboard control, like any self-respecting player.
         QShortcut(QKeySequence(Qt.Key.Key_Space), self, activated=self._toggle_play)
         QShortcut(QKeySequence(Qt.Key.Key_Left), self, activated=lambda: self._nudge(-5000))
         QShortcut(QKeySequence(Qt.Key.Key_Right), self, activated=lambda: self._nudge(5000))
@@ -349,8 +341,6 @@ class VideoPlayerDialog(QDialog):
             try:
                 candidate = Path(str(path))
                 if candidate.is_file():
-                    # Play in place.  It is *not* stored in ``_temp_path``: the
-                    # teardown deletes that, and it is the user's own file.
                     source = candidate
             except Exception:  # noqa: BLE001 - fall back to the bytes below
                 source = None
@@ -474,7 +464,6 @@ class VideoPlayerDialog(QDialog):
             pass
         path, self._temp_path = self._temp_path, None
         if path is not None:
-            # Give the backend a moment to release the file handle.
             QTimer.singleShot(0, lambda: _unlink_quietly(path))
         super().closeEvent(a0)
 

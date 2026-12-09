@@ -14,20 +14,14 @@ When the release line moves, edit ``VERSION`` here and in ``pyproject.toml`` —
 """
 from __future__ import annotations
 
-#: Human-facing release number of this working tree.
 VERSION = "1.4.0"
 
-#: Module number used across the folders, builds and product names.
 MODULE = "M3"
 
-#: Product name exactly as it appears in the window title, the manifest and the
-#: installer metadata.
 PRODUCT = f"Fi.Net Kennet ({MODULE}) {VERSION}"
 
-#: Full application name for the About box and the task bar.
 APP_NAME = "Fi.Net"
 
-#: Numeric version for Windows file/product metadata (``a.b.c.d``).
 VERSION_TUPLE = tuple(int(part) for part in VERSION.split(".")) + (0,)
 
 

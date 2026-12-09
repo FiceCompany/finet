@@ -26,20 +26,10 @@ from typing import Any, Dict, Iterable, List, Optional
 
 from finet.core.transport_crypto import sign_bytes, verify_bytes
 
-#: DHT key layout.  Every record under this prefix is gossiped; the head record
-#: is ``/finet/field/<id>`` and a member's heartbeat is ``/finet/field/<id>/m/<nid>``.
 FIELD_PREFIX = "/finet/field/"
-#: A member that has not refreshed its heartbeat inside this window is offline.
 FIELD_ONLINE_TTL = 90.0
-#: A member (or a field with no online member) is forgotten after this.  The
-#: head record survives much longer than a heartbeat because a field is meant
-#: to be findable again after everybody has left for the night.
 FIELD_TTL = 7 * 24 * 3600.0
-#: PBKDF2 work factor for a password field.  High enough to make guessing a
-#: real cost, low enough that joining does not visibly hang.
 FIELD_KEY_ITERATIONS = 120_000
-#: A square avatar is a small picture.  Anything bigger is not a field avatar
-#: but an attachment, and the record has to fit the 32 KB gossip budget.
 MAX_AVATAR_CHARS = 24_000
 _FIELD_SIGN_PREFIX = b"finet.field.v1|"
 _FIELD_ID_PREFIX = b"finet.field.id.v1|"
@@ -146,9 +136,6 @@ def valid_avatar(data: Any) -> str:
 
 
 # ── the signed record ───────────────────────────────────────────────────────
-#: Fields that define the field itself.  They are covered by the creator's
-#: signature, so neither a relay nor a later caretaker can rename the room or
-#: swap its content key.
 CORE_FIELDS = (
     "field_id",
     "name",
@@ -320,8 +307,6 @@ def listing(record: Dict[str, Any], online: int = 0, total: int = 0) -> Dict[str
         "key_check": str(record.get("key_check") or ""),
         "created_ts": float(record.get("created_ts") or 0.0),
         "nonce": str(record.get("nonce") or ""),
-        # The signature travels with the listing so a joiner can check the
-        # record itself instead of trusting whoever relayed it.
         "sig": str(record.get("sig") or ""),
         "network": list(record.get("network") or []),
         "online": int(online),

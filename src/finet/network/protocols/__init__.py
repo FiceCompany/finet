@@ -7,10 +7,6 @@ from typing import Any, Dict, Optional
 from finet.core.config import MAX_PACKET_BYTES
 
 
-#: Largest line a peer may send before it has completed the handshake.  The
-#: hello carries the profile pictures and a DHT dump, so it is generous, but
-#: it is nowhere near MAX_PACKET_BYTES: an unauthenticated socket must not be
-#: able to make us buffer tens of megabytes.
 HELLO_MAX_BYTES = 8 * 1024 * 1024
 
 

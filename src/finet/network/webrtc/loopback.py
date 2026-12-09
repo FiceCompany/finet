@@ -57,9 +57,6 @@ from finet.network.webrtc.session import (
     sd,
 )
 
-#: Names that mark a capture endpoint as "the sound this machine is playing".
-#: WASAPI uses "Loopback"; PulseAudio uses "<sink>.monitor"; the rest are the
-#: Windows "Stereo Mix" family under their various localised names.
 _LOOPBACK_HINTS = (
     "loopback",
     ".monitor",
@@ -86,9 +83,6 @@ def _load_soundcard():
     with _soundcard_lock:
         if _soundcard_ready is False:
             return None
-        # ``soundcard.mediafoundation`` is a Windows-only backend.  Elsewhere
-        # the PortAudio ladder below already finds PulseAudio ``<sink>.monitor``
-        # devices, and macOS simply has no loopback endpoint to offer.
         if sys.platform != "win32":
             _soundcard_ready = False
             return None
@@ -128,7 +122,6 @@ class _NumpyCompat:
         if sep:
             return np.fromstring(data, dtype=dtype, count=count, sep=sep)
         try:
-            # Zero-copy: the WASAPI buffer already supports the protocol.
             return np.frombuffer(data, dtype=dtype, count=count)
         except (TypeError, ValueError):
             return np.frombuffer(bytes(data), dtype=dtype, count=count)
@@ -151,7 +144,7 @@ def _install_propvariant_fix(mediafoundation) -> None:
     ole32 = mediafoundation._ole32
 
     class _PropVariant:
-        _SIZE = 24  # sizeof(PROPVARIANT) on x86 and x64 alike
+        _SIZE = 24
 
         def __init__(self):
             self.ptr = ffi.cast("PROPVARIANT *", ole32.CoTaskMemAlloc(self._SIZE))
@@ -197,9 +190,6 @@ def _open_soundcard(samplerate: int, channels: int):
         logger.info("No default output device: %s", exc)
         return None
     try:
-        # Resolving *by the default speaker's name* is what makes this capture
-        # the sound the user actually hears.  Picking any loopback would just
-        # as happily record a different, silent endpoint.
         microphone = soundcard.get_microphone(id=str(speaker.name), include_loopback=True)
     except Exception as exc:
         logger.info("No loopback endpoint for %s: %s", speaker, exc)
@@ -361,26 +351,15 @@ def _soundcard_loopback_microphone(soundcard):
     return None
 
 
-#: Name of the one thread allowed to touch WASAPI at all: enumeration, opening
-#: a recorder and reading frames.  Everything below exists because COM objects
-#: are apartment-affine — see :func:`_status_worker`.
 _STATUS_THREAD_NAME = "finet-audio-status"
-#: How long a caller waits for an enumeration before giving up.  The probe runs
-#: behind a picker that already says "checking devices", so a wedged driver
-#: costs a note there, not a frozen client.
 _STATUS_TIMEOUT = 4.0
-#: Opening a device costs a driver round-trip; a read costs one audio period.
 _OPEN_TIMEOUT = 6.0
 _READ_TIMEOUT = 3.0
-#: Reads jump the queue: a probe that enumerates for 200 ms must not add that
-#: 200 ms to every frame, or the call turns into a stutter.
 _PRIORITY = {"read": 0, "close": 1, "open": 2}
 _status_jobs: "queue.PriorityQueue" = queue.PriorityQueue()
 _job_seq = itertools.count()
 _status_thread: Optional[threading.Thread] = None
 _status_thread_lock = threading.Lock()
-#: The recorder the worker currently owns, and its token, so a proxy that is
-#: superseded cannot close its replacement.
 _current_reader = None
 _current_token = 0
 
@@ -421,18 +400,6 @@ def _probe_status() -> Dict[str, Any]:
 
 
 def _status_worker() -> None:
-    # soundcard initialises COM in the apartment of whichever thread imports
-    # it, and its module-level ``_com`` is shared from then on.  A fresh probe
-    # thread per picker therefore created WASAPI objects in an apartment that
-    # died with that thread; the leftovers were released later on the GUI
-    # thread, which is a native access violation no Python handler can see
-    # (the "screen demonstration kills the whole client" report).  One worker
-    # lives for the process, so every enumeration stays in one live apartment.
-    #
-    # The same rule then applies to the *device*: opening a recorder on the Qt
-    # thread and reading it from the pump thread is the same violation with a
-    # longer fuse.  So this thread owns the recorder too, and reads arrive here
-    # as jobs.  Python never sees the fault that used to follow.
     global _current_reader, _current_token
     if "soundcard" in sys.modules:
         _co_initialize()
@@ -675,8 +642,6 @@ class SystemAudioTrack(MediaStreamTrack):  # type: ignore[misc]
     def _push(self, data) -> None:
         if self._queue is None:
             return
-        # A backlog of audio is worse than a gap: it turns into permanent
-        # latency.  Dropping the oldest frame keeps playback near live.
         if self._queue.full():
             try:
                 self._queue.get_nowait()
@@ -698,7 +663,6 @@ class SystemAudioTrack(MediaStreamTrack):  # type: ignore[misc]
             raise MediaStreamError
         if self.muted:
             data = np.zeros_like(data)
-        # PyAV wants packed s16 audio as shape (1, samples * channels).
         pcm = np.clip(data, -1.0, 1.0)
         pcm = (pcm * 32767.0).astype(np.int16)
         if pcm.ndim == 1:

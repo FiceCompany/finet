@@ -29,9 +29,6 @@ EXPORT_VERSION = 1
 FIJSON_FORMAT = "finet.fijson"
 FIJSON_VERSION = 1
 
-#: Export KDF cost.  The file is written once and opened rarely, so 2^14 is
-#: enough to make a stolen file expensive without making the save button feel
-#: broken on a laptop.
 FIJSON_N = 1 << 14
 FIJSON_R = 8
 FIJSON_P = 1

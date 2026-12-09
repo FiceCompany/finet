@@ -19,7 +19,6 @@ from PyQt6.QtCore import QRectF, QSize, Qt
 from PyQt6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPixmap, QIcon
 from PyQt6.QtWidgets import QLabel, QListWidget
 
-#: Discord's charcoal stack, deepest column first.
 DS_COLUMN = "#1e1f22"
 DS_SIDEBAR = "#2b2d31"
 DS_ROW = "#313338"
@@ -28,12 +27,10 @@ DS_SELECTED = "#404249"
 DS_TEXT = "#dbdee1"
 DS_MUTED = "#949ba4"
 DS_FAINT = "#80848e"
-#: Fi.Net's signal, used for the selected pill and unread badges.
 DS_ACCENT = "#22d3ee"
 DS_GREEN = "#23a55a"
 DS_RED = "#f23f43"
 
-#: Scoped to ``QListWidget#dsList`` so it never leaks into other lists.
 DS_LIST_QSS = f"""
 QListWidget#dsList {{
     background: {DS_SIDEBAR};
@@ -167,11 +164,6 @@ def ds_avatar(data_b64: str, name: str = "", size: int = 32, circle: bool = True
 
 
 # ── frosted variant for Modern-like ──────────────────────────────────────────
-#: The same layout, painted as translucent glass.  It exists because the light
-#: behind the shell can only be seen through a surface that lets it through, and
-#: a 40-pixel-wide margin is not enough to read as glass: the contact list and
-#: the transcript *are* the window.  The classic themes keep the opaque sheet —
-#: they were chosen for their colours, and washing them out is not an upgrade.
 FROSTED_LIST_QSS = """
 QListWidget#dsList {
     background: rgba(255, 255, 255, 0.025);
@@ -231,7 +223,7 @@ def style_list(widget) -> None:
     try:
         widget.setProperty("dsGlassList", True)
         widget.setStyleSheet(list_qss())
-    except RuntimeError:  # the widget is already gone
+    except RuntimeError:
         pass
 
 

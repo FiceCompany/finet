@@ -182,7 +182,6 @@ class CustomGameDialog(QDialog):
             QMessageBox.warning(self, T("msg_err"), T(f"game_err_{error}"))
             return
         self._name = name
-        # A name that turned out to be a catalogue title never carries a banner.
         if not custom:
             self._banner = ""
         self.accept()
@@ -210,8 +209,7 @@ class FavoriteGamesEditor(QWidget):
         self.list.setFixedHeight(200)
         layout.addWidget(self.list)
 
-        # Plain search box + list instead of an editable combo with a completer:
-        # no popup windows, so nothing can crash while the user types.
+        # Plain search box + list instead of an editable combo with a completer: no popup windows, so nothing can cra...
         self.search = QLineEdit()
         self.search.setPlaceholderText(T("game_pick_placeholder"))
         self.search.textChanged.connect(self._filter_catalog)
@@ -280,8 +278,6 @@ class FavoriteGamesEditor(QWidget):
         for i in range(self.catalog.count()):
             item = self.catalog.item(i)
             item.setHidden(bool(needle) and needle not in item.text().casefold())
-        # Typing must not leave the selection on a now-hidden row: the user sees
-        # matches on screen and pressing Add used to answer "not in catalogue".
         current = self.catalog.currentItem()
         if current is None or current.isHidden():
             first = self._first_visible()
@@ -291,9 +287,6 @@ class FavoriteGamesEditor(QWidget):
     def _add_from_catalog(self) -> None:
         item = self.catalog.currentItem()
         if item is None or item.isHidden():
-            # A search with results but no selection still means "the first
-            # match": the button is pressed right after typing, and asking the
-            # user to click the row first is needless friction.
             item = self._first_visible() if self.search.text().strip() else None
         if item is None:
             QMessageBox.information(self, T("favorite_games"), T("game_not_in_catalog"))

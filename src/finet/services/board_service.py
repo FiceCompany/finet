@@ -23,7 +23,6 @@ class BoardService:
         return bool(self.account.snpid) and self.account.snpid in moderators
 
     def create_board(self, server_id: str, title: str) -> Dict[str, Any]:
-        # Check if boards are enabled in server config
         srv = self.servers.active.get(server_id)
         if srv is None:
             raise PermissionError("You are not connected to this server")
@@ -31,10 +30,6 @@ class BoardService:
         if not config.get("boards_enabled", True):
             raise PermissionError("Boards are disabled by server administrator")
 
-        # "Admin only" means host OR moderator. When it is off, any member may
-        # create boards. Previously this only honored is_host, so moderators and
-        # (when the flag was off) the propagation path were inconsistent with the
-        # host-side authority in node.py.
         if config.get("boards_admin_only", False) and not self._is_staff(srv):
             raise PermissionError("Only administrators can create boards on this server")
 
@@ -52,7 +47,6 @@ class BoardService:
             "board_create",
             {"server_id": server_id, "board": board},
         )
-        # piggyback on server protocol for room fanout
         from finet.network.protocols import server as srv_proto
 
         sp = srv_proto.make_server_packet(
@@ -103,7 +97,6 @@ class BoardService:
         sub = payload.get("sub")
         sid = payload.get("server_id")
         if not sid or sid not in self.servers.active:
-            # still accept create for current
             pass
         if sub == "create":
             board = payload.get("board") or {}
@@ -114,8 +107,6 @@ class BoardService:
             op = payload.get("op") or {}
             bid = payload.get("board_id") or op.get("board_id")
             if op.get("tool") == "cursor":
-                # Presence is transient and must not be written into a board
-                # snapshot, otherwise a new viewer sees stale cursor marks.
                 return {"kind": "board_op", "op": op}
             if sid and sid in self.servers.active and bid:
                 board = self.servers.active[sid].setdefault("boards", {}).setdefault(

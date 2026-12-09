@@ -24,13 +24,8 @@ from finet.storage.db import (
 
 logger = logging.getLogger("finet.network_thread")
 
-#: How often the live network snapshot is pushed to the UI.  Fast enough that
-#: the Fi.Net presence counters visibly move while discovery is happening,
-#: slow enough that the Qt event queue stays quiet.
 STATUS_INTERVAL = 0.5
 
-#: Status ticks between LAN peer polls (~2 s).  The push path already reports
-#: new nodes; this only backfills ones the UI missed.
 LAN_POLL_TICKS = 4
 
 
@@ -38,72 +33,33 @@ class NetworkThread(QThread):
     status_changed = pyqtSignal(str)
     peer_found = pyqtSignal(dict)
     peer_lost = pyqtSignal(str)
-    packet_received = pyqtSignal(str, dict)  # peer_id, packet
+    packet_received = pyqtSignal(str, dict)
     bayevery_message = pyqtSignal(dict)
     error = pyqtSignal(str)
     ready = pyqtSignal()
-    nid_lookup = pyqtSignal(str, object)  # nid, record or None
-    connections_changed = pyqtSignal(dict)  # {"networks": [...], "active": str}
-    public_servers_changed = pyqtSignal(list)  # same-bootstrap public servers
-    #: The Fields this node can see: every signed record with live member
-    #: counts, its elected caretaker and whether this node has joined it.
+    nid_lookup = pyqtSignal(str, object)
+    connections_changed = pyqtSignal(dict)
+    public_servers_changed = pyqtSignal(list)
     fields_changed = pyqtSignal(list)
-    #: Roles changed for a joined field ("caretaker" or "member"), with the
-    #: endpoint of the machine currently hosting it.
     field_roles_changed = pyqtSignal(dict)
-    #: Live view of how this node reaches the world (transport mode, DHT state,
-    #: bootstrap addresses + user count, NAT mapping).  Emitted periodically so
-    #: the Settings dialog can show connection state without polling.
     network_status = pyqtSignal(dict)
-    #: Live upload progress for a chunked room file, emitted from this thread
-    #: so the Qt signal hops onto the GUI thread instead of the old in-slot
-    #: send loop that froze the window for the whole transfer.
     server_upload_progress = pyqtSignal(dict)
     t2t_file_progress = pyqtSignal(dict)
-    #: A relayed video track for the host to display locally.  Carries the
-    #: server id, the broadcaster's nid, and the track (or None).
     screen_track_ready = pyqtSignal(str, str, object)
-    #: Rooms saved by a previous run, each with its config, its sealed room key
-    #: already decrypted and its stored transcript under "messages".  Emitted
-    #: once, right after the database is open — the reading happens here because
-    #: this thread has no Qt event loop a callback could be posted back to.
     servers_restored = pyqtSignal(list)
-    #: Per-chat state rows (unread count and draft) for every conversation,
-    #: emitted once the database is open so the badges survive a restart.
     chat_states_ready = pyqtSignal(list)
-    #: A single conversation's unread count changed ("chat id", count) — the
-    #: badges follow the live mesh instead of only the start-up snapshot.
     chat_unread_changed = pyqtSignal(str, int)
-    #: Results of a stored-history search: the query it answers, then the
-    #: matching messages.  Bodies are sealed in the database, so answering means
-    #: decrypting rows and this cannot run on the GUI thread.
     history_searched = pyqtSignal(str, list)
-    #: Every stored message of one conversation ("chat id", rows oldest first),
-    #: for the jump to a search hit that the first page does not contain.
     history_loaded = pyqtSignal(str, list)
-    #: The saved contacts, for the chat list.  This thread runs asyncio and no
-    #: Qt event loop, so a coroutine cannot hand work back to the GUI with
-    #: ``QTimer.singleShot`` — that timer would be born in a thread with no loop
-    #: to fire it in.  A signal is the only way across.
     contacts_loaded = pyqtSignal(list)
-    #: One conversation's stored page ("chat id", rows), to fill the pane.
     contact_history = pyqtSignal(str, list)
-    #: The persistent outbox changed: every row with its status, newest first.
     outbox_changed = pyqtSignal(list)
-    #: Messages whose retry time has come ("rows").  The UI owns E2EE sealing,
-    #: so the thread can say *what* to resend but not encrypt it itself.
     outbox_retry = pyqtSignal(list)
-    #: A one-time Fi.Drop invitation was created: code, link, name and expiry.
     drop_shared = pyqtSignal(dict)
-    #: Bytes moved for a drop ("direction" is "send" or "receive").
     drop_progress = pyqtSignal(dict)
-    #: A drop finished; carries the file path (or the text for a text drop).
     drop_done = pyqtSignal(dict)
-    #: A drop failed; "message" is an i18n key the view resolves.
     drop_error = pyqtSignal(dict)
-    #: Current device was revoked remotely by the account owner.
     device_revoked_self = pyqtSignal(str)
-    #: Multi-device sync update received from another online device of this account.
     device_sync = pyqtSignal(dict)
 
     def __init__(self, account: Account, parent=None, identity_secret: bytes | None = None):
@@ -112,11 +68,6 @@ class NetworkThread(QThread):
         self.identity_secret = identity_secret
         self.port = env_port("FINET_PORT", DEFAULT_TCP_PORT)
         self.node: Optional[FinetNode] = None
-        # Each account gets its own database: the old shared ``finet.db`` was
-        # how one account's contacts and transcripts appeared inside another
-        # account's chats.  The identity secret doubles as the at-rest key for
-        # stored room secrets; without it the database still opens, but sealed
-        # values stay unreadable rather than being written in the clear.
         self.db = Database(
             path=account_db_path(account),
             secret=self.identity_secret,
@@ -128,13 +79,8 @@ class NetworkThread(QThread):
         self._status_task: Optional[asyncio.Task] = None
         self._outbox_task: Optional[asyncio.Task] = None
         self._lan_emitted: set[str] = set()
-        #: Fi.Drop runs on this thread's loop; the GUI only sees its signals.
         self.drop: Optional[DropManager] = None
-        #: Last Fi.Connections snapshot signature, so the status loop only
-        #: rebuilds the roster when something actually changed.
         self._connections_sig: Optional[tuple] = None
-        #: Ordering lanes for commands that may wait on the network: key ->
-        #: [lock, commands queued on it].  See ``_spawn``.
         self._lanes: Dict[tuple, list] = {}
 
     def run(self) -> None:
@@ -147,9 +93,6 @@ class NetworkThread(QThread):
             self.error.emit(str(e))
             logger.error(traceback.format_exc())
         finally:
-            # Drop the references before closing: a GUI check like
-            # ``if self.network._loop`` must see the shutdown, not a closed
-            # loop it would hand a coroutine to.
             loop, self._loop = self._loop, None
             self._queue = None
             if loop:
@@ -157,8 +100,6 @@ class NetworkThread(QThread):
 
     async def _main(self) -> None:
         await self.db.open()
-        # Older builds wrote the node's own announcement into the contact list;
-        # drop any such row before it reaches the UI.
         try:
             await self.db.purge_self_contacts()
         except Exception:
@@ -181,19 +122,12 @@ class NetworkThread(QThread):
         )
         self.drop.start()
         await self.node.start()
-        # Windows Firewall silently drops unsolicited inbound traffic: without
-        # these rules the node is unreachable (nobody sees this user), LAN
-        # discovery is deaf (this user sees nobody) and Drop links die at the
-        # phone.  One background pass opens every listener; the elevated call
-        # may wait on a single UAC prompt, so it must never run on this loop.
         from finet.network import fw
 
         def _firewall_ready(ok: bool) -> None:
-            # Runs on the firewall worker; a plain flag assignment is enough.
             self.node.inbound_allowed = bool(ok)
 
         fw.ensure_inbound_async(_firewall_ready)
-        # Rejoin Fi.Connections networks persisted in the encrypted .fdbt account.
         try:
             for saved in list(getattr(self.account, "saved_networks", []) or []):
                 net_id = (saved or {}).get("id")
@@ -204,10 +138,6 @@ class NetworkThread(QThread):
                 self.node.set_active_network(active)
         except Exception:
             logger.debug("saved_networks rejoin failed", exc_info=True)
-        # Rooms are restored before ``ready`` so the UI can rebuild its list in
-        # the same pass that marks the network available.  Their transcripts come
-        # with them: reading the database is this thread's job, and the GUI has
-        # no event loop here that a callback could be posted to.
         try:
             saved_servers = await self.db.list_servers()
             for row in saved_servers:
@@ -223,21 +153,16 @@ class NetworkThread(QThread):
             logger.debug("saved servers restore failed", exc_info=True)
             saved_servers = []
         self.servers_restored.emit(saved_servers)
-        # Unread badges and drafts are per-conversation state the user expects
-        # to survive a restart, so it is delivered in the same start-up pass.
         try:
             self.chat_states_ready.emit(await self.db.list_chat_states())
         except Exception:
             logger.debug("chat state restore failed", exc_info=True)
-        # The queue survives a restart, so the UI is handed the rows right away
-        # instead of waiting for the first change or the first retry attempt.
         await self._outbox_snapshot()
         self._emit_connections()
         self._emit_status()
         self._status_task = asyncio.create_task(self._status_loop())
         self._outbox_task = asyncio.create_task(self._outbox_loop())
         self.ready.emit()
-        # Command pump
         queue = self._queue
         assert queue is not None
         while True:
@@ -278,8 +203,6 @@ class NetworkThread(QThread):
         if packet.get("action") == "bayevery":
             self.bayevery_message.emit(packet.get("payload") or {})
         if packet.get("protocol") == PROTOCOL_DROP:
-            # A drop is a private, sealed stream between two machines; the
-            # rest of the app has no business seeing its chunks.
             if self.drop is not None:
                 self.drop.handle_packet(peer_id, packet)
             return
@@ -432,9 +355,6 @@ class NetworkThread(QThread):
             ticks += 1
             if ticks % LAN_POLL_TICKS == 0:
                 self._emit_lan_peers()
-                # Field listings and caretaker roles move on the same order as
-                # the roster; verifying them every half second would be wasted
-                # work, every two seconds is the pace the user perceives.
                 self._emit_fields_if_changed()
 
     async def _outbox_loop(self) -> None:
@@ -489,13 +409,6 @@ class NetworkThread(QThread):
                 logger.debug("peer_found emit failed", exc_info=True)
 
     # ── non-blocking commands ────────────────────────────────────────────────
-    # The command pump used to await every command in turn, so a single message
-    # to somebody offline — a DHT lookup plus a dial per advertised address —
-    # held up every other command for up to a minute: chat in other rooms,
-    # voice signalling, everything.  Anything that can wait on the network now
-    # runs as its own task.  Commands that share a ``key`` (the same peer, the
-    # same room) still run strictly in submission order, which is what keeps an
-    # offer ahead of its ICE candidates and a join behind its dial.
     def _spawn(self, factory, key: Optional[tuple] = None) -> None:
         async def run() -> None:
             lane = self._enter_lane(key) if key is not None else None
@@ -513,9 +426,6 @@ class NetworkThread(QThread):
                 if key is not None:
                     self._leave_lane(key)
 
-        # Tasks start in creation order and take the lane lock first thing, and
-        # asyncio.Lock hands itself over first-come first-served — so commands
-        # on one key run in the order they were submitted.
         task = asyncio.create_task(run())
         self._transfer_tasks.add(task)
         task.add_done_callback(self._transfer_tasks.discard)
@@ -540,8 +450,6 @@ class NetworkThread(QThread):
         assert node
         if await node.send_to_peer(peer_id, packet):
             return
-        # A room join is submitted right behind the dials that open the link to
-        # the host; give those a moment instead of dropping the join.
         if await self._await_peer(peer_id) and await node.send_to_peer(peer_id, packet):
             return
         logger.debug("send_peer: %s unreachable, dropped %s", peer_id, packet.get("action"))
@@ -565,9 +473,6 @@ class NetworkThread(QThread):
         if outbox:
             outbox_id = str(outbox.get("msg_id") or "")
             try:
-                # Stored before the first attempt, in the same lane as the send:
-                # otherwise the send could finish before the row existed and the
-                # "sent" transition would be lost.
                 await self.db.outbox_enqueue(
                     outbox_id,
                     str(outbox.get("contact_id") or ""),
@@ -586,15 +491,12 @@ class NetworkThread(QThread):
         else:
             sent = await node.send_to_linklocal(target, packet)
         if not sent and packet.get("protocol") == PROTOCOL_T2T:
-            # Last resort: the mesh forwards t2t packets toward ``to_nid``.
             await node.broadcast(packet)
             await node._broadcast_udp_known(packet)
         if not outbox_id:
             return
         try:
             if sent:
-                # A peer connection accepted it, but nobody has confirmed
-                # receipt yet — "sent" is honest about exactly that.
                 await self.db.outbox_set_status(outbox_id, "sent")
             else:
                 await self.db.outbox_mark_attempt(outbox_id, 20.0)
@@ -639,8 +541,6 @@ class NetworkThread(QThread):
         assert node
         rec = node.find_peer_by_nid(nid)
         if rec is None:
-            # Nobody has gossiped this nid: ask the DHT where the person
-            # announces themselves (resolve_nid dials them on the way).
             try:
                 rec = await node.resolve_nid(nid)
             except Exception:
@@ -671,8 +571,6 @@ class NetworkThread(QThread):
     async def _drop_allow_inbound(self, cmd: Dict[str, Any]) -> None:
         if self.drop is None:
             return
-        # ``netsh`` and the UAC prompt block for seconds, so they run off the
-        # event loop that is also carrying the call's signalling.
         await asyncio.to_thread(
             self.drop.allow_web_inbound, str(cmd.get("drop_id") or "")
         )
@@ -696,7 +594,6 @@ class NetworkThread(QThread):
             env = node.gossip.make_envelope(MESH_TOPIC_BAYEVERY, payload, node.peer_id)
             node.gossip.remember(env["msg_id"])
             node._cache_gossip(env)
-            # Shown locally first: the fan-out below may take a while.
             self.bayevery_message.emit(env)
             packet = {"action": "gossip", "protocol": "finet/gossip", "payload": env}
             await node.broadcast(packet)
@@ -857,19 +754,13 @@ class NetworkThread(QThread):
             sid, packet, exclude = cmd["server_id"], cmd["packet"], set(cmd.get("exclude") or [])
             self._spawn(lambda: self.node.relay_server(sid, packet, exclude), key=("room", sid))
         elif op == "ingest_file_chunk":
-            # The host broadcasts its own (large) attachments without an inbound
-            # peer connection, so it passes them through locally instead.
             sid, payload = cmd["server_id"], cmd["payload"]
             self._spawn(lambda: self.node.ingest_file_chunk(sid, payload), key=("room", sid))
         elif op == "server_host":
-            # Record who hosts a room we joined.  Relayed file chunks make us
-            # write a file, so the sender has to be verifiable.
             self.node.remember_server_host(cmd["server_id"], cmd["peer_id"])
         elif op == "server_room_key":
             self.node.remember_server_room_key(cmd["server_id"], cmd.get("room_key", ""))
         elif op == "screen_local_start":
-            # The host publishing its own screen: no WebRTC hop to itself, the
-            # local tracks go straight into the relay.
             sid = cmd["server_id"]
             self._spawn(
                 lambda: self.node.start_local_screen_share(
@@ -890,12 +781,6 @@ class NetworkThread(QThread):
             blocked = list(cmd.get("blocked") or [])
             self._spawn(lambda: self.node.set_screen_blocked(sid, blocked), key=("room", sid))
         elif op == "screen_local_track":
-            # The host watching somebody else's share: it already holds the
-            # relayed track, so it can display it without a second connection.
-            # It must be a *relay subscription*, not the source track itself:
-            # MediaRelay already drives the source for the remote viewers, and a
-            # second direct recv() would steal frames from them (and from the
-            # host's own window).
             try:
                 share = self.node._screen_relay.share_for(cmd["server_id"], cmd.get("owner_nid", ""))
                 track = share.relay.subscribe_video() if share is not None else None
@@ -907,9 +792,6 @@ class NetworkThread(QThread):
             self.node.set_bootstrap(cmd.get("peers") or [])
             self._emit_status()
         elif op == "set_transport_mode":
-            # Assign the addresses first: switching mode restarts the
-            # rendezvous, and the bootstrap group key is a fingerprint of the
-            # address list — applied afterwards it announced the old group.
             peers = cmd.get("peers")
             if peers is not None:
                 self.node.apply_bootstrap_peers(list(peers))
@@ -1046,7 +928,6 @@ class NetworkThread(QThread):
                     key=("sync",),
                 )
         elif op == "delete_contact":
-            # The row, its thread and its unread counter all go together.
             if await self.db.delete_contact(str(cmd.get("contact_id") or "")):
                 self.chat_unread_changed.emit(str(cmd.get("contact_id") or ""), 0)
         elif op == "save_t2t_msg":
@@ -1190,9 +1071,6 @@ class NetworkThread(QThread):
             host_peer = str(cmd.get("host_peer") or "")
 
             async def deliver(cpayload: Dict[str, Any], pkt: Dict[str, Any]) -> None:
-                # No broadcast fallback: room content must only ever reach the
-                # host, and a failed chunk aborts the upload visibly instead of
-                # silently leaving a hole in the file.
                 if not await self.node.send_to_peer(host_peer, pkt):
                     raise ConnectionError("the room host is not reachable")
 

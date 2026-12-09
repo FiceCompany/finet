@@ -30,12 +30,7 @@ from PyQt6.QtGui import (
     QPixmap,
 )
 
-#: Fastest the viewer repaints a decoded frame, ~30 fps.  Anything quicker is
-#: invisible to the eye and only starves the GUI thread; frames arriving faster
-#: are coalesced into the newest one.
 MIN_FRAME_INTERVAL_MS = 33
-#: How often a live preview tile is refreshed.  It is a thumbnail: twice a
-#: second reads as live, and a full-rate tile doubled the GUI's work per frame.
 TILE_FRAME_INTERVAL = 0.5
 from PyQt6.QtWidgets import (
     QCheckBox,
@@ -59,12 +54,9 @@ from finet.ui.i18n import T
 
 logger = logging.getLogger("finet.ui.screen")
 
-#: Offered frame rates.  Screen content is mostly static, so the low end is
-#: usually indistinguishable and costs a fraction of the bandwidth.
 FPS_CHOICES = (5, 12, 20, 30)
 DEFAULT_FPS = 12
 
-#: Preview tile size, in pixels.
 TILE_WIDTH = 148
 TILE_HEIGHT = 84
 
@@ -157,7 +149,6 @@ class ScreenGrabber(QObject):
             return
         if self._running:
             return
-        # Resolved here, on the GUI thread: QScreen may only be read there.
         self._rect = None if self._window else self._monitor_rect()
         self._running = True
         self._thread = threading.Thread(
@@ -170,8 +161,6 @@ class ScreenGrabber(QObject):
         self._running = False
         thread, self._thread = self._thread, None
         if thread is not None and thread is not threading.current_thread():
-            # Kept short: ``PrintWindow`` on one of our own windows waits for
-            # the GUI thread, which is the thread waiting here.
             thread.join(timeout=1.0)
 
     @property
@@ -222,8 +211,6 @@ class ScreenGrabber(QObject):
                 if delay > 0:
                     time.sleep(delay)
                 else:
-                    # Fell behind (a slow PrintWindow): never try to catch up,
-                    # a live share only needs the current picture.
                     deadline = time.monotonic()
         finally:
             grabber.close()
@@ -234,8 +221,6 @@ class ScreenGrabber(QObject):
             if screen_mod.window_minimized(self._window):
                 return None
             bgra = screen_mod.capture_window_bgra(self._window)
-            # Some GPU-composited windows answer PrintWindow with a black
-            # bitmap instead of refusing; the screen blit shows the real thing.
             if bgra is not None and int(bgra[::16, ::16, :3].max()) == 0:
                 bgra = None
             if bgra is None:
@@ -316,18 +301,8 @@ class ScreenGrabber(QObject):
         pointer = image.constBits()
         pointer.setsize(stride * height)
         flat = np.frombuffer(pointer, dtype=np.uint8, count=stride * height)
-        # Rows are padded to a 4-byte boundary, so the stride is not always
-        # width*3 and slicing it off is what stops the picture shearing.
         rgb = flat.reshape(height, stride)[:, : width * 3].reshape(height, width, 3)
-        # Must be an *owning* copy, not a view.  The buffer belongs to ``image``,
-        # which is destroyed when this function returns; handing back a view
-        # means every later read touches freed memory.
-        #
-        # ``ascontiguousarray`` is not enough: when the row stride happens to
-        # equal width*3 the reshape above is already contiguous, so it returns
-        # the very same object.  That made capture crash only for *some* window
-        # widths — an access violation that looks like "screen sharing randomly
-        # stops working" rather than a deterministic bug.
+        # Must be an *owning* copy, not a view.
         return np.array(rgb, dtype=np.uint8, order="C", copy=True)
 
 
@@ -340,19 +315,9 @@ def camera_available() -> bool:
     return True
 
 
-#: Highest cv2 index probed.  A laptop with an IR or depth camera exposes two
-#: devices, and virtual cameras (OBS, phone-as-webcam tools) often claim a high
-#: index, so stopping at 3 hides real hardware.
 MAX_CAMERA_INDEX = 10
-#: MSMF usually needs a couple of reads before the first frame arrives; one
-#: failed read right after open does not mean the camera is broken.
 CAMERA_WARMUP_READS = 4
-#: Whole probe budget.  A driver that opens but never delivers must not keep
-#: the settings picker on "Searching for cameras…" forever.
 CAMERA_PROBE_BUDGET = 8.0
-#: DirectShow indexes tried when Qt cannot say how many cameras exist.  Its
-#: filter graph lists entries Qt does not (duplicate pins of one physical
-#: camera), so probing every index through it invents phantom devices.
 DSHOW_UNKNOWN_LIMIT = 4
 
 
@@ -569,15 +534,7 @@ class CameraGrabber(QObject):
                 except RuntimeError:
                     pass
                 return
-            # Do not call ``cap.set(CAP_PROP_FPS)`` here.  On Windows the MSMF
-            # backend then reconfigures the capture source, and from a worker
-            # thread every following ``read()`` waits ten seconds and fails
-            # (error -2147483638) — the camera looked dead only in Fi.Net,
-            # while opening it on the main thread worked.  The loop below
-            # already paces itself by sleeping the leftover interval.
             interval = 1.0 / max(1, self._fps)
-            # Five silent seconds is a dead device, not a hiccup.  Without
-            # this the preview (and the self-view window) waited forever.
             miss_limit = max(30, self._fps * 5)
             while self._running:
                 started = time.monotonic()
@@ -597,7 +554,6 @@ class CameraGrabber(QObject):
                         break
                     time.sleep(interval)
                     continue
-                # cv2 hands back BGR; the pipeline expects contiguous RGB.
                 rgb = np.ascontiguousarray(frame[:, :, ::-1])
                 width = int(rgb.shape[1])
                 target = self._source.scale_to_width(width)
@@ -607,8 +563,6 @@ class CameraGrabber(QObject):
                 self._source.publish(rgb)
                 self.grabs += 1
                 self.misses = 0
-                # Read blocks to the camera's own cadence; only top up when
-                # the camera runs faster than the share's fps setting.
                 spare = interval - (time.monotonic() - started)
                 if spare > 0:
                     time.sleep(spare)
@@ -623,16 +577,8 @@ class CameraGrabber(QObject):
             self._running = False
 
 
-#: Marker colour.  Red because that is what "circle the thing I mean" looks
-#: like, and because it stays legible over any screenshot.  A display concern,
-#: so it lives here rather than in the relay.
 ANNOTATION_COLOR = "#ff2d2d"
-#: How long a mark stays up before it fades.  Long enough to point something
-#: out and be understood, short enough that a lively session does not end up
-#: with an opaque screen.
 ANNOTATION_TTL_SECONDS = 6.0
-#: A drawer's strokes are capped so one enthusiastic participant cannot bury
-#: the picture (or the painter).
 MAX_STROKES_PER_DRAWER = 60
 
 
@@ -646,12 +592,7 @@ class ScreenOverlay(QWidget):
     every drawer is labelled with their name, like the Boards.
     """
 
-    #: Normalised points of a stroke chunk, whether it has ended, and the
-    #: stroke id.  The id is what keeps a new line from being glued onto the
-    #: previous one: without it every continuation packet looked like more of
-    #: whatever was drawn last.
     stroke_ready = pyqtSignal(list, bool, int)
-    #: Normalised cursor position of the local user, or None when it leaves.
     cursor_moved = pyqtSignal(object)
 
     def __init__(self, parent=None) -> None:
@@ -659,16 +600,12 @@ class ScreenOverlay(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
         self.setMouseTracking(True)
-        #: When False the overlay is purely decorative and clicks pass through.
         self.drawing = False
         self._strokes: Dict[str, List[List[tuple]]] = {}
         self._colors: Dict[str, str] = {}
         self._cursors: Dict[str, tuple] = {}
         self._seen: Dict[str, float] = {}
         self._current: List[tuple] = []
-        #: Per-drawer id of the stroke still being received.  A packet carrying
-        #: a different id starts a new line even though the previous one has
-        #: not timed out yet.
         self._open: Dict[str, int] = {}
         self._sid = 0
         self._sent = False
@@ -719,15 +656,10 @@ class ScreenOverlay(QWidget):
         book = self._strokes.setdefault(nid, [])
         if sid is not None:
             if self._open.get(nid) != sid or not book:
-                # A new stroke id means a new line, even if the old one is still
-                # on screen.  This is the bug where every fresh line started at
-                # the end of the previous one.
                 book.append(points)
                 self._open[nid] = sid
             else:
                 last = book[-1]
-                # Chunks overlap on their boundary point so the own line is
-                # continuous; drop the repeated point instead of doubling it.
                 if last and last[-1] == points[0]:
                     last.extend(points[1:])
                 else:
@@ -735,7 +667,6 @@ class ScreenOverlay(QWidget):
             if payload.get("done"):
                 self._open.pop(nid, None)
         elif payload.get("done") or not book:
-            # Older clients send the whole stroke once, with no id.
             book.append(points)
         else:
             book[-1].extend(points)
@@ -748,7 +679,7 @@ class ScreenOverlay(QWidget):
             fx, fy = float(x), float(y)
         except (TypeError, ValueError):
             return None, None
-        if fx != fx or fy != fy:  # NaN
+        if fx != fx or fy != fy:
             return None, None
         return min(1.0, max(0.0, fx)), min(1.0, max(0.0, fy))
 
@@ -804,7 +735,6 @@ class ScreenOverlay(QWidget):
                     for x, y in points[1:]:
                         path.lineTo(x * width, y * height)
                     painter.drawPath(path)
-            # Cursors last, so a name is never hidden under a stroke.
             font = painter.font()
             font.setBold(True)
             painter.setFont(font)
@@ -836,9 +766,6 @@ class ScreenOverlay(QWidget):
             return
         if self._current:
             self._current.append(self._point_for(event))
-            # Sent as it grows so the others see the line being drawn, not just
-            # the finished shape.  Two points carry the join to the previous
-            # chunk; the receiver drops the repeated boundary point.
             self._sent = True
             self.stroke_ready.emit(list(self._current[-2:]), False, self._sid)
         else:
@@ -849,8 +776,6 @@ class ScreenOverlay(QWidget):
         if not self.drawing or not self._current:
             return
         self._current.append(self._point_for(event))
-        # Only the tail is new when moves already streamed the line.  Sending
-        # the whole stroke again (the old behaviour) drew it twice.
         tail = [self._current[-1]] if self._sent else list(self._current)
         self.stroke_ready.emit(tail, True, self._sid)
         self._current = []
@@ -908,8 +833,6 @@ class DrawBlockDialog(QDialog):
         return [nid for nid, box in self._boxes.items() if box.isChecked()]
 
 
-#: Probing cameras and the loopback endpoint happens off the GUI thread; the
-#: implementation is shared with the voice window and the settings tabs.
 _DeviceProbe = DeviceProbe
 
 
@@ -930,9 +853,6 @@ class ScreenPickerDialog(QDialog):
         default_camera: Optional[int] = None,
     ) -> None:
         super().__init__(parent)
-        # The account's pinned camera, if it has one.  Without this the picker
-        # always opened on index 0, so the device chosen in the voice window or
-        # in Settings was silently ignored by the share.
         self._default_camera = (
             int(default_camera) if isinstance(default_camera, int) and default_camera >= 0 else None
         )
@@ -946,15 +866,11 @@ class ScreenPickerDialog(QDialog):
         layout.addWidget(self.warning)
 
         layout.addWidget(QLabel(T("screen_pick_kind")))
-        # Probed in the background, see _DeviceProbe: a blocking camera probe
-        # here froze the whole client for as long as the webcam driver took.
         self._cameras: List[int] = []
         self._probing = True
         self.kind_box = QComboBox()
         self.kind_box.addItem(T("screen_pick_kind_screen"), "screen")
         self.kind_box.addItem(T("screen_pick_kind_camera"), "camera")
-        # A camera entry with no camera (or no opencv) behind it would just
-        # start a share that publishes nothing.
         self.kind_box.model().item(1).setEnabled(False)
         layout.addWidget(self.kind_box)
 
@@ -962,9 +878,6 @@ class ScreenPickerDialog(QDialog):
         self.sources = QListWidget()
         self.sources.setMinimumHeight(180)
         layout.addWidget(self.sources, 1)
-        # Connected only now: switching kind rebuilds the list, and the very
-        # first addItem would otherwise fire the signal before the widgets
-        # below (fps, audio_note) exist.
         self.kind_box.currentIndexChanged.connect(self._populate_sources)
         self._populate_sources()
 
@@ -1100,8 +1013,7 @@ class ScreenPickerDialog(QDialog):
                 self.audio_note.setText("")
 
     def done(self, result: int) -> None:
-        # The probe thread outlives the dialog otherwise, and a signal emitted
-        # into a destroyed widget is how a modal dialog turns into a crash.
+        # The probe thread outlives the dialog otherwise, and a signal emitted into a destroyed widget is how a modal...
         try:
             self._probe.cancel()
         except Exception:
@@ -1114,8 +1026,6 @@ class ScreenPickerDialog(QDialog):
         if not isinstance(data, dict):
             data = {}
         kind = str(data.get("kind") or "monitor")
-        # Explicit None test: index 0 is a real camera and `or` used to discard
-        # it in favour of whichever device happened to be first.
         chosen = data.get("camera_index")
         if chosen is None:
             chosen = self._default_camera
@@ -1226,8 +1136,6 @@ class ScreenThumbnail(QFrame):
         image = rgb_image(rgb)
         if image is None:
             return
-        # Scaled straight from a view of the frame: only the thumbnail is
-        # allocated, never a full-size copy of the picture.
         thumb = image.scaled(
             self.preview.width(),
             self.preview.height(),
@@ -1255,7 +1163,6 @@ class VideoSurface(QWidget):
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
         self._image: Optional[QImage] = None
-        #: Keeps the numpy array behind ``_image`` alive.
         self._buffer = None
 
     def set_frame(self, rgb) -> bool:
@@ -1305,22 +1212,15 @@ class ScreenViewerWindow(QDialog):
     """
 
     frame_ready = pyqtSignal(object)
-    #: The local user turned the marker on or off.
     draw_toggled = pyqtSignal(bool)
-    #: The broadcaster wants to share a different window or screen.
     repick_requested = pyqtSignal()
-    #: Clear everything this user drew on this stream.
     clear_requested = pyqtSignal()
-    #: The broadcaster changed who may draw: list of blocked Fi.nIDs.
     block_changed = pyqtSignal(list)
-    #: Normalised stroke points + whether it ended + stroke id, and cursor.
     stroke_ready = pyqtSignal(list, bool, int)
     cursor_moved = pyqtSignal(object)
 
     def __init__(self, broadcaster: str, parent=None) -> None:
         super().__init__(parent)
-        # Freed when closed.  A closed viewer used to stay alive, hidden, with
-        # its marker overlay's timer still ticking — one more per watch.
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self.setWindowTitle(T("screen_viewer_title", name=broadcaster or T("member_unknown")))
         self.resize(960, 580)
@@ -1328,8 +1228,6 @@ class ScreenViewerWindow(QDialog):
         self._is_broadcaster = False
         self._pip_mode = False
         self._normal_geometry = None
-        #: The captions are built from this state, so a language switch can redo
-        #: them without asking the room for a fresh snapshot.
         self._broadcaster = str(broadcaster or "")
         self._title_key = "screen_viewer_title"
         self._waiting = True
@@ -1342,15 +1240,10 @@ class ScreenViewerWindow(QDialog):
         self.status = QLabel(T("screen_waiting"))
         self.status.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(self.status)
-        # Live "who is watching" line.  For a viewer it is a curiosity; for the
-        # broadcaster it is the answer to "how many and who" that the host
-        # already tracks and the room state carries for free.
         self.viewers_label = QLabel("")
         self.viewers_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.viewers_label.setStyleSheet("color: palette(mid);")
         layout.addWidget(self.viewers_label)
-        # Marker toggle.  Off by default so a stray click on the picture does
-        # not scrawl on somebody's broadcast.
         self.btn_draw = QPushButton(T("screen_draw"))
         self.btn_draw.setCheckable(True)
         self.btn_draw.setToolTip(T("screen_draw_hint"))
@@ -1361,13 +1254,11 @@ class ScreenViewerWindow(QDialog):
         draw_row = QHBoxLayout()
         draw_row.addWidget(self.btn_draw)
         draw_row.addWidget(self.btn_clear)
-        # Only meaningful in the broadcaster's own window; hidden otherwise.
         self.btn_repick = QPushButton(T("screen_change_source"))
         self.btn_repick.setToolTip(T("screen_change_source_hint"))
         self.btn_repick.setVisible(False)
         self.btn_repick.clicked.connect(self.repick_requested.emit)
         draw_row.addWidget(self.btn_repick)
-        # The broadcaster decides who may mark the stream; viewers never see it.
         self.btn_block = QPushButton(T("screen_block"))
         self.btn_block.setToolTip(T("screen_block_hint"))
         self.btn_block.setVisible(False)
@@ -1382,7 +1273,6 @@ class ScreenViewerWindow(QDialog):
         self.btn_pip.toggled.connect(self.set_pip_mode)
         draw_row.addWidget(self.btn_pip)
         layout.addLayout(draw_row)
-        # Shown only to somebody the broadcaster has forbidden to draw.
         self.blocked_notice = QLabel("")
         self.blocked_notice.setStyleSheet("color:#ffab00;")
         self.blocked_notice.setWordWrap(True)
@@ -1397,10 +1287,6 @@ class ScreenViewerWindow(QDialog):
         self.quality_banner.setWordWrap(True)
         self.quality_banner.setVisible(False)
         layout.addWidget(self.quality_banner)
-        # The picture and the marker live in one stage.  The overlay is resized
-        # to the *letterboxed image*, not to the whole widget: otherwise a mark
-        # would land beside the picture rather than on the thing being pointed
-        # at, which is the only thing annotation is for.
         self.stage = QWidget()
         self.stage.setMinimumSize(320, 180)
         self.stage.setStyleSheet("background: rgba(0,0,0,0.85);")
@@ -1417,12 +1303,6 @@ class ScreenViewerWindow(QDialog):
         self.frames = 0
         self.on_frame_hook: Optional[Callable[[Any], None]] = None
         # ── render coalescing ────────────────────────────────────────────────
-        # Frames are parked in a one-slot mailbox and painted at most once per
-        # interval, so a burst collapses into the newest frame and the display
-        # shows "now" instead of a backlog.  The mailbox sits in front of the
-        # signal as well: a signal is only emitted when the slot was empty, so
-        # a busy GUI thread can never accumulate a queue of pending frames (each
-        # one a full picture in memory) behind it.
         self._mail = None
         self._mail_lock = threading.Lock()
         self._pending = None
@@ -1493,8 +1373,6 @@ class ScreenViewerWindow(QDialog):
         """Fit the picture (and therefore the overlay) inside the stage."""
         width, height = max(1, self.stage.width()), max(1, self.stage.height())
         self.view.setGeometry(0, 0, width, height)
-        # The overlay covers exactly the pixels the picture occupies, so a mark
-        # lands on the thing pointed at rather than beside the picture.
         self.overlay.setGeometry(self.view.image_rect())
         self.overlay.raise_()
 
@@ -1581,8 +1459,6 @@ class ScreenViewerWindow(QDialog):
 
     def set_drawing(self, enabled: bool) -> None:
         self.overlay.drawing = bool(enabled)
-        # While drawing, the overlay must swallow clicks; otherwise it must not
-        # steal them from anything underneath.
         self.overlay.setAttribute(
             Qt.WidgetAttribute.WA_TransparentForMouseEvents, not enabled
         )

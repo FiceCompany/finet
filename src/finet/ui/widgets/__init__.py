@@ -27,14 +27,11 @@ from finet.ui.games import GamesPanel
 from finet.ui.i18n import T, gender_text
 from finet.ui.profile_media import BANNER_HEIGHT, BANNER_WIDTH, decode_pixmap
 
-#: Prefix used by clickable nicknames.  Chat views intercept this scheme and
-#: open the sender's profile card instead of handing it to the URL handler.
 PROFILE_HREF_PREFIX = "finet-profile:"
 
 
 def _css_token(value: str, fallback: str) -> str:
     value = (value or fallback).strip()
-    # Keep user-controlled CSS values simple; text itself is escaped below.
     return value if all(ch.isalnum() or ch in " #_-.,()" for ch in value) else fallback
 
 
@@ -65,8 +62,6 @@ def nick_html(name: str, color: str, font: str, snpid: str = "", *, nid: str = "
     style = f"color:{safe_color}; font-family:{safe_font}; font-weight:bold;"
     if not nid:
         return f'<span style="{style}">{label}</span>'
-    # ``text-decoration:none`` keeps the nickname looking like a nickname; the
-    # hand cursor and the hover underline come from the rich-text anchor.
     return f'<a href="{profile_href(nid)}" style="{style} text-decoration:none;">{label}</a>'
 
 
@@ -205,12 +200,9 @@ class ProfileDialog(QDialog):
         color = display_color(str(profile.get("color") or ""))
         layout = QVBoxLayout(self)
 
-        # Native size, so the 3:1 strip is shown without extra cropping.
         self.banner_widget = BannerWidget(BANNER_HEIGHT)
         self.banner_widget.setFixedWidth(BANNER_WIDTH)
         self.banner_widget.set_banner(str(profile.get("banner") or ""))
-        # Most accounts have no banner; an empty grey strip above every card
-        # would read as a broken picture rather than as "not set".
         self.banner_widget.setVisible(self.banner_widget.has_image())
         layout.addWidget(self.banner_widget)
 
@@ -268,8 +260,6 @@ class ProfileDialog(QDialog):
         form.addRow(T("profile_color"), color_row)
         layout.addLayout(form)
 
-        # «Любимые игры»: the panel slides open inside this same window.  Peers' lists
-        # are re-validated here; the button stays disabled when there are none.
         games = clean_games(profile.get("favorite_games"))
         self.games_btn = QPushButton(T("favorite_games_btn", count=len(games)))
         self.games_btn.setCheckable(True)
@@ -291,7 +281,7 @@ class ProfileDialog(QDialog):
             try:
                 self._games_anim.finished.disconnect()
             except TypeError:
-                pass  # nothing was connected yet
+                pass
             if opened:
                 self.games_panel.setVisible(True)
             else:

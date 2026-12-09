@@ -40,8 +40,6 @@ def _value(widget: Any) -> Any:
         return widget.toPlainText()
     if isinstance(widget, QLineEdit):
         return widget.text()
-    # A combo is keyed by both row and item data: a picker whose items carry no
-    # data would otherwise look unchanged however much the user moves it.
     if isinstance(widget, QComboBox):
         return (widget.currentIndex(), widget.currentData())
     if isinstance(widget, (QAbstractSlider, QSpinBox, QDoubleSpinBox)):
@@ -61,8 +59,6 @@ class UnsavedBar(QWidget):
     calls it, and the banner re-baselines when the save returns without raising.
     """
 
-    #: True when something is still pending.  Screens use it to decide whether
-    #: closing needs asking.
     dirty_changed = pyqtSignal(bool)
 
     def __init__(self, on_save: Optional[Callable[[], None]] = None, parent=None,
@@ -88,7 +84,6 @@ class UnsavedBar(QWidget):
         self.button.clicked.connect(self._save)
         self.button.setVisible(show_button)
         layout.addWidget(self.button)
-        # Nothing is pending until the user moves something.
         self.setVisible(False)
 
     # ── wiring ───────────────────────────────────────────────────────────────
@@ -139,8 +134,6 @@ class UnsavedBar(QWidget):
             try:
                 values.append(_value(widget))
             except RuntimeError:
-                # A watched widget that Qt destroyed: keep its slot so the
-                # comparison against the baseline stays index-aligned.
                 values.append(None)
         for getter in self._getters:
             try:
@@ -214,7 +207,6 @@ class UnsavedBar(QWidget):
 
     # ── actions ──────────────────────────────────────────────────────────────
     def _save(self) -> None:
-        # A failed save must leave the banner up: the changes are still unsaved.
         if self.save():
             self.set_saved()
 
@@ -228,8 +220,6 @@ class UnsavedBar(QWidget):
             logger.warning("unsaved-changes save failed: %s", exc)
             QMessageBox.warning(self.window(), T("msg_err"), str(exc))
             return False
-        # A screen may reject a value it cannot store (an invalid server
-        # address).  Treat that as "not saved" so the close prompt stays open.
         return outcome is not False
 
     def confirm_close(self) -> bool:
@@ -251,8 +241,6 @@ class UnsavedBar(QWidget):
         if chosen == QMessageBox.StandardButton.Save:
             if not self.save():
                 return False
-            # The changes are stored now: the banner must stop claiming they
-            # are not, especially since this window closes on the spot.
             self.set_saved()
             return True
         return True

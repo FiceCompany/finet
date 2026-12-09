@@ -52,7 +52,6 @@ def _encode_jpeg(image: QImage, width: int, height: int) -> str:
     if image.isNull():
         return ""
     cropped = crop_to_aspect(image, width, height)
-    # JPEG has no alpha; paint onto white so transparent PNGs do not turn black.
     canvas = QImage(width, height, QImage.Format.Format_RGB32)
     canvas.fill(Qt.GlobalColor.white)
     painter = QPainter(canvas)

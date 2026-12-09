@@ -44,12 +44,9 @@ class BayEveryView(QWidget):
         root = QHBoxLayout(self)
         left = QVBoxLayout()
         self.chat = QTextBrowser()
-        self.chat.setOpenExternalLinks(False)  # We'll handle file clicks manually
+        self.chat.setOpenExternalLinks(False)
         self.chat.setOpenLinks(False)
         self.chat.anchorClicked.connect(self._handle_file_click)
-        # Fi.BayEvery gets the same composer as every other chat: the attach and
-        # photo actions are round glyphs inside the rounded field, next to the
-        # send arrow.
         self.input = QLineEdit()
         self.input.setMaxLength(BAYEVERY_MAX_CHARS)
         self.input.returnPressed.connect(self._send)
@@ -63,9 +60,6 @@ class BayEveryView(QWidget):
         for btn, key in ((self.btn_send, "send"), (self.btn_attach, "attach"),
                          (self.btn_photo, "photo")):
             btn.setText(T(key))
-        # The action buttons are glyphs, so the name of the file waiting to be
-        # sent needs its own line — otherwise attaching something looks like
-        # nothing happened.
         self.attach_chip = QLabel("")
         self.attach_chip.setObjectName("bayAttachChip")
         self.attach_chip.setVisible(False)
@@ -189,7 +183,6 @@ class BayEveryView(QWidget):
         self.input.clear()
         self._pending_attach = None
         self._show_pending("")
-        # Display own message locally
         self.chat.append(nick_html(self.account.name, self.account.color, self.account.n_font, self.account.snpid) + f": {html.escape(text)}")
         if pending_attach:
             self._render_attachment(pending_attach)
@@ -208,7 +201,6 @@ class BayEveryView(QWidget):
             return
         if info["kind"] == "chat":
             p = info["payload"]
-            # Skip if it's our own message (already displayed locally)
             if p.get("sender_nid") == self.account.nid:
                 return
             name = p.get("display", "?")

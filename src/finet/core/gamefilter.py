@@ -58,13 +58,9 @@ QYGkaIrNKeEBr43x8eh7UgPvatBBPzOPUEONNm7z9JDT7qVIxrNJuyXvfuPq3+a2Z9YfHAv5X3GrFfGK
 JBOxtwxNx9ABMfa8Om64ZejO1nlPH/AhwMfhhk/BLElFiY9G7zZsS3nx2gnBSxrtD21u7pU4+Bb+gTa8Y4QUBILZnxUR2g==
 """
 
-#: Latin letters that look like Cyrillic ones and back, so "пиздa" or "fuсk"
-#: written with a mixed alphabet is still caught.
 _TO_CYR = str.maketrans("abcehkmoptxy", "авсенкмортху")
 _TO_LAT = str.maketrans("авсенкмортху", "abcehkmoptxy")
 
-#: Latin roots that are matched even inside a longer word ("motherfucker").
-#: Kept short and unambiguous so ordinary titles are not rejected by accident.
 _SUBSTRING_ROOTS = (
     "fuck", "shit", "bitch", "nigger", "nigga", "faggot", "whore",
     "hitler", "porn", "hentai", "pedophil", "paedophil", "blowjob",
@@ -103,7 +99,6 @@ def blacklist_size() -> int:
 def _variants(text: str) -> set[str]:
     base = normalize(text).replace("ё", "е")
     variants = {base}
-    # "f u c k" / "п и з д" -> glue runs of single letters back together.
     out: list[str] = []
     run: list[str] = []
     for token in base.split():
@@ -126,7 +121,6 @@ def _variants(text: str) -> set[str]:
 def _word_hits(word: str, text: str) -> bool:
     escaped = re.escape(word)
     if any(ord(ch) > 127 for ch in word):
-        # Cyrillic roots: match a word *start*, so "пизд" catches "пиздец".
         pattern = r"(?<!\w)" + escaped
     elif len(word) <= 3 or " " in word:
         pattern = r"(?<!\w)" + escaped + r"(?!\w)"

@@ -52,14 +52,7 @@ from finet.network.webrtc.session import (
     VideoStreamTrack,
 )
 
-#: Screens are far wider than they need to be for a chat window, and the host
-#: pays for every viewer.  Scaling to this width is the single biggest lever on
-#: bandwidth *and* on CPU: every frame is encoded in software, once per viewer
-#: on the host, and 1280 wide is ~40% fewer pixels than the old 1600.
 MAX_CAPTURE_WIDTH = 1280
-#: Screen content is mostly static, so a low frame rate costs little visually
-#: and a great deal in bandwidth.  Twelve is smooth enough for reading,
-#: scrolling and video playback without turning the relay into a space heater.
 DEFAULT_CAPTURE_FPS = 12
 
 
@@ -115,11 +108,6 @@ class ScreenCaptureSource:
         if owned and arr.flags["C_CONTIGUOUS"] and arr.flags["OWNDATA"]:
             stored = arr
         else:
-            # ``ascontiguousarray`` is not enough here: for an already
-            # contiguous input it returns the very same object, so the source
-            # would end up holding the caller's buffer.  The copy has to be
-            # unconditional, and it has to force C order because the frame we
-            # are handed is a stride-sliced view of the QImage.
             stored = np.array(arr, dtype=np.uint8, order="C", copy=True)
         with self._lock:
             self._frame = stored
@@ -217,7 +205,6 @@ class ScreenVideoTrack(VideoStreamTrack):  # type: ignore[misc]
             self._started_at = time.monotonic()
             self._pts = 0
         self._pts += 1
-        # Adaptive cadence drops effective rate when links or CPU fall behind.
         step_fps = max(4, self._fps // 2) if self._degraded and self._fps > 6 else self._fps
         delay = self._started_at + self._pts / step_fps - time.monotonic()
         if delay > 0:
@@ -274,8 +261,6 @@ class VideoFramePump:
         self.track = track
         self.on_frame = on_frame
         self.on_closed = on_closed
-        #: Frames wider than this are scaled down during the colour conversion,
-        #: which costs nothing extra there and saves the GUI a full-size copy.
         self.max_width = max(0, int(max_width or 0))
         self._task: Optional[asyncio.Task] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
@@ -306,10 +291,6 @@ class VideoFramePump:
                 self.dropped += skipped
                 if self._closed:
                     break
-                # The conversion runs on a worker thread.  This loop is the
-                # network loop: every millisecond spent converting pixels here
-                # delayed every packet of every room, and a decoder that fell
-                # behind made the picture lag further and further.
                 arr = await loop.run_in_executor(None, _video_frame_to_rgb, frame, self.max_width)
                 if arr is None or self._closed:
                     continue
@@ -363,7 +344,6 @@ def _skip_to_newest(track, frame):
         except asyncio.QueueEmpty:
             return frame, skipped
         if newer is None:
-            # End of stream: leave the marker for the next ``recv``.
             queue.put_nowait(None)
             return frame, skipped
         frame = newer
@@ -400,12 +380,6 @@ def _video_frame_to_rgb(frame, max_width: int = 0):
         width = height = 0
     target_w, target_h = _fit_width(width, height, max_width) if width and height else (width, height)
     scaling = (target_w, target_h) != (width, height)
-    # Planar/encoded formats must be converted by the frame itself *before* any
-    # shape juggling.  aiortc hands back the raw planes for yuv420p, which is a
-    # single 2-D array the width of one plane and 1.5x the height — stacking it
-    # into three channels (the old order of operations) produced a squashed
-    # black-and-white image, which is exactly the "the share is monochrome"
-    # report.
     if scaling or (fmt and fmt not in ("rgb24", "rgb32", "rgba", "bgr24", "bgra", "argb")):
         try:
             arr = frame.reformat(width=target_w, height=target_h, format="rgb24").to_ndarray()
@@ -421,13 +395,11 @@ def _video_frame_to_rgb(frame, max_width: int = 0):
     if arr.ndim == 2:
         arr = np.stack([arr] * 3, axis=-1)
     elif arr.ndim == 3 and arr.shape[2] == 4:
-        # RGBA/ARGB/BGRA/RGB32: drop the alpha plane, then fix the channel order.
         if fmt == "argb":
             arr = arr[:, :, 1:4]
         else:
             arr = arr[:, :, :3]
     elif arr.ndim == 3 and arr.shape[0] in (3, 4) and arr.shape[2] != 3:
-        # Planar layout that slipped through: (planes, h, w).
         try:
             arr = frame.reformat(width=frame.width, height=frame.height, format="rgb24").to_ndarray()
         except Exception:
@@ -470,10 +442,6 @@ class ScreenRelay:
     def subscribe_video(self):
         if self.video is None:
             raise RuntimeError("no video to relay yet")
-        # Unbuffered: a subscriber always gets the newest frame.  The default
-        # buffered relay queues every frame without limit, so a viewer whose
-        # encoder was slower than the stream accumulated latency and memory for
-        # as long as it watched — lag first, then the host ran out of memory.
         return self._relay.subscribe(self.video, buffered=False)
 
     def subscribe_audio(self, label: str):
@@ -487,16 +455,12 @@ class ScreenRelay:
 
 
 # ── platform discovery ───────────────────────────────────────────────────────
-# Windows style bits used to filter the window list down to real, switchable
-# top-level windows.
 _GWL_EXSTYLE = -20
 _WS_EX_TOOLWINDOW = 0x00000080
 _WS_EX_APPWINDOW = 0x00040000
 _GW_OWNER = 4
 
 
-#: ``PrintWindow`` flag: make the window render its full content (not just the
-#: visible part) even when it is occluded or minimised.
 _PW_RENDERFULLCONTENT = 0x00000002
 
 
@@ -580,8 +544,6 @@ def capture_window_bgra(hwnd: int):
 
         user32 = ctypes.windll.user32
         gdi32 = ctypes.windll.gdi32
-        # Without argtypes ctypes truncates 64-bit handles and coordinates,
-        # which shows up as a blank capture rather than as an error.
         user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
         user32.GetWindowRect.restype = wintypes.BOOL
         user32.GetWindowDC.argtypes = [wintypes.HWND]
@@ -627,10 +589,10 @@ def capture_window_bgra(hwnd: int):
             header = _BITMAPINFOHEADER()
             header.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
             header.biWidth = width
-            header.biHeight = -height  # negative = top-down rows
+            header.biHeight = -height
             header.biPlanes = 1
             header.biBitCount = 32
-            header.biCompression = 0  # BI_RGB
+            header.biCompression = 0
 
             buffer = ctypes.create_string_buffer(width * height * 4)
             if not gdi32.GetDIBits(
@@ -646,7 +608,6 @@ def capture_window_bgra(hwnd: int):
                 gdi32.DeleteDC(mem_dc)
             user32.ReleaseDC(wintypes.HWND(hwnd), window_dc)
 
-        # BGRA, top-down.  A copy is mandatory: the buffer dies here.
         bgra = np.frombuffer(buffer, dtype=np.uint8, count=width * height * 4)
         return bgra.reshape(height, width, 4).copy()
     except Exception as exc:  # noqa: BLE001 - capture is best-effort
@@ -670,7 +631,6 @@ def window_minimized(hwnd: int) -> bool:
 
 
 _SRCCOPY = 0x00CC0020
-#: Include layered windows (tooltips, many modern apps); what Qt's grab uses.
 _CAPTUREBLT = 0x40000000
 
 
@@ -750,10 +710,10 @@ class ScreenRectGrabber:
         header = _BITMAPINFOHEADER()
         header.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
         header.biWidth = width
-        header.biHeight = -height  # negative = top-down rows
+        header.biHeight = -height
         header.biPlanes = 1
         header.biBitCount = 32
-        header.biCompression = 0  # BI_RGB
+        header.biCompression = 0
         self._header = header
         self._buffer = ctypes.create_string_buffer(width * height * 4)
         self._size = (width, height)
@@ -919,9 +879,6 @@ def list_capturable_windows(limit: int = 40, exclude: Optional[List[int]] = None
         try:
             if not user32.IsWindowVisible(hwnd):
                 return True
-            # A minimised window has no drawable content: PrintWindow returns
-            # either a stale frame or a black one, which shows up as a frozen
-            # stream.  Excluding it here beats explaining a blank tile.
             if user32.IsIconic(hwnd):
                 return True
             length = int(user32.GetWindowTextLengthW(hwnd))
@@ -938,8 +895,6 @@ def list_capturable_windows(limit: int = 40, exclude: Optional[List[int]] = None
             style = int(user32.GetWindowLongW(hwnd, _GWL_EXSTYLE))
             if style & _WS_EX_TOOLWINDOW:
                 return True
-            # An owned window is a dialog belonging to another window; showing
-            # it in a picker just offers the same picture under two names.
             if user32.GetWindow(hwnd, _GW_OWNER) and not (style & _WS_EX_APPWINDOW):
                 return True
             seen_titles.add(title)

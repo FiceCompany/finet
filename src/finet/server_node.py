@@ -77,8 +77,8 @@ def _restrict_identity_file(path: Path) -> None:
                 "icacls", str(path),
                 "/inheritance:r",
                 "/grant:r", f"{principal}:F",
-                "/grant:r", "*S-1-5-18:F",       # LOCAL SYSTEM
-                "/grant:r", "*S-1-5-32-544:F",   # Administrators
+                "/grant:r", "*S-1-5-18:F",
+                "/grant:r", "*S-1-5-32-544:F",
             ],
             capture_output=True,
             text=True,
@@ -133,14 +133,10 @@ def load_or_create_identity(data_dir: Path, name: str) -> Account:
     """
     path = Path(data_dir) / IDENTITY_FILE
     if path.is_symlink():
-        # A link planted in the data directory could point the server at a
-        # file it does not own; refuse instead of following it.
         raise RuntimeError(
             f"{path} is a symbolic link; refusing to use it as the server identity"
         )
     if path.is_file():
-        # Re-apply the owner-only ACL: the file may have been copied from a
-        # machine or a directory where every local user could read it.
         _restrict_identity_file(path)
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
@@ -178,7 +174,6 @@ def load_or_create_identity(data_dir: Path, name: str) -> Account:
     data_dir = Path(data_dir)
     data_dir.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(account.to_dict(), ensure_ascii=False, indent=2)
-    # Owner-only from the first byte: the file holds the identity private key.
     _write_identity(path, payload)
     logger.info("Created a new server identity in %s", path)
     return account

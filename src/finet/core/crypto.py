@@ -16,18 +16,11 @@ from cryptography.hazmat.primitives import hashes
 from finet.core.config import PBKDF2_ITERATIONS
 
 
-#: Parameters for the account-file KDF (FDBT3).  They are stored in the file
-#: header, so changing these defaults only affects newly written accounts.
 SCRYPT_N = 1 << 15
 SCRYPT_R = 8
 SCRYPT_P = 1
 FDBT3_KDF_VERSION = 3
 
-#: Upper bounds for parameters read back from a file header.  They are stored
-#: in the clear, so a crafted ``.fdbt`` could otherwise ask scrypt for an
-#: arbitrarily large allocation and take the process down before the password
-#: is even checked.  The limits leave room for a future cost bump while
-#: keeping the worst case at half a gigabyte.
 MAX_SCRYPT_N = 1 << 20
 MAX_SCRYPT_R = 32
 MAX_SCRYPT_P = 16
@@ -63,9 +56,6 @@ def verify_password(password: str, hex_hash: str, hex_salt: str) -> bool:
     try:
         salt = bytes.fromhex(hex_salt)
         candidate, _ = hash_password(password, salt)
-        # Constant-time compare: a plain ``==`` leaks how many leading hex
-        # characters matched, which is enough to recover the digest byte by
-        # byte over many attempts.
         return hmac.compare_digest(candidate, hex_hash)
     except Exception:
         return False
@@ -156,8 +146,6 @@ def aes_encrypt(key: bytes, plaintext: bytes, aad: bytes | None = None) -> bytes
 
 def aes_decrypt(key: bytes, blob: bytes, aad: bytes | None = None) -> bytes:
     if len(blob) < 12 + 16:
-        # A truncated blob would otherwise fail deep inside AESGCM with an
-        # opaque error; reject it explicitly.
         raise ValueError("ciphertext is too short")
     aes = AESGCM(key)
     nonce, ct = blob[:12], blob[12:]

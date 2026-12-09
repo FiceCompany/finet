@@ -14,9 +14,6 @@ def _is_frozen() -> bool:
     return bool(getattr(sys, "frozen", False)) or "__compiled__" in globals()
 
 
-# Directory holding the executable, or the project root when running from
-# source.  ``__file__`` is unusable in a packaged build (it points into the
-# temporary extraction directory), so it is only consulted unfrozen.
 if _is_frozen():
     ROOT = Path(sys.executable).resolve().parent
 else:
@@ -27,11 +24,6 @@ SRC = ROOT / "src"
 if SRC.is_dir() and str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-#: Fully isolated clients for side-by-side use.  Each profile has its own
-#: accounts, database, downloads and instance marker, so several Fi.Net
-#: windows can run on one machine and talk to each other like separate
-#: computers.  A second plain launch is moved here automatically; it is never
-#: refused.
 PROFILES_DIR = ROOT / "profiles"
 _PROFILE_FLAGS = ("--profile", "-p")
 
@@ -82,9 +74,6 @@ def _default_data_root() -> Path:
     return _per_user_data_root()
 
 
-#: Resolved lazily: a portable build keeps profiles next to the executable,
-#: while an installation in a read-only folder falls back to the per-user data
-#: folder so a second window still gets an isolated profile.
 _PROFILE_BASE: Path | None = None
 
 
@@ -131,9 +120,6 @@ def _profile_is_busy(root: Path) -> bool:
     try:
         from finet.core.instance_lock import BUSY, acquire
 
-        # QLockFile cannot create its file in a folder that does not exist yet,
-        # and that failure used to look like "busy" -- which made every fresh
-        # ``profiles/devN`` unusable and defeated the automatic second client.
         root = Path(root)
         root.mkdir(parents=True, exist_ok=True)
         lock, status = acquire(root)
@@ -185,9 +171,6 @@ def _apply_profile(argv: list[str] | None = None) -> None:
         print(f"[info] Fi.Net profile {name!r}: {root}")
         return
 
-    # Explicit folders and test runs choose their own root.  Packaged builds
-    # take the same automatic second-profile path as a source checkout, so
-    # double-clicking Fi.Net again opens another window instead of refusing.
     if (
         os.environ.get("FINET_DATA_DIR", "").strip()
         or os.environ.get("FINET_NO_INSTANCE_LOCK", "").strip()
@@ -219,9 +202,6 @@ def _ensure_voice_stack() -> None:
     the stack is already present.  Failure to download an optional component
     must not prevent the ordinary messenger from starting.
     """
-    # A packaged build ships every dependency inside the distribution.  Running
-    # pip there would re-launch the executable as ``FiNet.exe -m pip install``
-    # and recurse forever, so the self-install path is source-checkout only.
     if _is_frozen():
         return
     required = {"aiortc", "av", "sounddevice", "webrtcvad"}
@@ -260,8 +240,6 @@ def _smoke_check() -> int:
 
     report("frozen", cfg._is_frozen(), str(cfg.DATA_ROOT))
     if not cfg._is_frozen():
-        # A source-mode smoke run is a valid way to exercise the checks below;
-        # only the packaging pipeline expects the frozen mode.
         failures.remove("frozen")
         print("[info] source-mode run (not packaged)")
     cfg.ensure_runtime_dirs()
@@ -272,10 +250,6 @@ def _smoke_check() -> int:
     report("users dir", cfg.USERS_DIR.is_dir(), str(cfg.USERS_DIR))
     report("downloads dir", cfg.DOWNLOADS_DIR.is_dir(), str(cfg.DOWNLOADS_DIR))
 
-    # Qt's QLibraryInfo calls CFBundleCopyBundleURL(CFBundleGetMainBundle()).
-    # CoreFoundation returns NULL when argv[0] is not an absolute path, and Qt
-    # then crashes inside CoreFoundation instead of raising a Python error.
-    # Fail cleanly here so the packaging log names the real problem.
     if sys.platform == "darwin" and cfg._is_frozen():
         try:
             import ctypes
@@ -296,25 +270,19 @@ def _smoke_check() -> int:
                 )
                 return 1
         except Exception as exc:
-            # The check is diagnostic only; never fail the build over ctypes.
             print(f"[info] main bundle check skipped :: {type(exc).__name__}: {exc}")
 
     for module in (
         "PyQt6.QtWidgets",
         "PyQt6.QtMultimedia",
-        # ``QVideoWidget`` lives in a separate Qt module; the packaged build
-        # only keeps it if build.bat passes --include-module for it.
         "PyQt6.QtMultimediaWidgets",
         "aiortc",
         "av",
         "sounddevice",
-        # SoundCard needs its CFFI header files shipped in the dist; importing
-        # it is the only way to prove they arrived.
         "soundcard",
         "webrtcvad",
         "numpy",
         "cryptography",
-        # The camera demo needs OpenCV; a build without its pyd/dll must fail here.
         "cv2",
     ):
         try:
@@ -332,11 +300,6 @@ def _smoke_check() -> int:
         report("QApplication", False, f"{type(exc).__name__}: {exc}")
         app = None
 
-    # ``FinetNode`` runs inside a ``QThread`` subclass and talks to the UI
-    # through ``pyqtSignal``.  Nuitka's PyQt6 plugin warns that Qt threading is
-    # not fully supported, so this is the single most important thing to verify
-    # in a packaged build: a silent failure here means the whole network layer
-    # never starts.
     if app is not None:
         try:
             from PyQt6.QtCore import QThread, QTimer, pyqtSignal
@@ -365,7 +328,6 @@ def _smoke_check() -> int:
     except Exception as exc:
         report("finet.app import", False, f"{type(exc).__name__}: {exc}")
 
-    # PortAudio must be loadable, otherwise there is no microphone at all.
     try:
         import sounddevice as sd
 
@@ -375,10 +337,6 @@ def _smoke_check() -> int:
         report("PortAudio loads", False, f"{type(exc).__name__}: {exc}")
 
     # --- 1.2 features -----------------------------------------------------
-    # Video posters, the inline animated-GIF text object and the GIF client are
-    # all new in 1.2 and each pulls in a different native dependency (PyAV, the
-    # Qt multimedia plugin, Qt Network).  Import them explicitly so a packaged
-    # build fails loudly here instead of at the first click in the chat.
     for module in (
         "finet.network.webrtc.voicefx",
         "finet.ui.media",
@@ -391,9 +349,6 @@ def _smoke_check() -> int:
         except Exception as exc:
             report(f"import {module}", False, f"{type(exc).__name__}: {exc}")
 
-    # The relay layer decides at runtime whether this node carries other
-    # people's traffic, so a missing module here would silently leave every
-    # hard-NAT user unable to reach anyone.
     try:
         from finet.network.relay import MAX_RELAY_HOPS, classify_role, relay_candidates
 
@@ -413,9 +368,7 @@ def _smoke_check() -> int:
     except Exception as exc:
         report("Qt video backend", False, f"{type(exc).__name__}: {exc}")
 
-    # The voice modifier runs on every 20 ms microphone frame, so a crash or a
-    # shape change there would break voice chat outright.  Feed it one frame of
-    # silence and require an identical-length, finite result.
+    # The voice modifier runs on every 20 ms microphone frame, so a crash or a shape change there would break voi...
     try:
         import numpy as np
 

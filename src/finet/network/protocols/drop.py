@@ -40,41 +40,18 @@ from typing import Any, Dict, List, Optional
 from finet.core import cryptosuite
 from finet.core.crypto import aes_decrypt
 
-#: The protocol name carried by every Drop packet.
 PROTOCOL_DROP = "/finet/drop/1.0.0"
-#: The envelope marker inside a Drop payload.
 DROP_ENVELOPE = "drop-v1"
-#: Plaintext bytes per chunk.  Large enough that per-packet overhead disappears,
-#: small enough that one packet never balloons a slow uplink's write buffer.
 CHUNK_BYTES = 256 * 1024
-#: Legacy link prefix, accepted on input but never shown: there is no
-#: registered ``finet:`` handler, so a link is only an error page.
 CODE_PREFIX = "finet://drop/"
-#: An invitation is short-lived on purpose: it is a door, not an address.
 DROP_TTL = 10 * 60.0
-#: A code is a whole drop description, never a document.
 MAX_CODE_CHARS = 4096
-#: Endpoints in one code.  Public, LAN, IPv6 and loopback usually fit; more
-#: would only make the QR denser.  Eight was too few: a machine with several
-#: virtual adapters (Hyper-V, WSL, Docker, a VPN) fills the list with LAN
-#: addresses alone, and the forwarded public one — the only entry a receiver on
-#: another network can dial — was the next one cut.  That is exactly "the drop
-#: works on the same Wi-Fi and never across the internet".
 MAX_HOSTS = 12
-#: The share's one-time web token and the pinned certificate fingerprint ride
-#: in the code so a receiver can verify the channel it downloads over.
 MAX_TOKEN_CHARS = 64
-#: A drop id and the web token end up in file names and URL paths, so the
-#: parser accepts only an unambiguous, filesystem-safe alphabet.  The id is
-#: minted as 16 hex characters; the wider set keeps codes from older builds
-#: readable without ever allowing a separator, a drive letter or "..".
 _DROP_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
-#: A drop key is 32 random bytes in hex.  Tests and very old codes may use a
-#: urlsafe token instead, so validate the alphabet rather than the encoding.
 _KEY_RE = re.compile(r"^[A-Za-z0-9_-]{16,128}$")
 _TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
-#: A code is small by construction; refuse a deflate bomb before JSON parsing.
 _MAX_CODE_BYTES = 64 * 1024
 
 
@@ -82,16 +59,12 @@ def valid_drop_id(value: str) -> bool:
     """True when value is safe to embed in a file name or a packet."""
     return bool(_DROP_ID_RE.match(str(value or "")))
 
-#: Long enough for a Fi.Net nID, short enough not to bloat a QR code.
 MAX_NID_CHARS = 64
-#: Text travels sealed inside the metadata packet, so it has to stay a note.
 MAX_TEXT_BYTES = 64 * 1024
-#: Long names wreck both the QR density and the file-system path limit.
 MAX_NAME_CHARS = 120
-#: Sanity bound on the advertised size (1 TB); the receiver refuses more.
 MAX_DROP_BYTES = 1024 * 1024 * 1024 * 1024
 DROP_VERSION = 1
-KINDS = frozenset({"f", "d", "x"})  # file / folder archive / text
+KINDS = frozenset({"f", "d", "x"})
 
 _DROP_KEY_SALT = b"finet.drop.key.v1|"
 _CHUNK_AAD = b"finet.drop.chunk.v1\x00"
@@ -297,8 +270,6 @@ def parse_code(text: str) -> Dict[str, Any]:
     try:
         padded = code + "=" * (-len(code) % 4)
         blob = base64.b64decode(padded, altchars=b"-_", validate=True)
-        # A short code can expand enormously.  The parser only ever needs a
-        # few KiB, so stop at the ceiling instead of allocating the bomb.
         inflater = zlib.decompressobj()
         raw = inflater.decompress(blob, _MAX_CODE_BYTES + 1)
     except Exception:
@@ -343,8 +314,6 @@ def parse_code(text: str) -> Dict[str, Any]:
     except (TypeError, ValueError):
         web_port = 0
     if not _TOKEN_RE.match(token) or not 1 <= web_port <= 65535:
-        # A newer sender may advertise a web handover this build cannot use;
-        # the mesh path still works, so only the unusable part is dropped.
         token, web_port = "", 0
     cert_fp = str(record.get("f") or "").lower()
     digest = str(record.get("g") or "").lower()

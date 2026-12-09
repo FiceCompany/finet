@@ -43,13 +43,8 @@ LICENSE_URL_PREFIX = "finet://license/"
 LOGIN_VERSION = 1
 LOGIN_REQUEST_PREFIX = "finet:login-request:"
 LOGIN_ANSWER_PREFIX = "finet:login-answer:"
-#: Refuse absurd codes before decoding them into memory.
 MAX_LICENSE_CHARS = 32 * 1024 * 1024
 
-#: Settings that describe *this machine*, not the account.  A license update
-#: must never replace them with the other device's values (a download folder
-#: that does not exist here, another machine's microphone index, and above all
-#: this installation's own device identity).
 LOCAL_FIELDS = (
     "device_id",
     "device_name",
@@ -88,9 +83,6 @@ def license_code(data: bytes) -> str:
         "issued": int(time.time()),
         "sum": hashlib.sha256(data).hexdigest(),
         "size": len(data),
-        # ``.fdbt`` is already an encrypted container; zlib only helps when a
-        # caller passes an unusually repetitive file, so the fixed level keeps
-        # the common case fast and the output exact.
         "data": _b64encode(zlib.compress(data, 6)),
     }
     raw = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
@@ -301,9 +293,6 @@ def _install_data(data: bytes, password: str) -> Tuple[Any, Path, bool]:
         dest = account_mod.account_path(name)
         local: Optional[Any] = None
         if dest.exists():
-            # The destination may only be replaced when it is *this* account.
-            # A different password means we cannot prove that, and silently
-            # overwriting somebody else's file would destroy their account.
             try:
                 _local_version, local_payload = account_mod.read_account_container(
                     dest, password
@@ -329,8 +318,6 @@ def _install_data(data: bytes, password: str) -> Tuple[Any, Path, bool]:
             raise LicenseError("license-wrong-password") from exc
         if local_priv != incoming_priv:
             raise LicenseError("license-wrong-password")
-        # Refresh: take the other device's profile and device table, keep this
-        # machine's own identity and machine-specific settings.
         for field in LOCAL_FIELDS:
             setattr(account, field, getattr(local, field, None))
         if int(getattr(local, "kdf_version", 0) or 0) >= 3:
@@ -339,14 +326,10 @@ def _install_data(data: bytes, password: str) -> Tuple[Any, Path, bool]:
             account.kdf_version = local.kdf_version
             account.kdf_params = local.kdf_params
     else:
-        # New installation: the source device's id/key would make two machines
-        # indistinguishable, so mint a fresh identity before it is saved.
         account_mod.reset_device_identity(account, password)
         account.device_name = devices_mesh.default_device_name() or account.device_name
         account.device_platform = devices_mesh.current_platform()
 
-    # The account already holds the master key (it came with the file), so a
-    # license import can sign this installation's own device row directly.
     devices_mesh.ensure_own_certificate(account, password)
     try:
         path = account_mod.save_account(account, password)

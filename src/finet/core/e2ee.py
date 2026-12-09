@@ -31,8 +31,6 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 E2EE_VERSION = 2
 E2EE_VERSION_LEGACY = 1
-#: The Fi.Net suite.  Messages sealed before the suite existed carry the older
-#: ``E2EE_ALG_LEGACY`` tag and are still opened — history stays readable.
 E2EE_ALG = "X25519-HKDF-SHA256-XChaCha20Poly1305"
 E2EE_ALG_LEGACY = "X25519-HKDF-SHA256-AES256GCM"
 
@@ -181,8 +179,6 @@ def decrypt_json(
     nonce = _unb64(envelope.get("nonce", ""))
     blob = _unb64(envelope.get("ciphertext", ""))
     aad = _aad_bytes(context, aad, version)
-    # Dispatch on the algorithm tag: messages written before the suite are
-    # AES-GCM and stay readable, everything new is XChaCha20-Poly1305.
     if str(envelope.get("alg") or "") == E2EE_ALG and len(nonce) == cryptosuite.NONCE_LEN:
         plaintext = cryptosuite.open_sealed(key, nonce, blob, aad)
     else:

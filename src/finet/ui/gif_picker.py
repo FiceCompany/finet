@@ -47,13 +47,11 @@ from finet.ui.i18n import T
 
 logger = logging.getLogger("finet.gifs")
 
-#: Tile geometry.
 _TILE_WIDTH = 176
 _TILE_HEIGHT = 150
 _COLUMNS = 4
 _PAGE_SIZE = 24
 
-#: One service instance is enough — it caches queries, previews and favourites.
 SERVICE = GifService()
 
 
@@ -85,7 +83,7 @@ def frame_to_pixmap(frame: GifFrame) -> QPixmap:
 
 
 class _ThumbSignals(QObject):
-    done = pyqtSignal(str, object)  # cache key, GifFrame | None
+    done = pyqtSignal(str, object)
 
 
 class _ThumbTask(QRunnable):
@@ -118,8 +116,6 @@ class GifFetcher(QObject):
 
     def fetch(self, result: GifResult, max_bytes: int) -> None:
         def work() -> None:
-            # A favourite keeps its own copy, so sending one is instant and
-            # still works after the catalogue has dropped the GIF.
             local = str(getattr(result, "local_path", "") or "")
             if local:
                 try:
@@ -254,16 +250,8 @@ class GifPickerDialog(QDialog):
     """Search GIFs, send one with a click, star the good ones."""
 
     gif_chosen = pyqtSignal(object)
-    #: Emitted from the search worker thread; delivered queued on the GUI thread.
-    #: (generation, results, fatal error, non-fatal warning).  The warning exists
-    #: because a refused API key degrades to the keyless catalogue instead of
-    #: failing — GIFs keep working, but the user has to be told their key is
-    #: being ignored, or the setting looks like it does nothing.  The generation
-    #: lets a slow older search be dropped instead of overwriting a newer one.
+    # Emitted from the search worker thread; delivered queued on the GUI thread.
     results_ready = pyqtSignal(int, list, str, str)
-    #: Emitted when the user pastes a key inside the picker, so the owner
-    #: (which holds the account) can persist it.  The live session is updated
-    #: regardless; this is only for durability across restarts.
     key_submitted = pyqtSignal(str)
 
     def __init__(self, owner: str, parent=None, account=None, on_key=None):
@@ -285,9 +273,6 @@ class GifPickerDialog(QDialog):
 
         search_row = QHBoxLayout()
         self.query = QLineEdit()
-        # Giphy requires the field to read "Search GIPHY" and KLIPY "Search
-        # KLIPY"; the helper returns the localised default for every other
-        # catalogue.
         self.query.setPlaceholderText(search_placeholder(T("gif_search_ph")))
         self.query.returnPressed.connect(self._search)
         self.btn_search = QPushButton(T("gif_search"))
@@ -300,9 +285,6 @@ class GifPickerDialog(QDialog):
         self.status.setWordWrap(True)
         root.addWidget(self.status)
 
-        # When no keyed catalogue is configured the keyless chain is an archive
-        # and looks broken to anyone who has used Discord.  Say so, and make the
-        # fix a single click + paste away, right here in the picker.
         self._build_key_prompt(root)
 
         self.tabs = QTabWidget()
@@ -331,10 +313,6 @@ class GifPickerDialog(QDialog):
         box.setFrameShape(QFrame.Shape.StyledPanel)
         row = QHBoxLayout(box)
         row.setContentsMargins(6, 6, 6, 6)
-        # Which vendor the key belongs to.  A key pasted without a label used
-        # to be filed under KLIPY unconditionally, so a Giphy key went to
-        # Klipy's API, was rejected, and the picker quietly stayed on the
-        # archive — the "GIFs don't work even with a key" report.
         self.key_provider = QComboBox()
         for provider in GIF_KEYED_PROVIDERS:
             self.key_provider.addItem(provider.upper(), provider)
@@ -369,8 +347,6 @@ class GifPickerDialog(QDialog):
         get = getattr(self, "_key_get_button", None)
         if get is not None:
             get.setText(T("gif_get_key_provider", provider=str(self.key_provider.currentData() or "").upper()))
-        # Remember the provider in live state so apply_account_key does not
-        # re-attribute the key to the legacy default.
         if self.account is not None:
             try:
                 self.account.gif_provider = str(self.key_provider.currentData() or "")
@@ -382,8 +358,6 @@ class GifPickerDialog(QDialog):
             return
         provider = str(getattr(self, "key_provider", None).currentData() or "") if hasattr(self, "key_provider") else ""
         if self.account is not None:
-            # Label the key with its vendor before persisting; an unlabelled
-            # key is treated as a legacy KLIPY key, which breaks Giphy keys.
             if provider:
                 try:
                     self.account.gif_provider = provider
@@ -411,7 +385,6 @@ class GifPickerDialog(QDialog):
             self._key_input = None
             self._key_apply = None
             self._key_get_button = None
-        # Now that a keyed catalogue answers, re-run so the user sees real GIFs.
         self._search()
 
     # -- scaffolding -------------------------------------------------------
@@ -449,8 +422,6 @@ class GifPickerDialog(QDialog):
             entries = self._tiles.get(key)
             if not entries:
                 continue
-            # Only drop the tiles this view owned; the same GIF can be shown in
-            # both the search and the favourites grid at once.
             view_tiles = view.get("_tiles_owned", [])
             self._tiles[key] = [t for t in entries if t not in view_tiles]
             if not self._tiles[key]:
@@ -481,7 +452,7 @@ class GifPickerDialog(QDialog):
             try:
                 tile.set_preview(frame)
             except RuntimeError:
-                pass  # the tile was deleted while the image was in flight
+                pass
 
     # -- behaviour ---------------------------------------------------------
     def _on_tab_changed(self, index: int) -> None:
@@ -505,8 +476,6 @@ class GifPickerDialog(QDialog):
             caption.setText(T("gif_key_label"))
             self._key_input.setPlaceholderText(T("gif_key_placeholder"))
             self._key_apply.setText(T("gif_search"))
-            # The "get a key" caption names the vendor, so let its own handler
-            # redo it rather than duplicating that lookup here.
             self._on_key_provider_changed()
         for tiles in self._tiles.values():
             for tile in tiles:
@@ -527,18 +496,11 @@ class GifPickerDialog(QDialog):
         self.btn_search.setEnabled(False)
         self._prune_view_tiles(self.search_view)
         self._clear(self.search_view)
-        # A generation token: the search runs on a worker thread, so an older,
-        # slower query can land after a newer one and would otherwise overwrite
-        # the fresh results with stale GIFs.
         self._search_gen += 1
         gen = self._search_gen
 
-        # The service call blocks on the network, so run it off the GUI thread
-        # and hand the outcome back through a queued signal.
         def work() -> None:
             try:
-                # ``discover`` over-fetches and drops entries whose file is
-                # gone, so the grid only ever shows GIFs that actually load.
                 results = SERVICE.discover(query, want=_PAGE_SIZE)
             except Exception as exc:  # noqa: BLE001
                 try:
@@ -547,7 +509,6 @@ class GifPickerDialog(QDialog):
                 except RuntimeError:
                     pass
                 return
-            # Read on the worker thread, right after the call that set it.
             warning = str(getattr(SERVICE, "last_warning", "") or "")
             try:
                 if not sip.isdeleted(self):
@@ -566,7 +527,7 @@ class GifPickerDialog(QDialog):
 
     def _apply_results(self, gen: int, results: List[GifResult], error: str, warning: str = "") -> None:
         if gen != self._search_gen:
-            return  # a newer search is in flight; drop this stale one
+            return
         self.btn_search.setEnabled(True)
         if error:
             self.status.setText(error)
@@ -576,8 +537,6 @@ class GifPickerDialog(QDialog):
             return
         text = T("gif_results", n=len(results))
         if warning:
-            # Shown alongside the results, not instead of them: the picker
-            # works, and the user still needs to know the key was ignored.
             text = f"{text}\n⚠ {warning}"
         self.status.setText(text)
         self._populate(self.search_view, results)

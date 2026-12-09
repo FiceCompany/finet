@@ -10,7 +10,6 @@ from finet.ui import motion
 
 logger = logging.getLogger("finet.ui.themes")
 
-# Sakura theme names + Module 3 aliases
 THEMES: dict[str, str] = {
     "GrayClassic": """
         * { font-family: 'Segoe UI', 'Arial', sans-serif; font-weight: normal; }
@@ -103,12 +102,6 @@ THEMES: dict[str, str] = {
         QTextBrowser a { color: #aaaaaa; text-decoration: none; }
         QSplitter::handle { background: #3a3a3a; width: 3px; }
     """,
-    # Fi.Net's own modern shell, read as a native 2026 product: a flat near-black
-    # window, one flat surface tone for panels and insets, light hairline borders
-    # and 8-12px corners.  Type is Inter in three grays; the electric-cyan signal
-    # is the only chroma and marks selection, progress, focus and live state.
-    # Primary actions are solid light, not gradients.  The motion layer (ripple,
-    # hover wash, focus glow, tab sheen) animates on top of this sheet.
     "Modern-like": """
         /* Modern-like: near-black glass.
            The shell is almost the colour of a switched-off screen (#050607);
@@ -238,12 +231,10 @@ THEMES: dict[str, str] = {
         QSplitter::handle { background: rgba(255, 255, 255, 0.05); width: 2px; }
         QSplitter::handle:hover { background: rgba(34, 211, 238, 0.55); }
     """,
-    # Module 3 aliases → same QSS as Sakura equivalents
-    "Dark": "",  # filled below
+    "Dark": "",
     "Dark Blue": "",
 }
 
-# Aliases for accounts created before Sakura theme rename
 THEMES["Dark"] = THEMES["Darkness"]
 THEMES["Dark Blue"] = THEMES["Side Black"]
 
@@ -335,7 +326,6 @@ def build_custom_theme_qss(spec: object) -> str:
         QFrame#HubHeader {{ background-color: {header}; border-bottom: 1px solid {border}; }}
     """
 
-# Sakura accent colors
 ACCENT_JOIN = "#6bc1f7"
 ACCENT_CREATE = "#4CAF50"
 ACCENT_NICK_DEFAULT = "#00FF41"
@@ -346,7 +336,6 @@ STATUS_BUSY = "#F44336"
 
 
 def normalize_theme(name: str) -> str:
-    # Old accounts store the pre-rename names; map them to the new ones.
     aliases = {
         "Dark": "Darkness",
         "Dark Blue": "Side Black",
@@ -378,13 +367,8 @@ def _with_font(stylesheet: str, family: str) -> str:
     return patched
 
 
-#: Themes whose windows are dark ink.  Widgets that paint a charcoal surface of
-#: their own (the message composer) ask this before overriding the sheet, so a
-#: light theme keeps its own field colours instead of getting a dark strip.
 DARK_THEMES = frozenset({"Modern-like", "Darkness", "Side Black", "Toxic Green"})
 
-#: The theme currently applied to the application.  Read by widgets that draw
-#: their own surfaces and have to follow a theme switch made later.
 _current_theme = DEFAULT_THEME
 
 
@@ -398,10 +382,6 @@ def is_dark_theme(name: str = "") -> bool:
     return normalize_theme(name or _current_theme) in DARK_THEMES
 
 
-#: The one sheet with glass in it.  Everything glassy — the frosted composer
-#: with round glyphs, the ambient light behind the panels, the drifting sheen —
-#: is scoped to it, because the other five themes are chosen by people who want
-#: the interface they already know.
 MODERN_THEMES = frozenset({"Modern-like"})
 
 
@@ -422,11 +402,6 @@ def is_modern_theme(name: str = "") -> bool:
 
 
 _last_stylesheet = ""
-#: The family currently set on the application, and the font the application
-#: started with.  ``QApplication.setFont`` sends a FontChange to every widget in
-#: the process, so it must only run when the family really changed: calling it
-#: on every settings save repolished the whole tree for nothing, and that
-#: whole-tree churn is what crashed natively inside Qt.
 _last_font_family: str | None = None
 _default_font: QFont | None = None
 
@@ -449,17 +424,11 @@ def apply_theme(
         key = normalize_theme(theme_name or DEFAULT_THEME)
         _current_theme = key
         sheet = _with_font(THEMES.get(key, THEMES[DEFAULT_THEME]), font_family)
-        # Motion is part of the look, not part of the sheet: Qt animations cannot
-        # be expressed in QSS.  It is applied before the early return so a theme
-        # whose sheet is already on screen still gains (or loses) its motion.
         motion.set_theme(app, key)
     if sheet == _last_stylesheet and app.styleSheet() == sheet:
         return
     app.setStyleSheet(sheet)
     _last_stylesheet = sheet
-    # The Discord-style lists carry their own sheet (a widget sheet beats the
-    # application sheet), so they have to be told, or a switch to Modern-like
-    # leaves every list opaque and the glass never shows.
     try:
         from finet.ui import dsstyle
 
@@ -482,7 +451,6 @@ def apply_interface_font(app, family: str) -> None:
     if family == _last_font_family:
         return
     if not family:
-        # Back to the font the application started with.
         app.setFont(QFont(_default_font))
         _last_font_family = ""
         return

@@ -18,8 +18,6 @@ def export_fmbl(path: Path, board: Dict[str, Any]) -> None:
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-#: An imported board is untrusted input; refuse a file that would have to be
-#: read whole into memory before it can be checked.
 FMBL_MAX_BYTES = 64 * 1024 * 1024
 
 

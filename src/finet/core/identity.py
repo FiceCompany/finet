@@ -21,7 +21,6 @@ def _b58encode(data: bytes) -> str:
     while n:
         n, r = divmod(n, 58)
         out.append(BASE58_ALPHABET[r])
-    # preserve leading zeros
     pad = 0
     for b in data:
         if b == 0:
@@ -63,8 +62,6 @@ def generate_nid(seed: bytes, master_key: bytes | None = None) -> str:
     if master_key is None:
         master_key = derive_key(seed.hex(), salt=sha256_bytes(b"finet-master", seed)[:16])
     blob = aes_encrypt(master_key, identity_priv, aad=b"finet.nid.v1")
-    # blob = 12 nonce + 32 ct + 16 tag = 60 bytes = 120 hex; we need 87
-    # Spec: encrypted 87-HEX code — take SHA256 of blob + seed and expand
     digest = sha256_hex(blob, seed)
     expanded = (digest + sha256_hex(seed, blob) + sha256_hex(blob)).replace(" ", "")
     nid = expanded[:NID_HEX_LEN].upper()
@@ -108,16 +105,13 @@ def generate_snpid(seed: bytes) -> str:
     """
     import random
     
-    # Use seed to generate deterministic but unique snpid
     hash_digest = hashlib.sha256(seed).hexdigest()
     
-    # Extract 9 digits from the hash
     digits = ""
     for i in range(9):
         digit_val = int(hash_digest[i], 16) % 10
         digits += str(digit_val)
     
-    # Extract 2 letters from the hash
     letters = ""
     for i in range(9, 11):
         letter_val = int(hash_digest[i], 16) % 26

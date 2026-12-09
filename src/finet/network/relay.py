@@ -40,24 +40,15 @@ from typing import Any, Callable, Dict, List, Optional
 
 logger = logging.getLogger("finet.relay")
 
-#: Namespace for relay control traffic.
 PROTOCOL_RELAY = "finet/relay"
 
-#: ``/finet/relay/<nid>`` — "I can accept inbound connections, use me".
 RELAY_KEY_PREFIX = "/finet/relay/"
-#: ``/finet/relay-path/<nid>`` — "I am behind hard NAT, reach me via ``relay``".
 RELAY_PATH_KEY_PREFIX = "/finet/relay-path/"
 
-#: How many hard-NAT clients one node will relay for.  Each one costs a socket
-#: and whatever traffic it forwards, so this stays deliberately modest.
 MAX_RELAY_CLIENTS = 64
 
-#: Maximum relay hops a forwarded packet may take.  Two is enough to cover
-#: "client -> its relay -> the target's relay" and bounded so a stale record can
-#: never turn into a forwarding loop.
 MAX_RELAY_HOPS = 2
 
-#: A relay advertisement older than this is ignored when picking a relay.
 RELAY_TTL = 600.0
 
 ROLE_DIRECT = "direct"
@@ -148,16 +139,8 @@ class RelayPeer:
         self.profile.setdefault("nid", nid)
         self.relay_nid = relay_nid
         self.alive = True
-        #: True when the peer came from our server's roster rather than from a
-        #: packet it forwarded; only those are removed when the roster shrinks.
         self.from_roster = False
         self.outbound = False
-        #: A relayed peer has no socket of ours behind it, so it has no
-        #: transport encryption to offer.  The attribute exists because the
-        #: server-room handler reads ``conn.encrypted`` on every peer and used to
-        #: raise AttributeError here, which silently killed every room that
-        #: crossed a relay.  False is the honest answer: room content is refused
-        #: on such a link instead of being accepted in the clear.
         self.encrypted = False
         self.listen_port = 0
         self.reader = None
@@ -197,7 +180,6 @@ class RelayService:
         self._node = node
         self.clients: Dict[str, Any] = {}
         self.routes: Dict[str, Any] = {}
-        #: A user-run server raises this: carrying everybody is its whole job.
         self.max_clients = MAX_RELAY_CLIENTS
         self.forwarded = 0
         self.delivered = 0
@@ -235,8 +217,6 @@ class RelayService:
                 store.pop(nid, None)
                 touched = True
         if touched and getattr(self._node, "dedicated", False):
-            # The read loop is synchronous here; tell the remaining clients
-            # that this member is gone without blocking the teardown.
             try:
                 task = asyncio.get_running_loop().create_task(self._send_roster())
                 tasks = getattr(self._node, "_bg_tasks", None)
@@ -311,14 +291,11 @@ class RelayService:
         nid = str(payload.get("nid") or "")
         if not nid or nid == self._node.account.nid:
             return
-        # Registering under somebody else's nID would take over their relayed
-        # traffic (``clients`` wins over every other route).
         proven = _conn_nid(conn)
         if proven and nid != proven:
             logger.warning("Refused a relay registration for a foreign nID")
             return
         if not getattr(self._node, "relay_enabled", True):
-            # The user switched relaying off, so we do not take on new clients.
             self.refused += 1
             await conn.send(
                 {
@@ -369,7 +346,6 @@ class RelayService:
             return
         proven = _conn_nid(conn)
         if from_nid and proven and from_nid != proven:
-            # A forged ``from`` would also poison ``routes`` below.
             logger.warning("Dropped a relayed packet with a forged sender nID")
             return
         if hops > MAX_RELAY_HOPS:
@@ -377,7 +353,6 @@ class RelayService:
             logger.debug("Dropping relayed packet after %d hops", hops)
             return
         if from_nid and from_nid != self._node.account.nid:
-            # Remember how to answer: replies for `from_nid` come back this way.
             self.routes[from_nid] = conn
         self.forwarded += 1
         if await self.deliver(to_nid, from_nid, inner, conn, hops):
@@ -411,17 +386,12 @@ class RelayService:
         if target is not None:
             if getattr(target, "alive", False) and await target.send(envelope):
                 return True
-            # The mapping is stale — the socket died without telling us.
             if self.clients.get(to_nid) is target:
                 self.clients.pop(to_nid, None)
             if self.routes.get(to_nid) is target:
                 self.routes.pop(to_nid, None)
-        # Not one of ours.  Try to reach them directly on the sender's behalf.
         if await self._node.deliver_direct(to_nid, envelope):
             return True
-        # Last resort: we may ourselves be behind a relay, or know the relay the
-        # target uses.  Pass it along, one hop further, never back the way it
-        # came.
         if hops < MAX_RELAY_HOPS:
             return await self._node.send_via_relay(to_nid, inner, hops + 1, exclude=via_conn)
         return False
@@ -451,7 +421,6 @@ def relay_candidates(dht: Any, *, exclude_nid: str = "", now: Optional[float] = 
                 "ts": ts,
             }
         )
-    # Least loaded first, then freshest: a relay that is full is no use.
     out.sort(key=lambda r: (r["load"], -r["ts"]))
     return out
 

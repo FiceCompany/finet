@@ -32,21 +32,15 @@ from PyQt6.QtWidgets import QWidget
 
 logger = logging.getLogger("finet.ui.glass")
 
-#: ``DwmSetWindowAttribute`` attribute ids, from dwmapi.h.
 DWMWA_USE_IMMERSIVE_DARK_MODE = 20
-#: Windows 11 22H2 (build 22621) and later.
 DWMWA_SYSTEMBACKDROP_TYPE = 38
-#: Backdrop kinds for the attribute above.
 DWMSBT_NONE = 1
-DWMSBT_MAINWINDOW = 2  # Mica: wallpaper blurred behind the client area
-DWMSBT_TRANSIENTWINDOW = 3  # Acrylic: heavier blur, for transient windows
+DWMSBT_MAINWINDOW = 2
+DWMSBT_TRANSIENTWINDOW = 3
 DWMSBT_TABBEDWINDOW = 4
-#: Windows 11's first release, where the backdrop attribute exists at all.
 _WINDOWS_11_BUILD = 22000
 
-#: Native handles that already carry the backdrop, so ``Show`` events are free.
 _applied: Set[int] = set()
-#: Cached capability answer; the OS does not change under a running process.
 _supported: bool | None = None
 
 
@@ -110,8 +104,6 @@ def supported() -> bool:
     if _dwm() is None:
         return _supported
     build = _build_number()
-    # ``platform.version()`` reports the real build on Windows 11 (22000+); a
-    # compatibility-shimmed 6.2 answer means the API is not there either.
     _supported = build >= _WINDOWS_11_BUILD
     return _supported
 
@@ -150,7 +142,6 @@ def apply(window: QWidget, transient: bool = False) -> bool:
         return False
     if handle in _applied:
         return True
-    # Attribute 20 is the modern name; 19 is the 1809-1909 spelling.
     if not _set_attribute(handle, DWMWA_USE_IMMERSIVE_DARK_MODE, 1):
         _set_attribute(handle, 19, 1)
     ok = False
@@ -191,19 +182,11 @@ __all__ = [
     "supported",
 ]
 
-#: Alias kept readable at call sites that ask for the heavier blur.
 DWMSBT_ACRYLIC = DWMSBT_TRANSIENTWINDOW
 
 
 # ── the light behind the glass ───────────────────────────────────────────────
-#: Soft colour fields painted behind the shell, as ``(x, y, radius, colour,
-#: alpha)`` in fractions of the window.  A radial gradient *is* an out-of-focus
-#: blob, so this reads as defocused light instead of as painted circles — and it
-#: costs one gradient fill, not a blur pass over the window.
 AURORA = (
-    # One cool light in the top-left corner and a faint counterpart in the
-    # bottom-right: enough for the glass to have something to hold, quiet
-    # enough to stay out of the text's way.
     (0.06, -0.12, 0.86, "#22d3ee", 34),
     (1.04, 1.02, 1.00, "#5b6bff", 26),
     (0.72, -0.16, 0.55, "#ffffff", 7),

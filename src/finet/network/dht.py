@@ -14,31 +14,15 @@ import math
 import time
 from typing import Any, Callable, Dict, Optional
 
-#: Upper bound on resident records.  The store is fed by gossip from arbitrary
-#: peers, so without a cap a single malicious ``hello`` message could grow it
-#: without limit.
 MAX_ENTRIES = 2000
-#: Maximum records accepted from one gossip message.
 MAX_MERGE_ITEMS = 500
-#: Maximum serialized size of a single record.  DHT records are small
-#: profiles/pointers, so anything larger is either a bug or an attack.
 MAX_VALUE_BYTES = 32 * 1024
 _MAX_KEY_LEN = 256
-#: How far ahead of the local clock a gossiped ``ts`` may be.  Small skew is
-#: normal; a record dated far in the future would otherwise win every merge
-#: forever and never expire.
 MAX_CLOCK_SKEW = 300.0
 
-#: Domain separator of the record signature, so it can never be confused with a
-#: signature made over something else with the same identity key.
 DHT_SIGN_PREFIX = b"finet.dht.v1|"
 
-#: Key families whose last path segment is the nID of the one node allowed to
-#: publish them.  Without this a record was believed whoever sent it, so anyone
-#: could point ``/finet/relay/<victim>`` or ``/finet/nid/<victim>`` at their own
-#: machine and receive the victim's traffic.
 _OWNED_PREFIXES = ("/finet/nid/", "/finet/relay/", "/finet/relay-path/")
-#: Never equal to a real nID: a malformed key in an owned family matches nobody.
 _NO_OWNER = "\x00"
 
 
@@ -99,9 +83,7 @@ class DHTStore:
     ):
         self.ttl = ttl_sec
         self._store: Dict[str, Dict[str, Any]] = {}
-        #: Called by :meth:`put` to attach the publisher's signature.
         self._signer = signer
-        #: Called on every record that arrives from another node.
         self._verifier = verifier
 
     def _valid_key(self, key: Any) -> bool:
@@ -226,8 +208,6 @@ class DHTStore:
                 continue
             auth = e.get("auth")
             if self._verifier is not None and not isinstance(auth, dict):
-                # Every receiver refuses an unsigned record; sending it would
-                # only spend the export budget.
                 continue
             record = {"key": k, "value": e["value"], "ts": e["ts"]}
             if isinstance(auth, dict):
@@ -236,7 +216,6 @@ class DHTStore:
                 priority.append(record)
             else:
                 items.append(record)
-        # Freshest first, so the most relevant records survive the cap.
         items.sort(key=lambda item: item["ts"], reverse=True)
         priority.sort(key=lambda item: item["ts"], reverse=True)
         return (priority + items)[:limit]
@@ -282,8 +261,6 @@ class DHTStore:
                     continue
                 if not math.isfinite(ts):
                     continue
-                # A record dated far in the future would outrank every local
-                # update forever and could never be evicted by age.
                 if ts > now + MAX_CLOCK_SKEW:
                     continue
                 if ts > now:

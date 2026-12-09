@@ -126,7 +126,6 @@ def notice_text(item: Any) -> str:
     feature labels get reused from the admin panel.
     """
     if isinstance(item, str):
-        # History written before notices were keys.
         return item
     if not isinstance(item, dict):
         return ""
@@ -268,7 +267,6 @@ def _split_join_input(text: str) -> tuple[str, str]:
             left, right = text.split(sep, 1)
             return left.strip(), right.strip()
     if text.startswith("FMS"):
-        # FMS payload uses urlsafe base64, so '/' is a safe separator here.
         slash = text.find("/")
         if slash > 3:
             return text[:slash].strip(), text[slash + 1 :].strip()
@@ -321,8 +319,6 @@ class VoiceDialog(QDialog):
     session_state_changed = pyqtSignal(str, str)
     _voice_stats_sig = pyqtSignal(dict)
 
-    #: Preview ticks (100 ms each) a camera is allowed to stay silent before the
-    #: dialog calls it broken and turns the button back off.
     CAMERA_FRAME_GRACE_TICKS = 40
 
     def __init__(
@@ -343,15 +339,10 @@ class VoiceDialog(QDialog):
         self.server_data = server_data
         self.send_voice_event = send_voice_event
         self.network = network
-        #: The voice channel this dialog is sitting in; empty for a plain room.
         self.channel = str(channel or "")
-        # The camera rides on the room's existing broadcast transport, which the
-        # window owns.  The dialog only asks for it and draws what it gets back.
         self._start_camera = start_camera
         self._stop_camera = stop_camera
         self._watch_share = watch_share
-        # Needed to persist the "use this device by default" choice; without it
-        # the save would raise and the choice would silently not stick.
         self.password = password
         self._sessions: Dict[str, VoiceSession] = {}
         self._microphone: Optional[SharedMicrophone] = None
@@ -361,7 +352,6 @@ class VoiceDialog(QDialog):
         self._participants: Dict[str, dict] = {}
         self._known_members: Dict[str, dict] = {}
         self._joined = False
-        #: widget -> recipe that rebuilds its current caption from T().
         self._captions: Dict[object, Callable[[], str]] = {}
         self.speaking_changed.connect(self._on_speaking_changed)
         self.voice_ready.connect(self._on_voice_ready)
@@ -381,18 +371,10 @@ class VoiceDialog(QDialog):
         self.info_label = QLabel("")
         self.input_device = QComboBox()
         self.output_device = QComboBox()
-        # The camera is configured here exactly like the two audio devices: it
-        # is the device the screen share and the room camera will capture, so
-        # picking it while sitting in the voice window is where it belongs.
-        # Its list cannot be read synchronously (see DeviceProbe), so it starts
-        # with a placeholder and fills in when the probe answers.
         self.camera_device = QComboBox()
         camera_probing_combo(self.camera_device)
         self._cameras: List[int] = []
         self._cameras_ready = False
-        # What each picker was set to when it was filled, not what the account
-        # says: a camera the user unplugged shows as "system camera" while the
-        # account still pins it, and saving must not treat that as an edit.
         self._device_shown: Dict[str, Optional[int]] = {}
         self._load_audio_devices()
         self.participants = QListWidget()
@@ -408,8 +390,6 @@ class VoiceDialog(QDialog):
         self._set_join("voice_join")
         self.btn_join.clicked.connect(self._join_voice)
         self.btn_leave = QPushButton(T("voice_leave"))
-        # Until this button existed, the only way out of a voice chat was to
-        # close the window — and once joined, "Подключено" did nothing at all.
         self.btn_leave.setEnabled(False)
         self.btn_leave.clicked.connect(self._leave_voice)
         self.btn_reconnect = QPushButton(T("call_reconnect"))
@@ -418,12 +398,8 @@ class VoiceDialog(QDialog):
         self.btn_camera = QPushButton(T("voice_camera"))
         self.btn_camera.setCheckable(True)
         self.btn_camera.setToolTip(T("voice_camera_hint"))
-        # A camera without a voice connection has nowhere to travel: the room's
-        # broadcast rides on the same transport the voice session set up.
         self.btn_camera.setEnabled(False)
         self.btn_camera.clicked.connect(self._toggle_camera)
-        #: Frames of the camera this window asked for, read — never captured —
-        #: here, so opening a webcam in the room costs one device handle.
         self._camera_source = None
         self._camera_on = False
         self._preview_waited = 0
@@ -440,8 +416,6 @@ class VoiceDialog(QDialog):
         self._preview_timer.setInterval(100)
         self._preview_timer.timeout.connect(self._draw_camera_preview)
         self.participants.itemDoubleClicked.connect(self._on_participant_activated)
-        # "Modif.Golosa" — a joke checkbox that turns your own microphone into a
-        # giant radioactive monster for everybody in the room.
         self.btn_fx = QPushButton(T("voice_fx"))
         self.btn_fx.setCheckable(True)
         self.btn_fx.setToolTip(T("voice_fx_hint"))
@@ -468,9 +442,6 @@ class VoiceDialog(QDialog):
         layout.addWidget(self.lbl_voice_status)
         layout.addWidget(self.status_label)
         layout.addWidget(self.quality_label)
-        # "Use as default" saves the pick on the account, so the same device is
-        # used by every later session — and by the screen share, which opens a
-        # microphone of its own.
         self.btn_default_in = QPushButton(T("device_use_default"))
         self.btn_default_in.setToolTip(T("device_use_default_hint"))
         self.btn_default_in.clicked.connect(lambda: self._save_device("input"))
@@ -480,8 +451,6 @@ class VoiceDialog(QDialog):
         self.btn_default_cam = QPushButton(T("device_use_default"))
         self.btn_default_cam.setToolTip(T("device_use_default_hint"))
         self.btn_default_cam.clicked.connect(lambda: self._save_device("camera"))
-        # Pressing it before the probe answers would store the placeholder and
-        # erase a camera the account already has pinned.
         self.btn_default_cam.setEnabled(False)
 
         device_row = QHBoxLayout()
@@ -497,25 +466,15 @@ class VoiceDialog(QDialog):
         camera_row.addWidget(self.camera_device, 1)
         camera_row.addWidget(self.btn_default_cam)
         layout.addLayout(camera_row)
-        # A device moved here is only used by this session until it is saved to
-        # the account; the banner says so, and its button saves every picker the
-        # user actually moved (a picker the probe has not filled yet is not one
-        # of them).
         self.devices_unsaved = UnsavedBar(self._save_all_devices)
         self.devices_unsaved.watch(
             self.input_device, self.output_device, self.camera_device
         )
         layout.addWidget(self.devices_unsaved)
-        # What the room sees, shown to its own owner: an unlabelled checkbox
-        # state is not an answer to "is my camera on right now?".
         layout.addWidget(self.cam_status)
         layout.addWidget(self.cam_preview)
         layout.addWidget(self.lbl_participants)
         layout.addWidget(self.participants, 1)
-        # The ГЧ's demonstrations, right where they belong: walking into the
-        # voice channel lists the running demos, and a double-click watches
-        # one — the viewer opens over this window.  Nobody outside the ГЧ
-        # even learns that a demonstration is running.
         self.lbl_shares = QLabel(T("voice_shares_label"))
         self.lbl_shares.setObjectName("dsCategory")
         self.share_list = QListWidget()
@@ -615,7 +574,6 @@ class VoiceDialog(QDialog):
         self.btn_leave.setText(T("voice_leave"))
         self.btn_reconnect.setText(T("call_reconnect"))
         self.btn_camera.setToolTip(T("voice_camera_hint"))
-        # Mute, join and camera read differently depending on their state.
         self.btn_mute.setText(
             T("voice_unmute_mic") if self.btn_mute.isChecked() else T("voice_mute_mic")
         )
@@ -625,8 +583,6 @@ class VoiceDialog(QDialog):
         self._set_camera_ui(self._camera_on)
         self._refill_device_pickers()
         self.update_shares(self._last_shares)
-        # The status and info lines follow the session, not a static key, so
-        # each one is redrawn from the recipe that produced it.
         self._refresh_captions()
         self._refresh_participants()
         self.devices_unsaved.retranslate()
@@ -675,7 +631,7 @@ class VoiceDialog(QDialog):
             self._device_shown["camera"] = selected_device(self.camera_device)
             self.btn_default_cam.setEnabled(True)
         except RuntimeError:
-            pass  # the window was closed while the probe was running
+            pass
 
     def _load_audio_devices(self) -> None:
         """Fill the pickers and preselect the device saved on this account."""
@@ -695,8 +651,6 @@ class VoiceDialog(QDialog):
         try:
             save_default_device(self.account, self.password, kind, index)
             self._device_shown[kind] = index
-            # The row's own button really did save: without this the banner
-            # keeps accusing a screen whose pending change is already gone.
             self.devices_unsaved.rebaseline(combo)
         except Exception as exc:  # noqa: BLE001 - keep the choice live regardless
             logger.warning("could not persist the %s device: %s", kind, exc)
@@ -752,10 +706,6 @@ class VoiceDialog(QDialog):
             return
 
         if not VOICE_ROOM_WEBRTC_AVAILABLE:
-            # Degraded mode: the room UI (participants, mute, deafen, VAD
-            # indicator) stays visible so the user can see the feature, but
-            # audio cannot be captured/transported until the voice stack is
-            # installed. Joining is blocked with a clear, actionable message.
             self._set_status("voice_missing")
             self._set_info("voice_missing_hint")
             self.btn_join.setEnabled(False)
@@ -836,8 +786,6 @@ class VoiceDialog(QDialog):
     def _on_voice_ready(self, microphone, error: str) -> None:
         if error or microphone is None:
             self._set_status("voice_mic_unavailable")
-            # ``error`` is a device-stack message we cannot translate; keep it,
-            # but remember how to redraw the fallback once a language changes.
             self._set_info(lambda: error or T("sys_could_not_open_mic"))
             self._joined = False
             self._participants.pop(self.account.nid, None)
@@ -848,8 +796,6 @@ class VoiceDialog(QDialog):
             self.output_device.setEnabled(True)
             return
         self._microphone = microphone
-        # The checkbox may have been ticked before joining; make sure the fresh
-        # capture track already carries the effect.
         if self.btn_fx.isChecked():
             self._call_soon(microphone.set_voice_effect, True)
         self.joined_changed.emit(True)
@@ -857,8 +803,6 @@ class VoiceDialog(QDialog):
         self.btn_leave.setEnabled(True)
         self.btn_reconnect.setEnabled(True)
         self._stats_timer.start()
-        # The camera rides on the broadcast transport this room window owns, so
-        # it becomes available exactly when the voice session does.
         self.btn_camera.setEnabled(True)
         self._set_status("voice_joined_waiting")
         self._set_info("voice_mic_opened")
@@ -981,8 +925,6 @@ class VoiceDialog(QDialog):
         self._publish_state()
 
     def _on_audio_chunk(self, pcm16: bytes) -> None:
-        # Deliberately no PCM/base64 server relay.  Voice media belongs on
-        # WebRTC/RTP; a room is not joined until that transport is available.
         return
 
     def _signal_sender(self, peer_nid: str, call_id: str):
@@ -1001,12 +943,10 @@ class VoiceDialog(QDialog):
     def _connect_peer(self, peer_nid: str) -> None:
         if not self._microphone or peer_nid in self._sessions or peer_nid in self._creating_peers or peer_nid == self.account.nid or not self.network._loop:
             return
-        # One deterministic offerer avoids glare when two members join together.
         if self.account.nid > peer_nid:
             return
         call_id = f"room:{self.server_data.get('id')}:{self.account.nid}:{peer_nid}"
         self._creating_peers.add(peer_nid)
-        # Read the QComboBox on the Qt thread; the coroutine runs on asyncio.
         out_dev = self._device_id(self.output_device)
         async def create_offer():
             session = VoiceSession(call_id, self._signal_sender(peer_nid, call_id), True, local_track_factory=self._microphone.subscribe, output_device=out_dev, on_state=lambda s, p=peer_nid: self.session_state_changed.emit(p, s))
@@ -1034,7 +974,6 @@ class VoiceDialog(QDialog):
             return
         session = self._sessions.get(peer_nid)
         if kind == "call_offer":
-            # Read the QComboBox on the Qt thread; the coroutine runs on asyncio.
             out_dev = self._device_id(self.output_device)
             async def offer_then_ice() -> None:
                 nonlocal session
@@ -1326,9 +1265,6 @@ class VoiceDialog(QDialog):
         except Exception:
             return
         if frame is None:
-            # The grabber owns the device and reports a failed open by simply
-            # never producing a frame, so a silent camera has to be given up on
-            # instead of previewing a black box for the whole session.
             self._preview_waited += 1
             if self._preview_waited >= self.CAMERA_FRAME_GRACE_TICKS:
                 self.btn_camera.setChecked(False)
@@ -1339,10 +1275,6 @@ class VoiceDialog(QDialog):
         try:
             import numpy as np
 
-            # Self-view flips left/right because that is how a mirror works:
-            # raising the right hand should look like raising the right hand.
-            # The room is fed by the grabber, so it keeps receiving the unflipped
-            # picture either way.
             pixmap = rgb_to_pixmap(np.asarray(frame)[:, ::-1])
         except Exception:
             self._preview_timer.stop()
@@ -1377,27 +1309,14 @@ class VoiceDialog(QDialog):
 
 
 class ServerWindow(QDialog):
-    #: Emitted when the host of this room has gone away for good.  The host
-    #: *is* the room, so the owner view closes it instead of leaving the member
-    #: in a window that will never receive anything again.
     host_gone = pyqtSignal(str)
 
-    #: The room the user is looking at, or "" when this window stopped having
-    #: the focus.  Messages in the room in front of the user are read as they
-    #: arrive, so only the others should raise an unread badge.
     foreground_changed = pyqtSignal(str)
 
-    #: Screen-session callbacks arrive on the asyncio thread (the WebRTC
-    #: session reports there).  Qt widgets may only be touched on the GUI
-    #: thread, so the payloads hop through these signals instead.
     screen_state_ready = pyqtSignal(str)
     screen_pump_closed = pyqtSignal()
     media_activity_changed = pyqtSignal()
 
-    #: Rejoin attempts (one every 10 s of silence) before the host is declared
-    #: gone.  A process that dies drops the TCP link at once and is reported
-    #: through ``peer_lost``; this cap covers a host whose machine simply lost
-    #: power, where the socket may take minutes to notice.
     HOST_GONE_AFTER_ATTEMPTS = 6
 
     def __init__(self, server_data, account, network, server_service, board_service, parent=None, password: str = ""):
@@ -1407,7 +1326,6 @@ class ServerWindow(QDialog):
         self.network = network
         self.svc = server_service
         self.boards = board_service
-        # Persisting a device or GIF-key choice needs the account password.
         self.password = password
         self._host_gone = False
         self._rejoin_attempts = 0
@@ -1416,41 +1334,26 @@ class ServerWindow(QDialog):
         self._boards_hub = None
         self._pending_attach = None
         self._attachments: Dict[str, dict] = {}
-        #: Stable ids of messages already in the transcript.  A rejoin replays
-        #: the host's history, which used to draw the whole conversation again.
         self._rendered_msg_ids: set[str] = set()
         self._gif_picker: Optional[GifPickerDialog] = None
         self._gif_fetcher: Optional[GifFetcher] = None
         self._gif_handler: Optional[GifObjectHandler] = None
-        #: Open video players.  Any number of clips can play at once, and each
-        #: is a live window that must follow a language switch in place.
         self._players: list = []
-        #: nid -> last known full profile.  Room snapshots are point-in-time;
-        #: this keeps the card current when someone edits their status mid-room.
         self._member_profiles: Dict[str, dict] = {}
-        #: A Field is a list of chats and voice channels its creator shapes; a
-        #: plain Fi.Server stays one room.
         self._is_field = bool(server_data.get("field"))
         self._channel = ""
         self._voice_channel = ""
         self._chan_sig: Optional[tuple] = None
 
         # ── screen sharing ──────────────────────────────────────────────────
-        #: Broadcaster nid -> the share record the host told us about.
         self._screen_shares: Dict[str, dict] = {}
-        #: Broadcaster nid -> the tile under their nickname in the member list.
         self._share_tiles: Dict[str, ScreenThumbnail] = {}
-        #: Broadcaster nid -> the clickable preview tile in the in-chat strip.
         self._strip_tiles: Dict[str, ScreenThumbnail] = {}
         self._viewer: Optional[ScreenViewerWindow] = None
         self._viewer_nid = ""
         self._pump = None
-        self._grabber: Optional[Any] = None  # ScreenGrabber or CameraGrabber
-        #: What *this* machine is broadcasting right now: a desktop or a webcam.
-        #: Both occupy the room's single share slot per member, so one has to
-        #: know about the other instead of overwriting the capture stack.
+        self._grabber: Optional[Any] = None
         self._share_kind = screen_svc.SHARE_SCREEN
-        #: Own-stream window timer and the marker stroke counter.
         self._self_timer: Optional[QTimer] = None
         self._stroke_seq = 0
         self._screen = screen_svc.ScreenShareClient(
@@ -1466,9 +1369,6 @@ class ServerWindow(QDialog):
             self.network.screen_track_ready.connect(self._on_local_screen_track)
         except Exception:
             logger.debug("screen_track_ready is unavailable on this network thread")
-        # The WebRTC session reports its state and the decoder its end on the
-        # asyncio thread; these signals put both on the GUI thread before a
-        # QLabel is touched.
         self.screen_state_ready.connect(self._apply_screen_state)
         self.screen_pump_closed.connect(self._apply_pump_closed)
 
@@ -1495,17 +1395,12 @@ class ServerWindow(QDialog):
         top.addWidget(self.server_info, 1)
         top.addWidget(self.btn_boards)
         if not self._is_field:
-            # A plain room has no voice channels, so its voice/demonstration
-            # buttons stay in the header where they have always been.
             top.addWidget(self.btn_voice)
             top.addWidget(self.btn_screen)
         top.addWidget(self.btn_admin)
         layout.addLayout(top)
 
         # ── the ГЧ bar ────────────────────────────────────────────────────
-        # Discord-like: voice and demonstration have no separate buttons on a
-        # Field's header.  You click into a voice channel and the controls are
-        # right there — start or watch a demonstration without leaving the ГЧ.
         self.voice_bar = QFrame()
         self.voice_bar.setObjectName("voiceBar")
         bar = QHBoxLayout(self.voice_bar)
@@ -1516,16 +1411,11 @@ class ServerWindow(QDialog):
         bar.addWidget(self.lbl_voice_chan, 1)
         self.voice_bar.setVisible(False)
         if self._is_field:
-            # Only a Field has voice channels to join from the bar.  Adding the
-            # same widgets to the header first would reparent them here and the
-            # buttons would silently disappear from a plain room's header.
             bar.addWidget(self.btn_screen)
             bar.addWidget(self.btn_voice)
             layout.addWidget(self.voice_bar)
 
         # ── live screen-share preview strip (sits above the chat, in the ГЧ) ──
-        # A full-width band of clickable preview squares so anyone in the room
-        # can see at a glance who is broadcasting and jump in with one click.
         self.screen_strip = QFrame()
         self.screen_strip.setFrameShape(QFrame.Shape.StyledPanel)
         self.screen_strip.setLineWidth(1)
@@ -1538,7 +1428,6 @@ class ServerWindow(QDialog):
         strip_label.setObjectName("screenStripLabel")
         strip_label.setStyleSheet("font-weight: bold; color: #c0392b;")
         self._strip_layout.addWidget(strip_label)
-        # A trailing spacer keeps the tiles left-aligned as they come and go.
         self._strip_layout.addStretch(1)
         layout.insertWidget(1, self.screen_strip)
 
@@ -1547,8 +1436,6 @@ class ServerWindow(QDialog):
         self.chat.setOpenExternalLinks(False)
         self.chat.setOpenLinks(False)
         self.chat.anchorClicked.connect(self._handle_file_click)
-        # GIFs are drawn by a custom text object so they actually animate;
-        # if that cannot be set up, rendering silently stays static.
         self._gif_handler = GifObjectHandler(self.chat, self)
         if not self._gif_handler.register():
             self._gif_handler = None
@@ -1614,11 +1501,6 @@ class ServerWindow(QDialog):
         body.addLayout(side, 1)
         layout.addLayout(body, 1)
 
-        # One rounded composer with the actions inside it: attach, photo, video
-        # and GIF are quiet round glyphs on the field's left edge, and the send
-        # arrow sits in it on the right.  The word-buttons that used to occupy a
-        # whole row above the input are gone, so the conversation gets that
-        # space back.
         self.input = SafeLineEdit()
         self.input.setPlaceholderText(T("chat_placeholder"))
         self.input.setSendMethod = None  # type: ignore[attr-defined]
@@ -1644,9 +1526,6 @@ class ServerWindow(QDialog):
             btn.setText(T(key))
         layout.addWidget(self.composer)
 
-        # #Actions is a host-written log, not a chat.  The composer is replaced
-        # by this line while that channel is selected, so there is no input to
-        # type in and no attach button to press.
         self.actions_readonly = QLabel(T("actions_readonly_hint"))
         self.actions_readonly.setWordWrap(True)
         self.actions_readonly.setStyleSheet("color:#8b8f98; padding:8px 10px;")
@@ -1654,9 +1533,6 @@ class ServerWindow(QDialog):
         layout.addWidget(self.actions_readonly)
 
         # ── upload progress ─────────────────────────────────────────────────
-        # Files can now be arbitrarily large, so a send can take minutes.  A
-        # chat that shows nothing looks frozen, which is indistinguishable from
-        # a broken transfer — hence a real progress line.
         self.upload_bar = QProgressBar()
         self.upload_bar.setRange(0, 100)
         self.upload_bar.setValue(0)
@@ -1679,8 +1555,6 @@ class ServerWindow(QDialog):
         layout.addWidget(self.upload_bar)
         self._upload_connected = False
         try:
-            # Progress now arrives as a queued signal from the network thread
-            # (the upload loop no longer runs on the GUI thread).
             self.network.server_upload_progress.connect(self._on_upload_progress)
             self._upload_connected = True
         except Exception:  # noqa: BLE001 - progress is cosmetic, never fatal
@@ -1696,11 +1570,6 @@ class ServerWindow(QDialog):
         self._sync_members(self.server_data.get("members") or {})
 
         # ── connection watchdog ─────────────────────────────────────────────
-        # A dropped TCP link used to strand the member in a silent room: the
-        # window stayed open, nothing arrived, and the only way out was to
-        # close it and enter the FMS code again.  Any packet from the room
-        # refreshes ``_last_room_event``; when nothing has arrived for a while,
-        # the client quietly re-dials the host and re-sends its join.
         self._last_room_event = time.time()
         self._reconnect_notice_shown = False
         self._conn_timer = QTimer(self)
@@ -1721,7 +1590,6 @@ class ServerWindow(QDialog):
             except Exception:
                 logger.debug("field roles signal unavailable")
 
-        #: A half-typed line is per-room state, same as the unread count.
         self._draft_loading = False
         self._draft_timer = QTimer(self)
         self._draft_timer.setSingleShot(True)
@@ -1750,7 +1618,6 @@ class ServerWindow(QDialog):
         self.composer.retranslate()
         self.input.setPlaceholderText(T("chat_placeholder"))
         self.actions_readonly.setText(T("actions_readonly_hint"))
-        # The voice button reads "join" or "leave" depending on the session.
         self.btn_voice.setText(T("voice_leave") if self._voice_joined else T("voice_join"))
         self._update_voice_bar()
         if self._is_field:
@@ -1780,7 +1647,6 @@ class ServerWindow(QDialog):
             self._gif_picker.retranslate()
         for player in list(self._players):
             player.retranslate()
-        # Share tiles carry a translated placeholder, tooltip and viewer count.
         for tile in list(self._share_tiles.values()) + list(self._strip_tiles.values()):
             tile.retranslate()
 
@@ -1902,9 +1768,6 @@ class ServerWindow(QDialog):
                 getattr(self, tmr_attr).stop()
             except Exception:
                 pass
-        # Stop every animated GIF movie this window started; a QMovie left
-        # running after the window closed kept decoding and repainting into a
-        # destroyed viewport.
         try:
             if self._gif_handler is not None:
                 self._gif_handler.clear()
@@ -1941,7 +1804,6 @@ class ServerWindow(QDialog):
                     )
                 else:
                     self.upload_bar.setFormat(f"{name} — {T('upload_done')}")
-                # Let the finished state be read before it disappears.
                 QTimer.singleShot(2500, self._hide_upload_bar)
             else:
                 self.upload_bar.setFormat(
@@ -1977,8 +1839,6 @@ class ServerWindow(QDialog):
         if self._reconnect_notice_shown:
             return T("state_reconnecting")
         if time.time() - float(self._last_room_event or 0.0) > 45.0:
-            # Silence is what the rejoin loop reacts to; say so here too, rather
-            # than promising "connected" while it is being retried.
             return T("state_reconnecting")
         return T("state_connected")
 
@@ -2061,10 +1921,6 @@ class ServerWindow(QDialog):
         if sig == self._chan_sig:
             return
         self._chan_sig = sig
-        # The buttons stay visible for everyone in the room: the service is
-        # what refuses a non-creator, and hiding the tools hid them from the
-        # creator too (a window whose role bookkeeping is behind would show an
-        # empty sidebar with no way back).
         self.btn_add_chat.setVisible(True)
         self.btn_add_voice.setVisible(True)
         texts = [c for c in channels if c["kind"] == "text"]
@@ -2091,13 +1947,7 @@ class ServerWindow(QDialog):
                 if chan["id"] == current:
                     widget.setCurrentItem(item)
             widget.blockSignals(False)
-        # After the fill: the lists set their current item with signals
-        # blocked, so the edit buttons are armed here rather than by a signal.
         self._update_channel_buttons()
-        # The voice bar names the selected voice channel and carries the join
-        # button.  A Field starts with a voice channel selected, so the bar must
-        # be on screen from the first paint — hiding it until the user has
-        # already joined made the ГЧ look absent from the room.
         self._update_voice_bar()
         self._sync_actions_mode()
 
@@ -2281,8 +2131,6 @@ class ServerWindow(QDialog):
         if not self.svc.delete_channel(cid, server_id=self._select_room()):
             QMessageBox.warning(self, T("msg_err"), T("chan_creator_only"))
             return
-        # The open channel may be the one that just went away; ``_refresh_channels``
-        # falls back to the first channel of that kind and re-renders.
         self._chan_sig = None
         self._refresh_channels()
 
@@ -2334,8 +2182,6 @@ class ServerWindow(QDialog):
                 if creator.get("name"):
                     parts.append(T("fields_creator", name=creator["name"]))
         if self.is_admin or (is_field and hosting):
-            # A Field has no join code and nobody owns it; the useful part of
-            # this line is who is online right now.
             if not is_field:
                 parts.append(f"FMS: {code or T('info_none')}")
                 parts.append(
@@ -2397,9 +2243,6 @@ class ServerWindow(QDialog):
 
     def _open_boards(self) -> None:
         if self._boards_hub is not None:
-            # The hub shares the live boards dict, so re-showing it is enough.
-            # Building a second one would orphan the first: it stayed visible
-            # but stopped receiving board updates and retranslations.
             self._boards_hub.set_admin(self.is_admin)
             self._boards_hub.set_server_config(self.server_data.get("config", {}))
             self._boards_hub.show()
@@ -2531,8 +2374,6 @@ class ServerWindow(QDialog):
         """
         bar = getattr(self, "voice_bar", None)
         if bar is None or not self._is_field:
-            # Plain rooms keep their header buttons; the bar exists there but
-            # never enters a layout, so it must never be shown.
             return
         in_voice = self._voice_dialog is not None or self._voice_joined
         visible = in_voice or bool(self._voice_channel)
@@ -2599,8 +2440,6 @@ class ServerWindow(QDialog):
         payload = {"server_id": sid, "sub": "screen", "op": op, "nid": self.account.nid, **extra}
         packet = srv_proto.make_server_packet("voice", payload)
         if self.server_data.get("is_host"):
-            # The host relays it so members hear about the change; it acts on
-            # the local path itself and never needs to process its own packet.
             self.network.submit({"op": "relay_server", "server_id": sid, "packet": packet})
         else:
             self.network.submit(
@@ -2612,8 +2451,6 @@ class ServerWindow(QDialog):
             )
 
     def _toggle_screen_share(self) -> None:
-        # A raising slot aborts the whole PyQt6 process, and this path talks to
-        # webcam drivers, WASAPI and aiortc.  Report it instead of dying.
         try:
             if self._screen.broadcasting or self._grabber is not None:
                 self._stop_screen_share()
@@ -2637,16 +2474,11 @@ class ServerWindow(QDialog):
             QMessageBox.warning(self, T("msg_err"), T("screen_capture_unavailable"))
             return
         if self._is_field and not (self._voice_joined or self._voice_dialog is not None):
-            # The honest local answer to the host's gate: in a Field the
-            # demonstration is started from inside the ГЧ.
             QMessageBox.warning(self, T("msg_err"), T("screen_denied_not_in_voice"))
             return
         if self._share_kind == screen_svc.SHARE_CAMERA and (
             self._grabber is not None or self._screen.broadcasting
         ):
-            # A camera and a demonstration share the room's one broadcast slot
-            # per member.  The button the user just pressed wins, and the voice
-            # window must be told its camera went away rather than keep ticking.
             self._stop_screen_share()
         cfg = self.server_data.get("config") or {}
         allowed = screen_svc.can_broadcast(cfg, is_host=self.is_admin, snpid=self.account.snpid)
@@ -2673,18 +2505,11 @@ class ServerWindow(QDialog):
             microphone=bool(choice["microphone"]),
             fps=fps,
             audio_factory=make_system_audio_track if choice["system_audio"] else None,
-            # The device saved on the account (the same one the voice dialog
-            # offers as "use as default"), or None for the system default.
             mic_device=getattr(self.account, "input_device", None),
-            # Capture happens on this GUI thread; the track must queue frames
-            # onto the network loop, the one that actually runs.
             mic_loop=getattr(self.network, "_loop", None),
             on_quality_changed=self._on_screen_quality_changed,
         )
         if not result.get("ok"):
-            # ``reason`` says what actually failed (missing codec, track build,
-            # device error).  Showing only "components are required" made every
-            # broken share look like the same generic one.
             reason = str(result.get("reason") or "")
             logger.warning("screen capture failed: %s", reason or "unknown")
             QMessageBox.warning(
@@ -2693,8 +2518,6 @@ class ServerWindow(QDialog):
                 T("screen_capture_unavailable") + (f"\n\n{reason}" if reason else ""),
             )
             return
-        # Say plainly what could not be opened.  A share that silently publishes
-        # no microphone is indistinguishable from one where nobody can hear you.
         for note in result.get("notes") or []:
             key = {
                 "microphone-unavailable": "screen_mic_failed",
@@ -2705,8 +2528,6 @@ class ServerWindow(QDialog):
         self._grabber = self._build_grabber(result["source"], choice, fps)
         self._grabber.start()
         if self.is_admin:
-            # The host is the relay, so its own tracks go straight in: no
-            # WebRTC hop to itself, and therefore nothing NAT can break.
             audio_tracks = [t for t in (result["mic_track"], result["system_track"]) if t is not None]
             self.network.submit(
                 {
@@ -2721,8 +2542,6 @@ class ServerWindow(QDialog):
             )
             self.btn_screen.setText(T("screen_stop"))
             self.chat.append(system_html(T("screen_started_by", name=self.account.name)))
-            # Everybody else gets a window; the broadcaster must see their own
-            # stream too, otherwise "am I sharing?" has no visible answer.
             self._open_self_view(self.account.name)
             self.media_activity_changed.emit()
             return
@@ -2791,15 +2610,10 @@ class ServerWindow(QDialog):
         if camera:
             dialog = self._voice_dialog
             if dialog is not None and not sip.isdeleted(dialog) and dialog.camera_running:
-                # The host may have refused the stream or the user may have
-                # pressed the demonstration button; either way the voice window
-                # has to stop claiming it is broadcasting a face.
                 dialog.camera_stopped()
         self.media_activity_changed.emit()
 
     # ── room camera ─────────────────────────────────────────────────────────
-    #: Webcams do not need a demonstration's frame rate; ten frames a second is
-    #: a face in motion and costs a fraction of the encode a desktop does.
     CAMERA_FPS = 12
 
     def _start_room_camera(self, camera_index: int) -> Dict[str, Any]:
@@ -2919,8 +2733,6 @@ class ServerWindow(QDialog):
         )
         self._viewer.show()
         if self.is_admin:
-            # The host already holds the relayed track, so it can display it
-            # without opening a second connection to itself.
             self.network.submit(
                 {
                     "op": "screen_local_track",
@@ -2929,9 +2741,6 @@ class ServerWindow(QDialog):
                 }
             )
             return
-        # Only an offer for this broadcaster is answered from now on: a late
-        # offer for a stream we already switched away from would otherwise put
-        # the wrong picture in this window.
         self._screen.request_watch(nid)
         self._screen_send_control(screen_svc.OP_WATCH, target=nid)
 
@@ -2945,8 +2754,6 @@ class ServerWindow(QDialog):
         """
         self._viewer_nid = str(self.account.nid)
         if self._viewer is not None:
-            # Already showing our own stream: bring it forward rather than
-            # leaking a second window and a second frame-pump timer.
             self._viewer.set_title_key("screen_self_view_title")
             self._viewer.raise_()
             self._viewer.activateWindow()
@@ -2965,7 +2772,6 @@ class ServerWindow(QDialog):
         viewer.btn_repick.setVisible(True)
         viewer.repick_requested.connect(self._repick_source)
         viewer.show()
-        # Local frames, at the same cadence the capture runs.
         self._self_timer = QTimer(self)
         self._self_timer.setInterval(100)
         self._self_timer.timeout.connect(self._pump_self_frame)
@@ -3056,8 +2862,6 @@ class ServerWindow(QDialog):
 
     def _send_cursor(self, target: str, position) -> None:
         if position is None:
-            # The pointer left the picture: retract the marker rather than
-            # leaving a stale circle with our name on everybody's screen.
             self._emit_annotation(
                 target, mark="cursor", seq=self._stroke_seq, done=True, x=None, y=None,
             )
@@ -3086,7 +2890,6 @@ class ServerWindow(QDialog):
             if str(nid) and str(nid) != str(self.account.nid)
         ]
         if self.server_data.get("is_host") and str(target) == str(self.account.nid):
-            # The broadcast is local, so there is no control packet to relay.
             self.network.submit(
                 {
                     "op": "screen_set_blocked",
@@ -3169,8 +2972,6 @@ class ServerWindow(QDialog):
             pass
 
     def _on_pump_frame(self, rgb) -> None:
-        # Called from the asyncio thread; the viewer marshals it onto the GUI
-        # thread itself, which is the only place Qt may be touched.
         viewer = self._viewer
         if viewer is not None:
             viewer.show_frame(rgb)
@@ -3196,10 +2997,6 @@ class ServerWindow(QDialog):
     def _on_viewer_closed(self, nid: str) -> None:
         if self._viewer is None or (nid and nid != self._viewer_nid):
             return
-        # The window is already closing; what is left is telling the host.  Not
-        # doing so kept the host encoding a stream for nobody, and — since the
-        # host then still counted us as a viewer — reopening the same share
-        # showed a black window for good.
         self._close_viewer(keep_window=True)
 
     def _close_viewer(self, keep_window: bool = False, notify_host: bool = True) -> None:
@@ -3208,9 +3005,6 @@ class ServerWindow(QDialog):
         if timer is not None:
             timer.stop()
             timer.deleteLater()
-        # The own-stream window is fed from the local capture, so there is no
-        # relay session to unwind — sending UNWATCH for our own share would just
-        # tell the host to stop serving a viewer that never existed.
         target = self._viewer_nid
         own_stream = target == str(self.account.nid)
         if notify_host and target and not own_stream and not self.is_admin:
@@ -3236,17 +3030,12 @@ class ServerWindow(QDialog):
                 self._viewer.set_quality_degraded(bool(payload.get("degraded")))
             return
         if op == screen_svc.OP_ANNOTATE:
-            # Somebody is marking on a broadcast.  Show it on whichever window
-            # has that stream open — the viewer, or the broadcaster's own view.
             target = str(payload.get("target") or "")
             if self._viewer is not None and self._viewer_nid == target:
                 if (
                     str(payload.get("nid") or "") == str(self.account.nid)
                     and str(target) == str(self.account.nid)
                 ):
-                    # Our own stroke relayed back to us by the host.  It was
-                    # already applied when it was sent; drawing it twice would
-                    # double every line the broadcaster makes.
                     return
                 self._viewer.apply_annotation(payload)
             return
@@ -3277,8 +3066,6 @@ class ServerWindow(QDialog):
             dlg.update_shares(self._screen_shares)
         for nid in sorted(self._screen_shares.keys() - previous.keys()):
             if nid == self.account.nid:
-                # Our own button press already said it; the host echoing the
-                # roster back would print the same line a second time.
                 continue
             share = self._screen_shares.get(nid) or {}
             name = str(share.get("name") or T("member_unknown"))
@@ -3291,9 +3078,6 @@ class ServerWindow(QDialog):
         for nid in sorted(previous.keys() - self._screen_shares.keys()):
             if nid == self.account.nid:
                 continue
-            # The record is gone by now, so the kind has to come from the copy
-            # of the roster it was still in: "turned their camera off" and
-            # "stopped sharing their screen" are different pieces of news.
             old = previous.get(nid) or {}
             key = (
                 "voice_camera_stopped"
@@ -3301,16 +3085,11 @@ class ServerWindow(QDialog):
                 else "screen_stopped_by"
             )
             self.chat.append(system_html(T(key, name=self._screen_name_for(nid))))
-        # A stream we were watching just ended: say so rather than leaving a
-        # frozen picture on screen that looks like a hang.
         if self._viewer_nid and self._viewer_nid not in self._screen_shares:
             if self._viewer is not None:
                 self._viewer.set_status(T("screen_ended"))
             self._close_viewer(keep_window=True, notify_host=False)
             return
-        # The open window follows the live counts: a viewer sees who else is
-        # there, and the broadcaster sees their own audience in their
-        # self-view — "how many and who" straight from the room state.
         if self._viewer is not None and self._viewer_nid in self._screen_shares:
             share = self._screen_shares.get(self._viewer_nid) or {}
             names = [
@@ -3399,8 +3178,6 @@ class ServerWindow(QDialog):
                 tile = ScreenThumbnail(nid, str(share.get("name") or T("member_unknown")))
                 tile.setObjectName("screenStripTile")
                 tile.clicked.connect(self._watch_share)
-                # Insert just after the "LIVE" label (index 1) so tiles stay
-                # left of the trailing spacer.
                 self._strip_layout.insertWidget(1, tile)
                 self._strip_tiles[nid] = tile
             tile.set_audio(list(share.get("audio") or []))
@@ -3503,7 +3280,6 @@ class ServerWindow(QDialog):
         file_path = Path(path)
         cfg = self.server_data.get("config", {})
         max_bytes = int(cfg.get("max_file_bytes", 0) or 0)
-        # The administrator's limit is the only ceiling; no hard 25 MB cap.
         effective_max = SERVER_CHUNK_MAX_BYTES if max_bytes <= 0 else max_bytes
         size = self._picked_size(file_path)
         if size is None:
@@ -3524,7 +3300,6 @@ class ServerWindow(QDialog):
         if inline:
             self._pending_attach["raw_bytes"] = raw
         else:
-            # Streamed from disk: a multi-gigabyte file must never be resident.
             self._pending_attach["file_path"] = str(path)
         self.btn_attach.setText(file_path.name[:14])
 
@@ -3557,9 +3332,6 @@ class ServerWindow(QDialog):
             return
         att = {"name": file_path.name, "size": size}
         if is_gif:
-            # An animated GIF arrives as a still frame when it is labelled as a
-            # photo; the picker labels it is_gif, and the Photo button must not
-            # be a worse path than the picker.
             att["is_gif"] = True
             att["is_photo"] = False
         else:
@@ -3597,9 +3369,6 @@ class ServerWindow(QDialog):
             )
             return
         att: dict = {"name": file_path.name, "size": size, "is_photo": False, "is_video": True}
-        # Probed from disk for every size: only the container headers are read,
-        # so the length limit applies to large videos too (it used to be checked
-        # for the inline ones only).
         info = probe_video(path=file_path)
         if not info:
             QMessageBox.warning(self, T("msg_err"), T("video_failed"))
@@ -3612,7 +3381,6 @@ class ServerWindow(QDialog):
         att["width"] = int(info.get("width", 0))
         att["height"] = int(info.get("height", 0))
         if size > SERVER_INLINE_ATTACHMENT_BYTES:
-            # Streamed from disk: a large video is never resident in memory.
             att["file_path"] = str(path)
         else:
             data = self._read_picked_file(file_path, True)
@@ -3627,13 +3395,7 @@ class ServerWindow(QDialog):
         if not self.server_data.get("config", {}).get("gifs_enabled", True):
             QMessageBox.warning(self, T("msg_err"), T("gif_disabled"))
             return
-        # Reopening replaces the previous picker instead of leaking one dialog
-        # per click.  The picker is created with WA_DeleteOnClose, so by the
-        # time we get here the C++ object may already be gone while the Python
-        # attribute still points at it — calling .close() on that raises
-        # "wrapped C/C++ object has been deleted", which is what made the
-        # second click on the GIF button look like a crash.  ``destroyed``
-        # normally clears the reference for us; this guard covers the rest.
+        # Reopening replaces the previous picker instead of leaking one dialog per click.
         if self._gif_picker is not None:
             try:
                 self._gif_picker.close()
@@ -3646,8 +3408,6 @@ class ServerWindow(QDialog):
         )
         picker.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         picker.gif_chosen.connect(self._send_gif)
-        # ``destroyed`` is emitted while the C++ object is being torn down, so
-        # the reference must be dropped here rather than left dangling.
         picker.destroyed.connect(lambda *_args: self._forget_gif_picker(picker))
         self._gif_picker = picker
         picker.show()
@@ -3669,9 +3429,6 @@ class ServerWindow(QDialog):
         if not key:
             return
         self.account.gif_api_key = key
-        # The picker labels the key with its vendor before emitting; persist
-        # both, or a saved Giphy key would be re-attributed to Klipy (the
-        # legacy default) after a restart and rejected by the wrong API.
         provider = str(getattr(self.account, "gif_provider", "") or "").strip().lower()
         try:
             from finet.services import gif_service
@@ -3724,12 +3481,6 @@ class ServerWindow(QDialog):
             if not name.lower().endswith(".gif"):
                 name += ".gif"
             # Hand the bytes over as ``raw_bytes``, not an inline ``data_b64``.
-            # base64-encoding a GIF the size the picker allows (up to 20 MB) ran
-            # on the GUI thread and froze the window; worse, send_chat decoded
-            # it straight back to bytes for the chunked transfer.  Passing the
-            # raw buffer lets a big GIF ride the chunk path — encoded per chunk
-            # on the network thread — and a small one encode once, off the
-            # click slot's critical path.
             attachment = {
                 "name": name,
                 "size": len(data),
@@ -3782,8 +3533,6 @@ class ServerWindow(QDialog):
         if not MULTIMEDIA_AVAILABLE:
             QMessageBox.warning(self, T("msg_err"), T("video_playback_unavailable"))
             return
-        # A file we sent ourselves is on disk and carries no base64 copy, so it
-        # is played from its path instead of being materialised in memory.
         local = str(att.get("local_path") or "")
         if local and Path(local).is_file():
             self._show_player(
@@ -3818,9 +3567,6 @@ class ServerWindow(QDialog):
         if nid == str(self.account.nid):
             return self.account.public_profile(include_media=True)
         profile = dict(self._member_profiles.get(nid) or {})
-        # The roster snapshot carries the pictures.  Merge it under the
-        # message cache: chat packets have the newest status text, while only
-        # the snapshot has avatar/banner.
         for candidate in (self.server_data.get("members") or {}).values():
             if str(candidate.get("nid") or "") != nid:
                 continue
@@ -3847,8 +3593,6 @@ class ServerWindow(QDialog):
             self._open_profile(nid)
 
     def _render_msg(self, payload: dict, is_own: bool = False) -> None:
-        # Before the id bookkeeping: a line remembered as "already drawn" while
-        # another channel was open would never appear in its own channel.
         if self._is_field and self._msg_channel(payload) != self._channel:
             return
         msg_id = str(payload.get("id") or "")
@@ -3857,9 +3601,6 @@ class ServerWindow(QDialog):
                 return
             self._rendered_msg_ids.add(msg_id)
         sender_nid = str(payload.get("sender_nid") or "")
-        # A member's own line comes back through the host's history; rendering
-        # it is only wrong when the very same line is already on screen, and
-        # the id check above already covers that.
         if sender_nid and sender_nid == str(self.account.nid):
             is_own = True
         if payload.get("kind") == "system" or payload.get("sender") == "system":
@@ -3881,9 +3622,6 @@ class ServerWindow(QDialog):
                     "mood_label": str(payload.get("mood_label") or cached.get("mood_label") or ""),
                 }
             )
-            # Chat packets from a current client name all of these; an explicit
-            # empty value is a clear.  An omitted field (an older client) keeps
-            # whatever the roster snapshot said.
             for field in ("gender", *EMPTY_CLEARS_PROFILE_FIELDS):
                 if field in payload:
                     if field == "favorite_games":
@@ -3905,8 +3643,6 @@ class ServerWindow(QDialog):
             )
         if payload.get("attachment"):
             att = payload["attachment"]
-            # GIFs get a live animated object when the renderer is available;
-            # everything else (and the fallback) goes through the shared HTML.
             if attachment_kind(att) == "gif" and self._append_gif(att):
                 pass
             else:
@@ -3920,9 +3656,6 @@ class ServerWindow(QDialog):
         )
 
     def _sync_members(self, members: dict) -> None:
-        # The list owns the tiles it holds, so clearing it destroys them; the
-        # Python-side references have to go at the same moment or they would
-        # point at deleted C++ objects.
         self._share_tiles.clear()
         self.members.clear()
         if not members:
@@ -3945,10 +3678,6 @@ class ServerWindow(QDialog):
             return
         cached = self._member_profiles.setdefault(nid, {"nid": nid})
         incoming = dict(profile)
-        # A rich member snapshot always names avatar/banner; an empty value is
-        # a removal.  Lean payloads omit the keys and keep what we have.  The
-        # same holds for status/description/mood: our snapshots always name
-        # them, so an empty string is how a cleared field arrives.
         for field in ("avatar", "banner", *EMPTY_CLEARS_PROFILE_FIELDS):
             if field in incoming:
                 value = incoming[field]
@@ -3963,9 +3692,6 @@ class ServerWindow(QDialog):
         })
         label = _member_label(profile, is_self=nid == self.account.nid)
         bare = _member_label(profile)
-        # The icon draws from the *cached* profile: a snapshot that names no
-        # avatar keeps the picture we already have instead of dropping to the
-        # initial tile.  In Modern-like it is the picture that shows.
         avatar = str(cached.get("avatar") or profile.get("avatar") or "")
         who = str(profile.get("name") or cached.get("name") or nid)
         for i in range(self.members.count()):
@@ -3991,7 +3717,6 @@ class ServerWindow(QDialog):
         sid = (packet.get("payload") or {}).get("server_id")
         if sid and sid != self.server_data.get("id"):
             return
-        # Any room traffic is proof the link to the host is alive.
         self._last_room_event = time.time()
         self._rejoin_attempts = 0
         if self._reconnect_notice_shown:
@@ -4080,10 +3805,6 @@ class ServerWindow(QDialog):
         elif kind == "screen":
             self._apply_screen_payload(payload)
         elif kind == "voice":
-            # Screen signalling rides the voice envelope.  Routing it before
-            # the voice handler keeps a screen offer from being mistaken for a
-            # call and opening a voice session for a viewer who only wanted to
-            # watch.
             if payload.get("sub") == "signal" and self._screen.handle_signal(payload):
                 return
             self._apply_voice_payload(payload)
@@ -4117,9 +3838,6 @@ class ServerWindow(QDialog):
         self._rejoin_attempts += 1
         if self._rejoin_attempts >= self.HOST_GONE_AFTER_ATTEMPTS:
             if self.server_data.get("field"):
-                # A Field never dies with its caretaker.  Ask for a fresh
-                # election and keep the window open for the next host instead
-                # of marking the room gone for good.
                 self._rejoin_attempts = 0
                 try:
                     self.network.submit({"op": "refresh_fields", "force": True})
@@ -4154,17 +3872,11 @@ class ServerWindow(QDialog):
         if url_str.startswith(PROFILE_HREF_PREFIX):
             self._open_profile_link(url_str)
             return
-        # The video poster opens the player; the file link underneath saves the
-        # original bytes.  Keeping them apart means one click never does the
-        # wrong thing.
         if url_str.startswith(VIDEO_HREF):
             att = attachment_by_id(self._attachments, url_str[len(VIDEO_HREF) :])
             if att:
                 self._open_video(att)
             return
-        # Attachments are rendered with a custom "finet-file:<id>" href; older
-        # builds used "file:<base64>:<name>". Accept both so clicking a file
-        # name actually saves it.
         if not url_str.startswith(("finet-file:", "file:")):
             return
         try:
@@ -4258,7 +3970,6 @@ class FieldAdminPanel(QDialog):
         item = self.channels.currentItem()
         cid = str(item.data(Qt.ItemDataRole.UserRole) or "") if item else ""
         has = bool(cid)
-        # #Actions is fixed: the protocol refuses both edits as well.
         locked = cid == srv_proto.ACTIONS_CHANNEL
         self.btn_rename.setEnabled(has and not locked)
         self.btn_delete.setEnabled(has and not locked)
@@ -4367,8 +4078,6 @@ class AdminPanel(QDialog):
         self.screen_mode.setCurrentIndex(
             max(0, self.screen_mode.findData(screen_svc.screen_mode(config)))
         )
-        # The mode is meaningless with sharing switched off, so it follows the
-        # master switch instead of silently keeping a value nobody can see.
         self.screen_mode.setEnabled(self.enable_screen.isChecked())
         self.enable_screen.toggled.connect(self.screen_mode.setEnabled)
         self.is_public = QCheckBox()
@@ -4399,8 +4108,6 @@ class AdminPanel(QDialog):
         layout.addRow(T("admin_boards_admin_only"), self.boards_admin_only)
         layout.addRow(T("admin_public"), self.is_public)
         layout.addRow(T("admin_guests_see_fms"), self.guests_see_fms)
-        # The panel writes nothing until "apply" — so say when something is
-        # pending instead of letting a moved slider look like it took effect.
         self.unsaved = UnsavedBar(self._save)
         layout.addRow(self.unsaved)
         layout.addRow(export_btn)
@@ -4456,21 +4163,10 @@ class ServersView(QWidget):
         self.network = network
         self.svc = server_service
         self.board_service = board_service
-        # Needed to persist per-account choices made from inside a room (the
-        # audio devices, the GIF key).  Without it those saves raise and the
-        # setting silently does not stick.
         self.password = password
         self._windows: Dict[str, ServerWindow] = {}
-        #: Unread counts per room, keyed by server id.  They come from the same
-        #: per-chat state table the private chats use, so a room keeps counting
-        #: while its window is closed and survives a restart.
         self._unread: Dict[str, int] = {}
-        #: Room id -> the line the user was typing there, restored when the
-        #: room is opened again.
         self._drafts: Dict[str, str] = {}
-        # Rooms are read on the network thread, which runs asyncio and owns no
-        # Qt event loop — a signal is the only way for its answer to reach this
-        # thread, so the view connects to it itself.
         try:
             self.network.servers_restored.connect(self.on_restored_servers)
         except Exception:
@@ -4568,11 +4264,7 @@ class ServersView(QWidget):
         self.btn_refresh_public.setText(T("refresh"))
         self.btn_refresh_public.setToolTip(T("refresh_hint"))
         self.btn_join_public.setText(T("join_public_selected"))
-        # Room rows carry a translated "(host)" suffix, so the list is rebuilt
-        # rather than patched.
         self._refresh_list()
-        # The status line is redrawn from the list we already hold; waiting for
-        # the next network round would leave the old language up indefinitely.
         found = self.public_servers.count()
         self.public_status.setText(T("public_servers_found", count=found) if found else "")
         for window in self._windows.values():
@@ -4624,9 +4316,6 @@ class ServersView(QWidget):
         """Re-ask the network which servers exist, not just what we cached."""
         self.btn_refresh_public.setEnabled(False)
         self.public_status.setText(T("refreshing"))
-        # A forced round waits on handshakes, so its answer can simply never
-        # come.  The periodic timer keeps the list alive; the button must not
-        # stay dead because one peer did not answer.
         QTimer.singleShot(8000, self._end_public_refresh)
         self.network.submit({"op": "refresh_public_servers", "force": True})
 
@@ -4696,13 +4385,8 @@ class ServersView(QWidget):
         current = self.servers.currentItem()
         if current:
             selected_sid = current.data(Qt.ItemDataRole.UserRole) or ""
-        # Fields are rooms too, but they live in their own tab: showing them
-        # here as well would make the user think there are two copies.
         rows = [(sid, server) for sid, server in self.svc.active.items() if not server.get("field")]
-        # Rebuilding the rows means destroying them; that happened on every
-        # language switch and every room-list update, and it is where a native
-        # crash surfaced.  With the same rooms on screen only their captions
-        # change, so the rows are rewritten in place.
+        # Rebuilding the rows means destroying them; that happened on every language switch and every room-list updat...
         same_rows = self.servers.count() == len(rows) and all(
             (self.servers.item(i).data(Qt.ItemDataRole.UserRole) or "") == sid
             for i, (sid, _server) in enumerate(rows)
@@ -4808,9 +4492,6 @@ class ServersView(QWidget):
             return
         for sid, server in list(self.svc.active.items()):
             if server.get("is_host") or server.get("field"):
-                # A Field outlives its caretaker: the election names the next
-                # online member and that one reopens the room, so a dropped
-                # link is a failover, not an eviction.
                 continue
             if str(server.get("host_peer") or "") == peer_id:
                 window = self._windows.get(sid)
@@ -4826,8 +4507,6 @@ class ServersView(QWidget):
             return
         server = self.svc.active.get(sid) or {}
         if server.get("field"):
-            # The room entry has to survive: losing the caretaker is how a
-            # Field changes hands.  Only this window goes away.
             window = self._windows.pop(sid, None)
             if window is not None:
                 try:
@@ -4893,7 +4572,6 @@ class ServersView(QWidget):
                 window.raise_()
                 window.activateWindow()
         except DuplicateServerError as exc:
-            # Already in that room: open it instead of duplicating the record.
             sid = str(exc.value or "")
             window = self._ensure_window(sid) if sid else None
             if window is not None:
@@ -4924,8 +4602,5 @@ class ServersView(QWidget):
             window = self._ensure_window(sid)
             if window:
                 window.on_packet(peer_id, packet)
-            # Rebuilding the list on every packet (voice state, screen state,
-            # each file chunk) kept the GUI thread busy for nothing; only these
-            # change what the list shows.
             if packet.get("action") in ("join_ok", "admin"):
                 self._refresh_list()

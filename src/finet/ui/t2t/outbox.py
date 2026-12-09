@@ -36,8 +36,6 @@ STATUS_COLORS = {
     "failed": "#d93025",
 }
 
-#: Rows that are worth another attempt.  "read" is finished; "delivered" only
-#: waits for the peer to open the chat, and deleting the row would hide that.
 RETRYABLE = frozenset({"queued", "sent", "failed"})
 
 PERIOD_DAYS = (0, 1, 7, 14, 30, 365)

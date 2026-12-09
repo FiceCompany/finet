@@ -1,9 +1,6 @@
 """Embedded multi-language banword corpus for Fi.BayEvery."""
 from __future__ import annotations
 
-# Substantial moderation lists (profanity / insults / common chat abuse).
-# Used as fallback when resources/banwords/*.txt are thin or missing.
-
 DEFAULTS: dict[str, list[str]] = {
     "ru": [
         "хуй", "хуя", "хуе", "хуи", "хуё", "хуйня", "хуевый", "хуесос", "хуеплёт",

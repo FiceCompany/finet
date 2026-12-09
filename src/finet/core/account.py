@@ -62,13 +62,8 @@ LOCKED_FIELDS = frozenset(
     }
 )
 
-#: "Argument not supplied" marker for :func:`update_mutable_profile`.  Needed
-#: because ``None`` is a legitimate value for the audio-device fields.
 _UNSET = object()
 
-#: Networks that can be added on top of the selected connection method.  The
-#: public DHT is not here because it is the base of ``dht``/``auto``; bootstrap,
-#: Fi.Connections and the user's own server are the optional extras.
 NETWORK_EXTRAS = (TRANSPORT_BOOTSTRAP, TRANSPORT_CONNECTIONS, TRANSPORT_SERVER)
 
 
@@ -78,20 +73,12 @@ def clean_network_tokens(values) -> List[str]:
     return [token for token in NETWORK_EXTRAS if token in wanted]
 
 
-#: Short presence line shown in the profile card.  Kept deliberately tiny: it
-#: sits next to the nickname in chat lists and is not a second description.
 STATUS_MAX_CHARS = 12
-#: The profile description under the status line.
 DESCRIPTION_MAX_CHARS = 75
-#: Mood caption shown in the avatar's corner and in its tooltip.
 MOOD_MAX_CHARS = 16
 
-#: Pronouns offered at registration.  ``none`` means the line is omitted.
 GENDERS = ("none", "she/her", "he/him", "nb")
 
-#: Profile fields our messages always name, where an empty string means the
-#: user cleared the field.  Media keys are not listed: only rich profiles carry
-#: pictures, so a missing key there is different from an empty one.
 EMPTY_CLEARS_PROFILE_FIELDS = frozenset(
     {"status", "description", "mood_color", "mood_label", "favorite_games"}
 )
@@ -157,146 +144,65 @@ class Account:
     linklocal: str
     identity_salt: str
     peer_pub: str
-    peer_priv_enc: str  # hex of AES-encrypted peer private key (key from password)
-    ecdh_pub: str = ""  # X25519 public key for Fi.t2t E2EE
-    #: Signature of ``nid|ecdh_pub`` under the identity signing key, and that
-    #: key's public half.  Derived at login from the unlocked secret; a profile
-    #: that carries both lets a receiver check the encryption key was not
-    #: swapped on the way through cleartext presence.
+    peer_priv_enc: str
+    ecdh_pub: str = ""
     ecdh_sig: str = ""
     sign_pub: str = ""
-    snpid: str = ""  # Fi.snpID: 9 digits + 2 latin letters
+    snpid: str = ""
     theme: str = "Dark"
     lang: str = "RU"
-    #: Installed font family used for the whole interface.  Empty keeps the
-    #: system/theme font; anything else is applied at sign-in and on save.
     interface_font: str = ""
     status: str = "online"
     description: str = ""
-    #: Pronouns picked at registration.  Immutable, like the nickname colour:
-    #: it is part of the identity the account was registered with.
     gender: str = "none"
-    #: Colour and caption of the mood dot on the avatar's corner.
     mood_color: str = ""
     mood_label: str = ""
-    #: JPEG bytes as base64.  ``.fdbt`` is encrypted as a whole, so these are
-    #: never written to disk in the clear; empty means "no picture".
     avatar: str = ""
     banner: str = ""
-    #: Up to 15 favourite games: ``{"name", "custom", "banner"}`` dicts.
     favorite_games: List[Dict[str, Any]] = field(default_factory=list)
     ip: str = ""
     servers: List[str] = field(default_factory=list)
     my_servers: List[Dict[str, Any]] = field(default_factory=list)
     notify_sound: str = "reg-notif-sound.ogg"
-    #: Ringtone for incoming calls.  Separate from notifications because a
-    #: call sound is allowed to be longer and should be recognisable.
     call_sound: str = "reg-call-sound.ogg"
-    #: Per-source notification preferences (master switch + individual modules).
     notify_enabled: bool = True
     notify_t2t: bool = True
     notify_calls: bool = True
     notify_servers: bool = True
     notify_fields: bool = True
-    #: Window/taskbar/tray icon: a catalogue token, ``custom:<file>`` or empty
-    #: for the shipped default.
     app_icon: str = ""
     bootstrap_peers: List[str] = field(default_factory=list)
     saved_networks: List[Dict[str, Any]] = field(default_factory=list)
     active_network_id: str = ""
     bootstrap_enabled: bool = False
-    # Folder for received files.  Empty means "use the default `files` folder
-    # next to the executable"; a relative value is resolved against that root.
     downloads_dir: str = ""
-    # How this node finds other Fi.Net nodes on the internet.  ``"dht"`` joins
-    # the public global mesh, ``"bootstrap"`` uses the configured bootstrap
-    # nodes only, ``"connections"`` stays inside the Fi.Connections overlays.
-    # Bootstrap and Fi.Connections are alternatives to the global mesh and are
-    # therefore off unless explicitly selected.
     transport_mode: str = "dht"
-    #: Which DHT network to use: ``"mainline"`` (the public BitTorrent DHT) or
-    #: ``"custom"`` with an explicit router list.
     dht_network: str = "mainline"
     dht_routers: List[str] = field(default_factory=list)
-    #: Extra DHT routers used in *every* DHT mode, on top of the selected
-    #: network.  The public Mainline routers stay available, so a user can be
-    #: on Mainline and their own seed list at the same time instead of having
-    #: to trade one for the other.
     dht_servers: List[str] = field(default_factory=list)
-    #: Discover through every method at once (Mainline DHT, bootstrap group,
-    #: Fi.Connections overlays and the user's own server) instead of picking
-    #: one.  Each room and BayEvery then says which network carried it.
     multi_network: bool = False
-    #: Extra networks joined on top of the selected method, in a stable order.
-    #: ``None`` means "not chosen yet" and keeps the legacy union (public DHT
-    #: plus Fi.Connections, plus a configured bootstrap group and own server).
     active_networks: Optional[List[str]] = None
-    #: ``host:port`` of the user's own Fi.Net server, for ``transport_mode``
-    #: ``"server"`` ("Your Server").
     own_server: str = ""
-    #: Whether the Fi.Connections tab is shown.  Off by default: it is an
-    #: advanced tool, enabled in Settings (or by choosing it as the network).
     connections_tab: bool = False
-    #: Hide window to system tray instead of exiting when closing MainHub.
     minimize_to_tray: bool = True
-    #: Optional user-configured TURN/STUN relays (`turn:user:pass@host:port`).
     turn_servers: List[str] = field(default_factory=list)
-    #: Optional user-created UI theme palette overrides (post-login only).
     custom_theme: Optional[Dict[str, Any]] = None
-    #: Set once the user has picked a connection method in Network settings, so
-    #: the method chooser is shown first only until then.
     network_setup_done: bool = False
-    #: Ask the local router to forward the Fi.Net port (UPnP / NAT-PMP).
     nat_enabled: bool = True
-    #: Offer to relay for nodes that cannot accept inbound connections.  On by
-    #: default: the mesh only works for hard-NAT users if somebody carries them,
-    #: and a node that cannot be dialled cannot be a relay anyway.
     relay_enabled: bool = True
-    #: Free GIF catalogue key, entered in Settings.  Empty keeps the keyless
-    #: Wikimedia/Openverse catalogues — which are an *archive*, excellent for
-    #: engravings and diagrams and useless for reaction GIFs.  The key is what
-    #: unlocks a modern meme library.  The provider it belongs to is
-    #: ``gif_provider`` (``giphy`` or ``klipy``).
     gif_api_key: str = ""
-    #: Which keyed catalogue the GIF key unlocks: ``giphy`` or ``klipy``.
-    #: **Empty means "not chosen yet", which is not the same as Giphy.**  Every
-    #: key saved before this selector existed was a KLIPY key, so defaulting to
-    #: Giphy silently handed those users' keys to a catalogue that rejects them
-    #: — and the strict keyed mode then hid the keyless fallback, so the picker
-    #: showed nothing at all.  Only an explicit choice writes a value here.
     gif_provider: str = ""
-    #: Audio devices to use for this account, as ``sounddevice`` indices.
-    #: ``None`` means "whatever the system default is".  Stored so a chosen
-    #: device is used everywhere the account opens a microphone or a speaker —
-    #: voice, screen sharing — instead of having to be re-picked in each dialog
-    #: (and instead of silently falling back to the wrong device).
     input_device: Optional[int] = None
     output_device: Optional[int] = None
-    #: Selected camera by OpenCV index.  ``None`` means the first available.
     camera_device: Optional[int] = None
-    #: Account-file KDF.  2 is the historical PBKDF2 container (FDBT1/FDBT2);
-    #: 3 is scrypt + HKDF key separation (FDBT3).  Kept in the encrypted
-    #: payload so old accounts keep working and new saves can migrate.
     kdf_version: int = 2
     kdf_params: str = ""
-    #: This installation's row in the account's device mesh.  The id is random
-    #: rather than derived from the machine, so a reinstall is a new device
-    #: instead of impersonating the old one.
     device_id: str = ""
     device_name: str = ""
     device_platform: str = ""
-    #: This installation's own signing key, so a device can prove it is the
-    #: subject of its certificate without ever exposing the master key.  The
-    #: seed is wrapped by the account file key and bound to nid+device_id.
     device_pub: str = ""
     device_priv_enc: str = ""
-    #: Devices paired to this account, each signed by the master key.  Storing
-    #: the certificate (not just the id) lets another device prove membership
-    #: without contacting this one.
     devices: List[Dict[str, Any]] = field(default_factory=list)
-    #: Epoch seconds of the last created Field, from network time when it can
-    #: be reached and from the local clock otherwise.  Zero means "never
-    #: created one".
     field_created_ts: float = 0.0
 
     def public_profile(self, include_media: bool = False) -> Dict[str, Any]:
@@ -326,17 +232,11 @@ class Account:
         if getattr(self, "device_id", ""):
             profile["device_id"] = str(self.device_id)
         if self.ecdh_pub and self.ecdh_sig and self.sign_pub:
-            # Public data only: the signature proves the encryption key was
-            # published by whoever holds the identity signing key.
             profile["ecdh_sig"] = self.ecdh_sig
             profile["sign_pub"] = self.sign_pub
         if include_media:
-            # Both keys are always present on a media-carrying profile.  An
-            # empty value therefore means "removed", which a peer can tell
-            # apart from a lean message that simply never mentioned pictures.
             profile["avatar"] = self.avatar or ""
             profile["banner"] = self.banner or ""
-            # Always named on a media profile, so an empty list means "cleared".
             profile["favorite_games"] = clean_games(self.favorite_games)
         return profile
 
@@ -347,7 +247,6 @@ class Account:
     def from_dict(cls, data: Dict[str, Any]) -> "Account":
         known = {f.name for f in cls.__dataclass_fields__.values()}  # type: ignore[attr-defined]
         filtered = {k: v for k, v in data.items() if k in known}
-        # defaults for missing lists
         filtered.setdefault("servers", [])
         filtered.setdefault("my_servers", [])
         filtered.setdefault("bootstrap_peers", [])
@@ -498,8 +397,6 @@ def _read_container(path: Path, password: str) -> tuple[int, Dict[str, Any]]:
             raise ValueError("Truncated .fdbt file")
         salt = raw[6:params_offset]
         n, r, p = struct.unpack(">IBB", raw[params_offset:params_offset + 6])
-        # Validate before touching scrypt: these numbers come from a file a
-        # stranger can hand us, and an absurd N would allocate for minutes.
         n, r, p = validate_scrypt_params(n, r, p)
         header = raw[:params_offset + 6]
         blob = raw[params_offset + 6:]
@@ -510,10 +407,6 @@ def _read_container(path: Path, password: str) -> tuple[int, Dict[str, Any]]:
         data.setdefault("kdf_params", account_kdf_parameters(n, r, p))
         return 3, data
     if raw.startswith(b"FDBT2"):
-        # The length byte and the salt are read straight out of the file, so a
-        # truncated or forged container must be rejected here rather than raising
-        # IndexError from the slice below: callers expect ValueError, and an
-        # IndexError escapes the "wrong password" handling entirely.
         if len(raw) < 6:
             raise ValueError("Truncated .fdbt file")
         salt_length = raw[5]
@@ -525,7 +418,6 @@ def _read_container(path: Path, password: str) -> tuple[int, Dict[str, Any]]:
         plaintext = aes_decrypt(key, blob, aad=b"finet.fdbt.v1")
         return 2, json.loads(plaintext.decode("utf-8"))
     if raw.startswith(b"FDBT1"):
-        # The original layout: a fixed 16-byte salt, no length byte.
         if len(raw) < 21 + 28:
             raise ValueError("Truncated .fdbt file")
         salt = raw[5:21]
@@ -561,7 +453,6 @@ def _write_account(
         payload = json.dumps(account.to_dict(), ensure_ascii=False).encode("utf-8")
         key = derive_key(password, salt)
         blob = aes_encrypt(key, payload, aad=b"finet.fdbt.v1")
-        # Format: magic + salt length + salt + ciphertext.
         packed = b"FDBT2" + bytes([len(salt)]) + salt + blob
     _atomic_write(path, base64.b64encode(packed))
     return path
@@ -619,8 +510,6 @@ def register_account(
     ecdh_pub = public_key_b64(peer_priv)
     snpid = generate_snpid(seed)
 
-    # The identity private key is protected by the FDBT3 file key and bound to
-    # the nID, so a blob copied from another account cannot be unlocked.
     peer_priv_enc = aes_encrypt(file_key, peer_priv, aad=_peer_priv_aad(nid)).hex()
 
     from finet.core import devices_mesh
@@ -652,9 +541,6 @@ def register_account(
     )
     ensure_device_identity(account, password)
     _attach_ecdh_signature(account, peer_priv)
-    # The signed row has to wait for ``sign_pub``: ``add_device`` verifies the
-    # certificate against it.  A brand-new account therefore starts with its
-    # own device already trusted, not only after the first login.
     devices_mesh.ensure_own_certificate(account, password)
     save_account(account, password)
     return account
@@ -671,8 +557,6 @@ def save_account(account: Account, password: str) -> Path:
         if existing_version >= 3 and version < 3:
             version = 3
             account.kdf_version = 3
-        # A login migration legitimately changes the verifier and re-wraps the
-        # identity key; every other locked field must still match exactly.
         allow_migration_change = version >= 3 and existing_version < 3
         for field in LOCKED_FIELDS:
             if allow_migration_change and field in {"password_hash", "peer_priv_enc"}:
@@ -746,9 +630,6 @@ def login_account(path: Path, password: str, *, persist: bool = True) -> Account
         account.kdf_params = data.get("kdf_params", "")
         _migrate_account_to_v3(account, password, path)
     account.ip = _local_ip()
-    # ``status`` is a user-authored profile line, not the transport's presence
-    # state.  Resetting it here silently erased whatever the user had typed in
-    # Settings on every login, so the field never survived a restart.
     material = b""
     if not account.ecdh_pub:
         try:
@@ -763,9 +644,6 @@ def login_account(path: Path, password: str, *, persist: bool = True) -> Account
             except Exception:
                 material = b""
         _attach_ecdh_signature(account, material)
-    # Accounts created before the device mesh have no device row.  Giving them
-    # one here (and persisting it) means the id stays stable across restarts
-    # instead of being minted anew on every login.
     from finet.core import devices_mesh
 
     before = (
@@ -780,10 +658,6 @@ def login_account(path: Path, password: str, *, persist: bool = True) -> Account
         account, devices_mesh.current_platform(), devices_mesh.default_device_name()
     )
     ensure_device_identity(account, password)
-    # A signed row for this installation is what lets the other devices trust
-    # it.  Accounts created before the mesh (and files restored from a backup
-    # of an older version) lack one, so login backfills it — the master key is
-    # right here in the account file, no second device is needed.
     devices_mesh.ensure_own_certificate(account, password)
     if is_own_device_revoked(account):
         raise PermissionError("This device has been revoked")
@@ -958,9 +832,6 @@ def update_mutable_profile(
         account.custom_theme = dict(custom_theme) if isinstance(custom_theme, dict) else None
     if network_setup_done is not None:
         account.network_setup_done = bool(network_setup_done)
-    # Devices use a sentinel rather than ``None``: ``None`` is itself a
-    # meaningful value here ("use the system default"), so it has to be possible
-    # to set it explicitly and clear a previous choice.
     if input_device is not _UNSET:
         account.input_device = input_device
     if output_device is not _UNSET:

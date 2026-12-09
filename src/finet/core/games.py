@@ -12,14 +12,11 @@ import unicodedata
 from typing import Any, Dict, List, Optional
 
 MAX_FAVORITE_GAMES = 15
-#: Mini banner size in pixels (kept tiny: it rides along with the profile).
 GAME_BANNER_WIDTH = 128
 GAME_BANNER_HEIGHT = 48
-#: Upper bound for a base64 banner; larger values from peers are dropped.
 GAME_BANNER_MAX_B64 = 12_000
 
 CATALOG: tuple[str, ...] = (
-    # Indie / cult favourites
     "The Binding of Isaac: Rebirth", "Deltarune", "Undertale", "Hollow Knight", "Hollow Knight: Silksong",
     "Celeste", "Terraria", "Stardew Valley", "OMORI", "Cult of the Lamb", "Pizza Tower", "ULTRAKILL",
     "Hotline Miami", "Hotline Miami 2: Wrong Number", "Katana ZERO", "Hades", "Hades II", "Dead Cells",
@@ -28,20 +25,17 @@ CATALOG: tuple[str, ...] = (
     "Ori and the Will of the Wisps", "Ori and the Blind Forest", "Disco Elysium", "Geometry Dash", "osu!",
     "Muse Dash", "Untitled Goose Game", "Human: Fall Flat", "Goat Simulator",
     "Slime Rancher", "Risk of Rain 2", "Enter the Gungeon", "Noita", "Spelunky 2", "Shovel Knight: Treasure Trove",
-    # Horror / co-op
     "Five Nights at Freddy's", "Five Nights at Freddy's 2", "Five Nights at Freddy's: Security Breach",
     "Poppy Playtime", "Bendy and the Ink Machine", "Little Nightmares", "Little Nightmares II", "Outlast",
     "Amnesia: The Bunker", "Dead Space", "Alan Wake 2", "Silent Hill 2", "Resident Evil 2", "Resident Evil 4",
     "Phasmophobia", "Lethal Company", "Content Warning", "Among Us", "Fall Guys", "Overcooked! 2",
     "It Takes Two", "Left 4 Dead 2", "Payday 2", "PAYDAY 3", "Deep Rock Galactic", "Helldivers 2",
     "Sea of Thieves", "Pummel Party", "Gang Beasts", "Ready or Not", "Dead by Daylight", "Project Zomboid",
-    # Shooters / competitive
     "Counter-Strike 2", "Dota 2", "Team Fortress 2", "Apex Legends", "PUBG: BATTLEGROUNDS", "Rocket League",
     "Overwatch 2", "Tom Clancy's Rainbow Six Siege", "Battlefield 1", "Battlefield 2042", "Call of Duty",
     "Destiny 2", "Warframe", "Brawlhalla", "Team Fortress Classic", "Quake Live", "DOOM Eternal", "DOOM (2016)",
     "Half-Life", "Half-Life 2", "Half-Life: Alyx", "Portal", "Portal 2", "Borderlands 2", "Borderlands 3",
     "Tiny Tina's Wonderlands", "Metro Exodus", "Atomic Heart", "S.T.A.L.K.E.R. 2: Heart of Chornobyl",
-    # RPG / action
     "The Witcher 3: Wild Hunt", "Cyberpunk 2077", "The Elder Scrolls V: Skyrim Special Edition",
     "Fallout 4", "Fallout: New Vegas", "Fallout 76", "Starfield", "Baldur's Gate 3", "Divinity: Original Sin 2",
     "Elden Ring", "Dark Souls III", "Dark Souls: Remastered", "Sekiro: Shadows Die Twice", "Lies of P",
@@ -51,18 +45,15 @@ CATALOG: tuple[str, ...] = (
     "Dying Light 2 Stay Human", "Dying Light", "Red Dead Redemption 2", "Grand Theft Auto V", "Mafia: Definitive Edition",
     "Assassin's Creed Odyssey", "Assassin's Creed Valhalla", "God of War", "Marvel's Spider-Man Remastered",
     "Horizon Zero Dawn", "Death Stranding", "Kingdom Come: Deliverance", "Pathologic 2",
-    # Survival / sandbox
     "Rust", "ARK: Survival Evolved", "Valheim", "Subnautica", "Subnautica: Below Zero", "The Forest",
     "Sons Of The Forest", "Raft", "Don't Starve Together", "7 Days to Die", "No Man's Sky", "Palworld",
     "Garry's Mod", "Satisfactory", "Factorio", "RimWorld", "Oxygen Not Included",
     "Core Keeper", "Grounded", "Green Hell", "V Rising", "Enshrouded", "Space Engineers", "Kerbal Space Program",
-    # Strategy / simulation
     "Civilization VI", "Stellaris", "Hearts of Iron IV", "Europa Universalis IV", "Crusader Kings III",
     "Total War: WARHAMMER III", "XCOM 2", "Age of Empires II: Definitive Edition", "StarCraft II",
     "Cities: Skylines", "Planet Zoo", "Planet Coaster", "The Sims 4", "Euro Truck Simulator 2",
     "American Truck Simulator", "Farming Simulator 22", "BeamNG.drive", "Assetto Corsa", "Forza Horizon 5",
     "Trackmania", "Need for Speed Heat", "EA SPORTS FC 25", "Football Manager 2024", "Cossacks 3",
-    # VR / misc
     "VRChat", "Beat Saber", "Gorilla Tag",
 )
 

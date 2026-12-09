@@ -54,17 +54,10 @@ from finet.core import cryptosuite
 
 #: Marks an encrypted envelope on the wire.
 ENVELOPE_KEY = "finet_enc"
-#: What this node puts in its hello for suite negotiation.
 ENC_SUITE = cryptosuite.SUITE_ID
-#: Domain separator for the key derivation, so a transport key can never be
-#: confused with another use of the same shared secret.
 _HKDF_SALT = b"finet.transport.v1"
-#: The UDP key agreement runs over an unauthenticated, spoofable channel, so it
-#: must not reuse the TCP key material: a different salt means a different key
-#: even for a pair that also has an encrypted TCP session.
 UDP_SALT = b"finet.udp.v1"
 NONCE_LEN = 12
-#: The Fi.Net suite uses the extended 192-bit nonce of XChaCha20-Poly1305.
 NONCE_LEN_V2 = 24
 
 
@@ -186,10 +179,6 @@ def signing_keypair(secret_material: bytes) -> Tuple[Optional[object], str]:
         return None, ""
 
 
-#: Fields the signature covers.  ``enc_eph`` is new in 1.3 and must stay inside
-#: the signature: otherwise an on-path attacker could swap the ephemeral key and
-#: silently remove forward secrecy.  Older 1.2.5 builds sign the same fields
-#: without it, which is why both encodings are accepted on read.
 _HELLO_FIELDS = (
     "peer_id", "nid", "enc", "enc_eph", "port", "ts", "nonce", "sign_pub", "profile",
 )
@@ -328,13 +317,10 @@ def open_envelope(key: bytes, blob: str, aad: bytes = b"") -> Optional[bytes]:
     if not raw:
         return None
     if raw[0] == cryptosuite.TAG_SUITE:
-        # Fi.Net suite: tag || nonce(24) || ct||tag
         if len(raw) < 1 + cryptosuite.NONCE_LEN + cryptosuite.TAG_LEN:
             return None
         nonce = raw[1 : 1 + cryptosuite.NONCE_LEN]
         return cryptosuite.open_sealed(key, nonce, raw[1 + cryptosuite.NONCE_LEN :], aad)
-    # Older AES-256-GCM envelope: nonce(12) || ct||tag.  Tried second so an
-    # old-format body that happens to start with the suite tag still opens.
     if len(raw) <= NONCE_LEN:
         return None
     nonce, ct = raw[:NONCE_LEN], raw[NONCE_LEN:]

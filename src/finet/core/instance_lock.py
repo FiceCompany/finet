@@ -18,10 +18,7 @@ from pathlib import Path
 
 from PyQt6.QtCore import QLockFile
 
-#: Hidden on purpose: it sits next to the accounts and must not look like data.
 LOCK_NAME = ".finet-instance.lock"
-#: A lock abandoned by a crashed process on another host is considered stale
-#: after this long.  A dead local PID is detected immediately by QLockFile.
 STALE_LOCK_MS = 30_000
 TRY_LOCK_MS = 100
 

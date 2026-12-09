@@ -41,9 +41,6 @@ from typing import Callable, Dict, List, Optional, Set, Tuple
 
 logger = logging.getLogger("finet.mainline_dht")
 
-# Well-known public Mainline DHT bootstrap routers.
-# ``router.bitcomet.com`` used to be in this list but stopped resolving, and a
-# dead seed costs one resolver timeout on every start-up, so it is gone.
 DEFAULT_BOOTSTRAP: List[Tuple[str, int]] = [
     ("router.bittorrent.com", 6881),
     ("router.utorrent.com", 6881),
@@ -54,14 +51,7 @@ DEFAULT_BOOTSTRAP: List[Tuple[str, int]] = [
 
 
 # ── infohash keys ────────────────────────────────────────────────────────────
-#: The Fi.Net "frequency": one dedicated channel that only Fi.Net nodes use.
-#: Everything on it is ours, so a lookup here cannot be diluted by ordinary
-#: BitTorrent traffic, and the node can tell "Fi.Net peers are visible" apart
-#: from "the DHT answered".  Bump the version to move the whole network onto a
-#: new channel.
 FINET_CHANNEL = "finet.mesh.rendezvous.v1"
-#: Short, human-readable id of that channel, shown in the connection panel so
-#: the user can see which frequency they are on.
 FINET_CHANNEL_ID = "FINET-1"
 
 
@@ -144,9 +134,6 @@ def bencode(obj) -> bytes:
     raise TypeError(f"cannot bencode {type(obj)!r}")
 
 
-#: DHT replies come from arbitrary internet hosts.  Real messages nest only a
-#: handful of levels deep, so a hard cap turns a "deeply nested list" packet
-#: into a normal parse error instead of a RecursionError storm.
 _MAX_BENCODE_DEPTH = 24
 
 
@@ -230,11 +217,6 @@ def _xor_distance(a: bytes, b: bytes) -> int:
 
 
 # ── BEP 42 node ids ─────────────────────────────────────────────────────────
-# The public Mainline DHT rejects (silently drops) queries whose node id is not
-# derived from the sender's IP — that is BEP 42, enforced by every mainstream
-# client (libtorrent, Transmission, qBittorrent).  A random id therefore gets
-# no tokens from anybody, cannot announce, and nobody can ever find us: the
-# exact reason worldwide discovery looked alive but never found a person.
 
 _CRC32C_TABLE: List[int] = []
 for _i in range(256):
@@ -315,10 +297,6 @@ def verify_node_id(nid: bytes, ip: str) -> bool:
 class MainlineRendezvous:
     """Announce/lookup Fi.Net reachability on the public Mainline DHT."""
 
-    #: A Fi.Net peer counts as "live right now" for this long after its last
-    #: sighting.  Two minutes spans several announcement sweeps: long enough
-    #: that a node merely between announcements still shows up, short enough
-    #: that a node which has gone away stops inflating the count.
     FINET_PEER_TTL = 120.0
 
     def __init__(
@@ -330,66 +308,29 @@ class MainlineRendezvous:
         own_endpoints: Optional[Callable[[], List[Tuple[str, int]]]] = None,
     ):
         self.on_peers = on_peers
-        #: Our own reachable endpoints, asked for on every sweep.  A node
-        #: announces the same keys it looks up, so ``get_peers`` hands back our
-        #: own address; without this the peer counters would always include
-        #: ourselves and report one node more than the network really has.
         self._own_endpoints = own_endpoints
         self.node_id = node_id or secrets.token_bytes(20)
-        #: An explicitly supplied id is authoritative; a generated one may be
-        #: re-minted under BEP 42 once the DHT tells us our external address.
         self._id_locked = node_id is not None
         self._id_ip = ""
         self.timeout = timeout
         self.interval = interval
-        #: A freshly announced key is looked up almost immediately; the long
-        #: ``interval`` only applies to keys that have already been seen.  This
-        #: is what makes a network created in the UI show its members in
-        #: seconds instead of after the next four-minute sweep.
         self.first_pass_delay = 2.0
         self._sock: Optional[socket.socket] = None
         self._thread: Optional[threading.Thread] = None
         self._running = False
-        # Reentrant: ``_note_observed_ip`` runs under this lock and re-mints
-        # the node id, which needs it again for its due-date reset.
         self._lock = threading.RLock()
-        self._registered: Dict[bytes, int] = {}  # infohash -> TCP port to announce
+        self._registered: Dict[bytes, int] = {}
         self._seeds: List[Tuple[str, int]] = []
-        #: DHT nodes that have actually answered us.  The presence ping below
-        #: talks to one of these rather than doing a full iterative lookup:
-        #: a node that has answered is a node whose routing table we are in,
-        #: which is the whole point of pinging it.
         self._good_nodes: List[Tuple[str, int]] = []
-        #: Fi.Net peer address -> when we last saw it, from a get_peers
-        #: response.  This is the number the Settings panel shows as "Fi.Net
-        #: requests found" — it counts *other Fi.Net nodes*, not generic DHT
-        #: traffic, and it is keyed by address so seeing one node five times
-        #: stays one node.  The timestamp is what makes "live right now"
-        #: distinguishable from "seen at some point today".
         self._finet_peers: Dict[Tuple[str, int], float] = {}
-        #: External addresses routers report seeing us at (BEP 42 ``ip``).
-        #: STUN can fail while the DHT still answers, and then the node's own
-        #: announcement comes back from a lookup unrecognised — these let the
-        #: counter subtract ourselves without depending on STUN at all.
         self._observed_ips: List[str] = []
-        #: Spacing between presence pings, randomised inside this window on
-        #: every pass so a fleet of Fi.Net nodes does not synchronise into a
-        #: thundering herd against the same DHT neighbourhood.
         self.presence_window = (0.25, 0.75)
         self._next_presence = 0.0
         self._presence_thread: Optional[threading.Thread] = None
-        #: Separate from ``_wake`` on purpose: the presence thread must be able
-        #: to sleep and be woken without stealing the main loop's wake-up (a
-        #: shared Event gets cleared by whoever sees it first, which would make
-        #: a freshly registered key wait for the slow sweep instead of being
-        #: looked up at once).
         self._presence_stop = threading.Event()
-        #: Wakes the loop early when a new key is registered or settings change.
         self._wake = threading.Event()
         self._routers: List[str] = []
         self._due: Dict[bytes, float] = {}
-        #: "Auto" mode: probe every seed and put the fastest one first.  The
-        #: rest stay as fallbacks, so one slow router cannot stall discovery.
         self._auto = False
         self._preferred_seed: Optional[Tuple[str, int]] = None
         self._stats: Dict[str, object] = {
@@ -404,23 +345,14 @@ class MainlineRendezvous:
             "last_error": "",
             "routers": [],
             "network": "mainline",
-            #: Best router chosen by the last :meth:`select_best_router` call,
-            #: and the measured round-trip time of every candidate.
             "auto": False,
             "auto_best": "",
             "auto_probes": {},
             # ── Fi.Net presence ────────────────────────────────────────────
-            #: DHT RPCs we have sent / had answered.  The panel shows these so
-            #: a user can tell "we are talking to the network" from "we are
-            #: silently timing out", which look identical otherwise.
             "packets_sent": 0,
             "packets_received": 0,
-            #: Distinct Fi.Net nodes discovered through the DHT.  Computed
-            #: live in :meth:`status` from ``_finet_peers`` rather than stored
-            #: here, so the two can never drift apart.
             "finet_peers": 0,
             "finet_peers_recent": 0,
-            #: Announce pings sent to keep us in other nodes' routing tables.
             "presence_pings": 0,
             "last_packet": 0.0,
         }
@@ -438,7 +370,6 @@ class MainlineRendezvous:
             is_new = infohash not in self._registered
             self._registered[infohash] = int(tcp_port)
             if is_new:
-                # Due right away, so a just-created network is searched for now.
                 self._due[infohash] = 0.0
         if is_new:
             self._wake.set()
@@ -575,8 +506,6 @@ class MainlineRendezvous:
             snapshot = dict(self._stats)
             snapshot["keys"] = len(self._registered)
             snapshot["routers"] = list(self._routers)
-            # Counted here rather than stored: ``_finet_peers`` is pruned on
-            # every write, so this is always "what the DHT is showing us now".
             snapshot["finet_peers"] = len(self._finet_peers)
             snapshot["finet_peers_recent"] = self._finet_peers_recent()
         snapshot["running"] = self._running
@@ -677,8 +606,6 @@ class MainlineRendezvous:
                         hosts.append(parsed)
             else:
                 hosts = list(DEFAULT_BOOTSTRAP)
-        # Resolve in parallel: the routers live on different domains, and a
-        # serial lookup makes start-up wait for the slowest resolver in turn.
         seeds: List[Tuple[str, int]] = []
 
         def resolve(entry: Tuple[str, int]) -> List[Tuple[str, int]]:
@@ -695,8 +622,6 @@ class MainlineRendezvous:
                     for endpoint in resolved:
                         if endpoint not in seeds:
                             seeds.append(endpoint)
-        # The router chosen by the auto probe goes first; re-resolving after a
-        # network change must not silently undo the user's "best" pick.
         preferred = self._preferred_seed
         if preferred and preferred in seeds:
             seeds = [preferred] + [endpoint for endpoint in seeds if endpoint != preferred]
@@ -733,9 +658,6 @@ class MainlineRendezvous:
             if not isinstance(resp, dict):
                 continue
             if resp.get(b"y") == b"r":
-                # Count every reply we can parse, not only the one this call
-                # is waiting for: the presence pings draw answers too, and
-                # "the network is talking back to us" should include them.
                 with self._lock:
                     self._stats["packets_received"] = int(self._stats["packets_received"]) + 1
                     self._stats["last_packet"] = time.time()
@@ -804,9 +726,6 @@ class MainlineRendezvous:
         if self._id_locked or not ip or ip == self._id_ip:
             return
         if verify_node_id(self.node_id, ip):
-            # The id in use already satisfies BEP 42 for this address (the
-            # same external IP re-observed, or a pre-mint that matched): keep
-            # it instead of churning the identity and re-announcing.
             self._id_ip = ip
             return
         nid = bep42_node_id(ip)
@@ -817,8 +736,6 @@ class MainlineRendezvous:
             self._id_ip = ip
             for key in self._registered:
                 self._due[key] = 0.0
-        # The next sweep announces under the new id without waiting out the
-        # multi-minute steady-state interval.
         self._wake.set()
         logger.info("DHT node id re-minted for %s (BEP 42)", ip)
 
@@ -855,10 +772,6 @@ class MainlineRendezvous:
         """
         now = time.monotonic()
         own = self._self_endpoints()
-        # STUN may have failed, leaving our public address unknown to the
-        # endpoint probe — but the routers told us how they see us.  Our own
-        # announcement is exactly (observed external IP, announced TCP port);
-        # matching the port too keeps other nodes behind the same NAT counted.
         own_ports = {int(port) for port in self._registered.values() if port}
         observed = set(self._observed_ips)
         others = 0
@@ -944,8 +857,6 @@ class MainlineRendezvous:
                 self._presence_stop.wait(timeout=wait)
                 continue
             if not self._presence_ping(sock):
-                # Nobody has answered us yet, so there is nobody to announce
-                # to.  The first successful lookup fills ``_good_nodes``.
                 self._next_presence = time.monotonic() + 0.5
                 self._presence_stop.wait(timeout=0.5)
                 continue
@@ -953,8 +864,6 @@ class MainlineRendezvous:
             with self._lock:
                 pool = len(self._good_nodes) or len(self._seeds)
             if pool < 2:
-                # With a single known node the random pick above cannot spread
-                # the load, so back off rather than hammer one host.
                 interval *= 3.0
             self._next_presence = time.monotonic() + interval
 
@@ -975,11 +884,6 @@ class MainlineRendezvous:
             if not resp:
                 continue
             responded += 1
-            # Published as we go, not only when the whole lookup finishes.
-            # A first iterative lookup legitimately takes ~20-25 s (five rounds
-            # against five routers, each with its own timeout), and reporting
-            # "connecting" with zero answered nodes for all of it reads exactly
-            # like "the DHT is broken" when it is in fact still working.
             with self._lock:
                 self._stats["responding_nodes"] = max(
                     int(self._stats["responding_nodes"]), int(responded)
@@ -1072,13 +976,6 @@ class MainlineRendezvous:
                 self._stats["state"] = "error"
                 self._stats["last_error"] = str(exc)
             return
-        # Mint a BEP 42 id from a public address we already know (STUN is
-        # usually resolved before the rendezvous starts), so the very first
-        # query is acceptable to strict nodes.  Only *global* addresses qualify:
-        # the id must match the source address the DHT sees, and a LAN or
-        # tunnel address is never that.  The observed-IP path in
-        # _note_observed_ip is authoritative and corrects this within one
-        # round trip, re-minting and re-announcing if the two disagree.
         try:
             for host, _port in (self._own_endpoints() or []):
                 text = str(host or "")
@@ -1099,10 +996,6 @@ class MainlineRendezvous:
         if not self._seeds:
             logger.info("Rendezvous has no reachable bootstrap routers")
 
-        # Presence runs on its own thread on purpose.  One lookup can block for
-        # seconds (five iterative rounds, each waiting up to ``timeout`` for an
-        # answer), and "announce myself every 0.25-0.75 s" must not stop just
-        # because a slow neighbour is being queried.
         self._presence_stop.clear()
         self._next_presence = time.monotonic()
         self._presence_thread = threading.Thread(
@@ -1144,9 +1037,6 @@ class MainlineRendezvous:
                         continue
                     with self._lock:
                         self._stats["lookups"] = int(self._stats["lookups"]) + 1
-                        # Assigned, not a high-water mark: the number has to
-                        # mean "this lookup reached N nodes", or it stays
-                        # flatteringly high long after the network went away.
                         self._stats["responding_nodes"] = int(responded)
                         self._stats["last_lookup"] = time.time()
                         others = self._record_finet_peers(peers)
@@ -1157,9 +1047,6 @@ class MainlineRendezvous:
                             self._stats["last_error"] = "no DHT node answered"
                         else:
                             self._stats["last_error"] = ""
-                        # A key that has never been seen is retried quickly until
-                        # the first answer arrives, then settles into the slow
-                        # steady-state sweep.
                         seen_before = self._due.get(infohash, 0.0) > 0.0
                         self._due[infohash] = now + (self.interval if seen_before or responded else 15.0)
                     if peers:
@@ -1167,7 +1054,6 @@ class MainlineRendezvous:
                             self.on_peers(sorted(peers), infohash)
                         except Exception as exc:
                             logger.debug("Rendezvous on_peers failed: %s", exc)
-                # Sleep until the next key is due, waking early on a new key.
                 with self._lock:
                     upcoming = [t for t in self._due.values() if t > time.monotonic()]
                 wait = min(upcoming) - time.monotonic() if upcoming else 5.0

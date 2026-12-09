@@ -89,8 +89,6 @@ def _qr_matrix(text: str):
         encoder = cv2.QRCodeEncoder_create()
     except Exception:
         return None
-    # OpenCV 4 exposes ``encodeString``; the 5.x binding reduced it to
-    # ``encode``.  Either one takes the payload and returns a module matrix.
     for name in ("encodeString", "encode"):
         method = getattr(encoder, name, None)
         if method is None:
@@ -155,8 +153,6 @@ class DropView(QWidget):
         self._receive_dir = _default_dir()
         self._last_path = ""
         self._share_state = ""
-        # The countdown used to freeze at "1 min" because it was only redrawn
-        # on a signal; a cheap timer keeps it true while the panel is open.
         self._expiry_timer = QTimer(self)
         self._expiry_timer.setInterval(15_000)
         self._expiry_timer.timeout.connect(self._refresh_expiry)
@@ -241,9 +237,6 @@ class DropView(QWidget):
         self.lbl_wan_hint.setVisible(False)
         panel.addWidget(self.lbl_wan_hint)
 
-        # A link that only this computer can open is not a link.  When Windows
-        # has not authorised the share port, say so and offer the one click
-        # that fixes it (it raises a single UAC prompt).
         self.lan_row = QWidget()
         lan_layout = QHBoxLayout(self.lan_row)
         lan_layout.setContentsMargins(0, 0, 0, 0)
@@ -507,13 +500,9 @@ class DropView(QWidget):
         previous = str((self._share or {}).get("drop_id") or "")
         new_share = drop_id != previous
         if not new_share and self._share_state in ("done", "expired", "cancelled", "failed"):
-            # A late firewall or router update must not resurrect a spent
-            # code, re-enable its copy button, or wipe "used".
             self._share = incoming
             return
         self._share = incoming
-        # The browser URL is what a phone camera can open; the bare code stays
-        # available underneath for a receiver running Fi.Net itself.
         url = str(self._share.get("url") or "").strip()
         code = str(self._share.get("code") or "").strip()
         if not code:
@@ -571,9 +560,6 @@ class DropView(QWidget):
         self.lbl_qr_app.setVisible(show_app)
         self._refresh_expiry()
         if new_share:
-            # Progress begins at zero once per invitation.  Re-running this
-            # on every firewall/WAN update used to restart a transfer that
-            # was already halfway through.
             self._share_state = "ready"
             self.btn_cancel_send.setEnabled(True)
             self.share_bar.setValue(0)

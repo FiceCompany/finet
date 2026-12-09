@@ -12,8 +12,6 @@ from finet.core import transport_crypto as tcrypto
 
 logger = logging.getLogger("finet.network.gossip")
 
-#: A gossip entry is relayed through peers that have no business authoring it,
-#: so the publisher signs it and every receiver checks that signature.
 GOSSIP_SIG_PREFIX = b"finet.gossip.v1|"
 
 
@@ -34,8 +32,6 @@ def sign_envelope(
     if not isinstance(envelope, dict):
         return envelope
     payload = envelope.get("payload")
-    # The header nID is what a receiver pins the key against, so it has to be
-    # inside the signed fields rather than something a relay can rewrite.
     claimed = str((payload or {}).get("sender_nid") or "") if isinstance(payload, dict) else ""
     envelope["sender_nid"] = claimed or str(sender_nid or "")
     envelope["sign_pub"] = public_b64 or ""
@@ -57,8 +53,6 @@ class GossipHub:
     """Simple gossip: publish to all connected peers, dedup by msg_id."""
 
     def __init__(self, max_seen: int = 5000, signer: Optional[Callable[[Dict[str, Any]], None]] = None):
-        #: Called on every envelope this node creates, so signing is not
-        #: something a publisher can forget.
         self._signer = signer
         self._seen: Deque[str] = deque(maxlen=max_seen)
         self._seen_set: Set[str] = set()
@@ -122,8 +116,5 @@ class GossipHub:
             try:
                 h(envelope)
             except Exception:
-                # One broken subscriber must not stop the others, but a silently
-                # swallowed error is why BayEvery messages could vanish with no
-                # trace in the log at all.
                 logger.warning("Gossip handler failed for topic %s", topic, exc_info=True)
         return True

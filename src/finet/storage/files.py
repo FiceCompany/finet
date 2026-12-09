@@ -17,15 +17,12 @@ from typing import Optional
 
 from finet.core.config import DOWNLOADS_DIR, TEMP_DIR
 
-# Windows reserved device names.  Creating a file called ``NUL`` does not
-# produce a file at all — the write is swallowed by the device driver.
 _RESERVED_NAMES = frozenset(
     {"CON", "PRN", "AUX", "NUL"}
     | {f"COM{i}" for i in range(1, 10)}
     | {f"LPT{i}" for i in range(1, 10)}
 )
 
-#: Maximum length of a filename component on NTFS (and most filesystems).
 _MAX_NAME_LEN = 200
 
 _ILLEGAL_CHARS = frozenset('<>:"/\\|?*')

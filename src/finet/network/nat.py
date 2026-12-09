@@ -41,21 +41,17 @@ from typing import Dict, List, Optional, Tuple
 
 logger = logging.getLogger("finet.nat")
 
-#: SSDP multicast endpoint used by every UPnP device.
 SSDP_ADDR = "239.255.255.250"
 SSDP_PORT = 1900
 
-#: NAT-PMP is defined on this UDP port.
 NATPMP_PORT = 5351
 
-#: Service types worth asking for, most specific first.
 _IGD_SERVICES = (
     "urn:schemas-upnp-org:service:WANIPConnection:2",
     "urn:schemas-upnp-org:service:WANIPConnection:1",
     "urn:schemas-upnp-org:service:WANPPPConnection:1",
 )
 
-#: A gateway description document is a few KB; anything larger is not one.
 _MAX_XML_BYTES = 256 * 1024
 
 _DESCRIPTION = "Fi.Net"
@@ -66,11 +62,11 @@ class PortMapping:
     """Outcome of a port-forwarding attempt."""
 
     ok: bool = False
-    method: str = ""            # "upnp" | "natpmp" | ""
+    method: str = ""
     internal_port: int = 0
     external_port: int = 0
     external_ip: str = ""
-    lifetime: int = 0           # seconds; 0 means "until removed"
+    lifetime: int = 0
     error: str = ""
     extra: Dict[str, str] = field(default_factory=dict)
 
@@ -81,7 +77,6 @@ class PortMapping:
 
 
 # ---------------------------------------------------------------------------
-# Gateway discovery
 # ---------------------------------------------------------------------------
 def _local_ipv4() -> str:
     try:
@@ -130,20 +125,17 @@ def _windows_default_routes() -> List[Tuple[str, int]]:
     routes: List[Tuple[str, int]] = []
     try:
         size = ctypes.c_ulong(0)
-        # First call sizes the buffer; the reported error is expected.
         iphlpapi.GetIpForwardTable(None, ctypes.byref(size), False)
         if size.value <= 0:
             return []
         buffer = ctypes.create_string_buffer(size.value)
         if iphlpapi.GetIpForwardTable(buffer, ctypes.byref(size), False) != 0:
             return []
-        # The table is a DWORD count followed by that many rows.
         count = ctypes.c_ulong.from_buffer(buffer).value
         row_size = ctypes.sizeof(_MIB_IPFORWARDROW)
         base = ctypes.addressof(buffer) + ctypes.sizeof(ctypes.c_ulong)
         for index in range(count):
             row = _MIB_IPFORWARDROW.from_address(base + index * row_size)
-            # A default route has destination 0.0.0.0 and a real next hop.
             if row.dwForwardDest == 0 and row.dwForwardNextHop:
                 hop = socket.inet_ntoa(struct.pack("<L", row.dwForwardNextHop))
                 metric = int(row.dwForwardMetric1 or 0)
@@ -201,7 +193,6 @@ def default_gateway() -> str:
 
 
 # ---------------------------------------------------------------------------
-# NAT-PMP (RFC 6886)
 # ---------------------------------------------------------------------------
 def _natpmp_map_payload(opcode: int, port: int, lifetime: int) -> bytes:
     """Build an RFC 6886 map request.
@@ -228,7 +219,6 @@ def _natpmp_request(sock: socket.socket, gateway: str, payload: bytes, expect_op
             data, _addr = sock.recvfrom(512)
         except (socket.timeout, OSError):
             return None
-        # Response: version, opcode, result code (uint16), seconds since epoch, then body.
         if len(data) >= 8 and data[0] == 0 and data[1] == expect_opcode:
             if int.from_bytes(data[2:4], "big") != 0:
                 return None
@@ -236,11 +226,9 @@ def _natpmp_request(sock: socket.socket, gateway: str, payload: bytes, expect_op
 
 
 def _natpmp_map_one(gateway: str, port: int, protocol: str, lifetime: int) -> PortMapping:
-    opcode = 2 if protocol.upper() == "TCP" else 1  # 1 = UDP, 2 = TCP
+    opcode = 2 if protocol.upper() == "TCP" else 1
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.bind(("0.0.0.0", 0))
-        # Step 1: external address request (opcode 0) — also proves the gateway
-        # speaks NAT-PMP before we ask it to open anything.
         external = _natpmp_request(sock, gateway, b"\x00\x00", 128)
         if external is None or len(external) < 12:
             return PortMapping(error="gateway does not speak NAT-PMP")
@@ -281,7 +269,6 @@ def natpmp_map(port: int, protocol: str = "TCP", lifetime: int = 3600, gateway: 
 
 
 # ---------------------------------------------------------------------------
-# UPnP IGD
 # ---------------------------------------------------------------------------
 def _ssdp_discover(timeout: float = 2.5) -> List[str]:
     """Return candidate device description URLs from SSDP responders."""
@@ -334,7 +321,6 @@ def _find_control_url(base_url: str, xml_text: str) -> Tuple[str, str]:
         root = ET.fromstring(xml_text)
     except ET.ParseError:
         return "", ""
-    # Strip the namespace so the walk below is prefix-agnostic.
     for element in root.iter():
         if "}" in element.tag:
             element.tag = element.tag.split("}", 1)[1]
@@ -345,7 +331,6 @@ def _find_control_url(base_url: str, xml_text: str) -> Tuple[str, str]:
                 control = (service.findtext("controlURL") or "").strip()
                 if control:
                     return _absolute(base_url, control), service_type
-    # Some routers nest the WAN service one level down under a device node.
     for device in root.iter("device"):
         for service in device.iter("service"):
             service_type = (service.findtext("serviceType") or "").strip()
@@ -469,7 +454,6 @@ def upnp_unmap(port: int, protocol: str = "TCP", mapping: Optional[PortMapping] 
 
 
 # ---------------------------------------------------------------------------
-# Unified entry point
 # ---------------------------------------------------------------------------
 def open_port(port: int, protocol: str = "TCP", lifetime: int = 3600, prefer: str = "") -> PortMapping:
     """Try to make ``port`` reachable from the internet.
@@ -500,7 +484,6 @@ def close_port(port: int, protocol: str = "TCP", mapping: Optional[PortMapping] 
         return
     if mapping.method == "upnp":
         upnp_unmap(port, protocol, mapping)
-    # NAT-PMP mappings are leased; requesting lifetime 0 releases them early.
     elif mapping.method == "natpmp":
         try:
             gateway = mapping.extra.get("gateway") or default_gateway()

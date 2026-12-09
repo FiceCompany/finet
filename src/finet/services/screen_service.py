@@ -48,13 +48,8 @@ OP_WATCH = "watch"
 OP_UNWATCH = "unwatch"
 OP_STATE = "state"
 OP_DENIED = "denied"
-#: Drawing on somebody's broadcast.  Coordinates are normalised to 0..1 so a
-#: mark lands in the same place whatever the window size or capture resolution
-#: — the one thing that makes annotation work between two different machines.
 OP_ANNOTATE = "annotate"
-#: The broadcaster forbids (or re-allows) drawing by named participants.
 OP_BLOCK = "annotate_block"
-#: Broadcaster reports adaptive stream quality degradation/recovery to viewers.
 OP_QUALITY = "quality"
 
 # ── WebRTC plane ─────────────────────────────────────────────────────────────
@@ -64,17 +59,6 @@ KIND_ICE = "screen_ice"
 KIND_HANGUP = "screen_hangup"
 SCREEN_KINDS = frozenset({KIND_OFFER, KIND_ANSWER, KIND_ICE, KIND_HANGUP})
 
-#: Screen sessions are plain :class:`VoiceSession` objects, and a VoiceSession
-#: speaks the *voice call* vocabulary: it emits ``call_offer``, ``call_answer``,
-#: ``call_ice`` and ``call_hangup`` because that is what the 1:1 call handler
-#: has always consumed.  Screen traffic has to be namespaced — a screen offer
-#: arriving in a room where somebody is in a voice call must not be picked up by
-#: the call handler, and vice versa — so every signal is renamed on the way out.
-#:
-#: Getting this wrong is silent and total: the screen handlers filter on the
-#: ``screen_`` names, so a signal carrying ``call_offer`` is dropped by both
-#: ends, no answer is ever produced, and the viewer sits on "waiting for the
-#: stream" forever with nothing in the logs to explain why.
 _SESSION_TO_SCREEN = {
     "call_offer": KIND_OFFER,
     "call_answer": KIND_ANSWER,
@@ -88,18 +72,9 @@ def _as_screen_signal(signal: Dict[str, Any]) -> Dict[str, Any]:
     kind = str(signal.get("kind") or "")
     return dict(signal, kind=_SESSION_TO_SCREEN.get(kind, kind))
 
-#: Audio track labels, in the exact order they are added to the peer
-#: connection.  The order is load-bearing: WebRTC gives a receiver no way to
-#: tell *which* audio track is the microphone and which is system sound, so the
-#: publisher declares the order and everybody else maps m-lines onto it by
-#: index.  ``_ensure_media_senders`` adds the microphone first and extras
-#: afterwards, and :func:`audio_label_list` reproduces that order.
 LABEL_MIC = "microphone"
 LABEL_SYSTEM = "system"
 
-#: What a broadcast carries.  Both ride the same relay, but a camera is not a
-#: screen: the room's "only admins may demonstrate" rule is about showing the
-#: desktop, and it would make a voice-chat camera unturnable.
 SHARE_SCREEN = "screen"
 SHARE_CAMERA = "camera"
 SHARE_KINDS = frozenset({SHARE_SCREEN, SHARE_CAMERA})
@@ -107,8 +82,6 @@ SHARE_KINDS = frozenset({SHARE_SCREEN, SHARE_CAMERA})
 MODE_ALL = "all"
 MODE_ADMINS = "admins"
 
-#: Call ids are namespaced so a screen session can never be confused with a
-#: voice call, even though both use the same packet envelope.
 CALL_PREFIX = "screen:"
 
 
@@ -229,22 +202,14 @@ class HostedShare:
         self.nid = str(nid)
         self.name = str(name or "peer")
         self.snpid = str(snpid or "")
-        #: ``"screen"`` or ``"camera"`` — what the relay is carrying.
         self.kind = str(kind) if str(kind) in SHARE_KINDS else SHARE_SCREEN
         self.audio_labels = list(audio_labels or [])
         self.fps = int(fps or 0)
         self.relay = ScreenRelay()
-        self.publisher = None  # the session the broadcaster offered to us
+        self.publisher = None
         self.viewers: Dict[str, Any] = {}
-        #: nid -> {"name", "snpid"} for everyone currently watching.  A count
-        #: alone tells a broadcaster nothing they can act on; knowing *who* is
-        #: watching is the difference between "2 people" and "my boss".
         self.viewer_profiles: Dict[str, Dict[str, str]] = {}
-        #: Viewers who asked before the first frame arrived.  Held rather than
-        #: refused: "the picture is still starting" is a normal thing to hit
-        #: and turning it into an error would make people click twice.
         self.pending: List[str] = []
-        #: Fi.nIDs the broadcaster forbade to draw.  Cleared with the share.
         self.blocked: Set[str] = set()
         self.started = time.time()
         self._audio_seen = 0
@@ -329,9 +294,6 @@ def _close_session(session) -> None:
                 current = None
             loop = current if current is not None else getattr(session, "loop", None)
             if loop is not None and loop is not current:
-                # Started from the GUI thread (the stop button, a closing
-                # viewer).  Discarding the coroutine here left the peer
-                # connection — ICE, DTLS, sockets — alive after "stop".
                 asyncio.run_coroutine_threadsafe(_swallow(result), loop)
             elif loop is not None:
                 loop.create_task(_swallow(result))
@@ -390,7 +352,7 @@ class ScreenRelayHost:
         profile = conn.profile or {}
         nid = str(profile.get("nid") or "")
         if not nid or payload.get("nid") != nid:
-            return True  # a member may only ever speak for itself
+            return True
         if op == OP_START:
             await self._on_start(conn, server_id, payload, profile, nid)
             return True
@@ -440,16 +402,10 @@ class ScreenRelayHost:
             return
         srv = self.node.hosted_servers.get(server_id) or {}
         if not bool((srv.get("config") or {}).get("screen_annotate", True)):
-            # The host decides.  A refused mark is dropped rather than relayed,
-            # so a client that ignores its own UI cannot scrawl anyway.
             return
-        # ``mark``, not ``sub``: ``sub`` is what routed this packet to the screen
-        # control plane at all.
         mark = str(payload.get("mark") or "stroke")
         if mark not in ("stroke", "cursor", "clear"):
             return
-        # Clearing what one already drew stays possible even after the
-        # broadcaster forbade further drawing; everything else is refused.
         if nid in share.blocked and mark != "clear":
             return
         points = payload.get("points")
@@ -462,8 +418,6 @@ class ScreenRelayHost:
                     x, y = float(point[0]), float(point[1])
                 except (TypeError, ValueError, IndexError):
                     continue
-                # Clamp rather than reject: one bad point should not throw away
-                # a whole stroke.
                 clean.append([min(1.0, max(0.0, x)), min(1.0, max(0.0, y))])
             if not clean:
                 return
@@ -484,8 +438,6 @@ class ScreenRelayHost:
             "nid": nid,
             "name": str(profile.get("name") or "peer"),
             "snpid": str(profile.get("snpid") or ""),
-            # Marks are the drawer's nickname colour, and the connection is the
-            # only trustworthy source for it — never the payload.
             "color": clean_color(profile.get("color")),
             "seq": seq,
             "sid": sid,
@@ -495,23 +447,18 @@ class ScreenRelayHost:
             "y": payload.get("y"),
         }
         packet = srv_proto.make_server_packet("voice", {"sub": "screen", **out})
-        # To the broadcaster...
         owner = self._peer_by_nid(server_id, target)
         if owner is not None:
             await owner.send(packet)
         else:
             local = getattr(self.node, "account", None)
             if local is not None and target == str(getattr(local, "nid", "")):
-                # The broadcaster *is* the host: it has no peer connection to
-                # itself, and without this echo it never saw what others drew
-                # on its own stream.
                 on_packet = getattr(self.node, "on_packet", None)
                 if on_packet is not None:
                     try:
                         on_packet(self.node.peer_id, packet)
                     except Exception:
                         logger.debug("Screen annotation echo to host UI failed", exc_info=True)
-        # ...and to every other viewer, so everybody sees the same marks.
         for viewer_nid in list(share.viewers):
             if viewer_nid in (nid, target):
                 continue
@@ -539,7 +486,6 @@ class ScreenRelayHost:
         blocked: Set[str] = set()
         for item in raw[:256]:
             value = str(item or "").strip()
-            # The broadcaster cannot block itself, and only real ids are kept.
             if value and value not in (share.nid, host_nid):
                 blocked.add(value)
         with self._lock:
@@ -579,9 +525,6 @@ class ScreenRelayHost:
         if self._voice_only(srv) and not self._in_voice(srv, nid):
             await self._deny(conn, server_id, nid, "not-in-voice")
             return
-        # The authoritative permission check.  The client's own copy only
-        # decides whether to enable a button; this is what actually stops a
-        # member who ignores it.
         is_host = conn.peer_id == getattr(self.node, "peer_id", "")
         kind = str(payload.get("kind") or SHARE_SCREEN)
         if kind not in SHARE_KINDS:
@@ -629,10 +572,6 @@ class ScreenRelayHost:
         }
         stale = share.viewers.pop(nid, None)
         if stale is not None:
-            # Asking again means the viewer's side of the old session is gone —
-            # the window was closed and reopened, or the connection died.  The
-            # old code kept the stale session and offered nothing, so a viewer
-            # who reopened a share stared at a black window for good.
             _close_session(stale)
         if not share.ready:
             if nid not in share.pending:
@@ -679,8 +618,6 @@ class ScreenRelayHost:
         holder: Dict[str, Any] = {}
 
         def on_state(state: str) -> None:
-            # A viewer whose connection failed must stop costing the host an
-            # encode per frame, and must stop being counted as watching.
             if state in ("failed", "closed"):
                 loop.call_soon_threadsafe(
                     self._viewer_session_ended, server_id, share, viewer_nid, holder.get("session")
@@ -691,8 +628,6 @@ class ScreenRelayHost:
                 call_id,
                 signal_sender,
                 is_initiator=True,
-                # The host has nothing of its own to send: it publishes the
-                # broadcaster's tracks and must not attach a microphone.
                 publish_audio=False,
                 video_track_factory=share.relay.subscribe_video,
                 extra_audio_factories=[factory(label) for label in labels],
@@ -718,7 +653,7 @@ class ScreenRelayHost:
     def _viewer_session_ended(self, server_id: str, share: HostedShare, viewer_nid: str, session) -> None:
         """A viewer's WebRTC session died; forget it (runs on the event loop)."""
         if session is None or share.viewers.get(str(viewer_nid)) is not session:
-            return  # already replaced or removed
+            return
         share.viewers.pop(str(viewer_nid), None)
         share.viewer_profiles.pop(str(viewer_nid), None)
         _close_session(session)
@@ -786,13 +721,8 @@ class ScreenRelayHost:
         call_id = str(payload.get("call_id") or "")
         if not is_screen_call(call_id):
             return False
-        # A member may only signal the host, never another member.  The host
-        # generates its own signals to viewers; a packet addressed elsewhere is
-        # somebody trying to reach past it.
         to_nid = str(payload.get("to_nid") or "")
         host_nid = str(getattr(getattr(self.node, "account", None), "nid", "") or "")
-        # call_id is "<prefix><server>:<owner>:<peer>" and the host is always
-        # one of the two ends, so the owner can be read straight back out of it.
         owner = _call_owner(call_id)
         share = self.share_for(server_id, owner) if owner else None
         if share is None:
@@ -808,10 +738,6 @@ class ScreenRelayHost:
                 await session.handle_answer(str(payload.get("sdp") or ""))
             return True
         if kind == KIND_ICE:
-            # The broadcaster's candidates belong to the publisher session and
-            # a viewer's to that viewer's session.  Falling back to the
-            # publisher for an unknown viewer used to let any member inject
-            # candidates into the broadcaster's connection.
             session = share.publisher if nid == share.nid else share.viewers.get(nid)
             if session is not None:
                 await session.add_ice(payload.get("candidate"))
@@ -867,10 +793,6 @@ class ScreenRelayHost:
             signal_sender,
             is_initiator=False,
             receive_only=True,
-            # Belt and braces.  ``receive_only`` is what actually stops the
-            # senders being attached, but ``publish_audio`` defaults to True, so
-            # a later change that relaxed receive_only would silently have the
-            # host open a microphone into the room it is relaying for.
             publish_audio=False,
             play_remote_audio=False,
             on_video_track=on_video,
@@ -931,9 +853,6 @@ class ScreenRelayHost:
         }
         srv = self.node.hosted_servers.get(server_id) or {}
         if self._voice_only(srv):
-            # The share roster is ГЧ business: only the people in the voice
-            # channel learn who is demonstrating.  Everybody else's room stays
-            # exactly as quiet as it looks.
             for nid in list((srv.get("voice_members") or {}).keys()):
                 peer = self._peer_by_nid(server_id, str(nid))
                 if peer is not None:
@@ -943,10 +862,6 @@ class ScreenRelayHost:
                 await self.node.relay_server(server_id, packet)
             except Exception as exc:
                 logger.debug("Screen state broadcast failed: %s", exc)
-        # The host's own UI is not a member of its room, so the relay above
-        # never reaches it.  Without this echo the host sees no tile for its
-        # own broadcast, cannot open a self-view, and never learns who is
-        # watching — which is exactly "I can't look at my own stream".
         on_packet = getattr(self.node, "on_packet", None)
         if on_packet:
             try:
@@ -1143,8 +1058,6 @@ class ScreenShareClient:
         self._send_signal = send_signal
         self._on_video_track = on_video_track
         self._on_state = on_state
-        #: The capture source and track for an active broadcast, so the
-        #: grabber can be stopped and the screen released.
         self.source = None
         self.video_track = None
         self.mic_track = None
@@ -1153,9 +1066,6 @@ class ScreenShareClient:
         self.watch_session = None
         self.broadcasting = False
         self.watching: Optional[str] = None
-        #: The broadcaster we asked to watch.  Offers for anybody else are not
-        #: answered: a late offer for a stream we already switched away from
-        #: would otherwise replace the picture in the window.
         self.wanted: Optional[str] = None
         self.audio_labels: List[str] = []
 
@@ -1197,28 +1107,13 @@ class ScreenShareClient:
             source.close()
             return {"ok": False, "reason": f"track:{exc}"}
 
-        # Anything the user asked for that could not actually be opened.  The
-        # caller reports it, so "I shared with a microphone and nobody heard
-        # me" has an answer in the UI instead of only in a log file.
         notes: List[str] = []
 
         mic_track = None
         if microphone:
             try:
-                # ``mic_device`` is the input saved on the account (or None for
-                # the system default).  It is passed in by the caller because
-                # this client has no reference to the account itself — reading
-                # ``self.node.account`` here raised AttributeError, which the
-                # except below turned into "microphone-unavailable" on every
-                # single share: the "mic never works on streams" bug.
-                # ``mic_loop`` matters just as much: capture is built on the
-                # GUI thread, and a track whose queue is fed from a loop that
-                # never runs transmits perfect silence.
                 mic_track = MicrophoneAudioTrack(device=mic_device, loop=mic_loop)
             except Exception as exc:
-                # Recorded, not just logged: publishing without a microphone
-                # while the user ticked "microphone" is how "my mic doesn't work
-                # on streams" happens with no explanation anywhere.
                 logger.info("Microphone unavailable for the screen share: %s", exc)
                 mic_track = None
                 notes.append("microphone-unavailable")
@@ -1289,8 +1184,6 @@ class ScreenShareClient:
                 call_id,
                 signal_sender,
                 is_initiator=True,
-                # The tracks were already built, so hand them over explicitly
-                # rather than letting the session open a second microphone.
                 local_track_factory=(lambda: mic_track) if mic_track is not None else None,
                 publish_audio=False,
                 video_track_factory=lambda: self.video_track,
@@ -1323,8 +1216,6 @@ class ScreenShareClient:
             except Exception:
                 pass
             self.video_track = None
-        # The tracks were built here rather than by the session, so the session
-        # will not stop them for us.
         for track in (self.mic_track, self.system_track):
             if track is not None:
                 try:
@@ -1371,8 +1262,6 @@ class ScreenShareClient:
                 call_id,
                 signal_sender,
                 is_initiator=False,
-                # A viewer publishes nothing: no microphone, no transceivers of
-                # its own.  The host's offer already said what is coming.
                 receive_only=True,
                 publish_audio=False,
                 on_video_track=self._on_video_track,
@@ -1412,8 +1301,6 @@ class ScreenShareClient:
         if to_nid and to_nid != str(self.nid):
             return True
         if kind == KIND_OFFER:
-            # Only the viewer side receives an offer: the broadcaster's offer
-            # goes to the host, which is not us.
             owner = str(payload.get("nid") or "")
             if self.wanted is not None and owner != self.wanted:
                 return True

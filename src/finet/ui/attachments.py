@@ -30,7 +30,6 @@ from finet.storage.files import safe_filename, safe_token
 
 logger = logging.getLogger("finet.ui.attachments")
 
-#: Attachment kind -> the dictionary key naming it in the chat line.
 _KIND_KEYS = {
     "video": "attach_kind_video",
     "photo": "attach_kind_photo",
@@ -41,12 +40,9 @@ _KIND_KEYS = {
 
 AttachmentStore = Dict[str, dict]
 
-#: Custom ``href`` schemes understood by the chat windows.
 FILE_HREF = "finet-file:"
 VIDEO_HREF = "finet-video:"
 
-#: Characters allowed in an attachment id.  The id is rendered into an anchor
-#: ``href`` and used as a dictionary key, so anything else is hashed away.
 _SAFE_ID_CHARS = frozenset("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_")
 
 
@@ -139,25 +135,14 @@ def attachment_kind(att: dict) -> str:
             return "video"
     except Exception:  # noqa: BLE001 - classification must never raise
         pass
-    # A GIF attached through the generic file button — or one whose ``is_gif``
-    # flag was dropped somewhere in the chunked transfer — still has to animate.
-    # Recognising it by extension is what keeps it from arriving as a dead
-    # "File:" link with a .gif name.
     lowered = name.lower()
     if lowered.endswith(".gif"):
         return "gif"
-    # Same for ordinary pictures: a photo sent through the file button (or one
-    # whose flag was lost) was drawn as an opaque link instead of an image.
     if lowered.endswith((".png", ".jpg", ".jpeg", ".bmp", ".webp")):
         return "photo"
     return "file"
 
 
-#: Largest inline payload written to the cache during a render pass.  A chat
-#: window stores every attachment it has drawn so its link stays clickable, and
-#: those arrive with the bytes inline — keeping that for a whole conversation
-#: would make the window's memory grow with the entire history.  Bounded by what
-#: one packet can carry anyway.
 MATERIALIZE_MAX_BYTES = 48 * 1024 * 1024
 
 
@@ -176,14 +161,11 @@ def materialize_attachment(att: dict) -> dict:
     """
     out = dict(att)
     if out.get("local_path"):
-        # Already a file: a large send, or an attachment received over the
-        # chunked relay.
         out.pop("data_b64", None)
         return out
     b64 = out.get("data_b64")
     if not b64:
         return out
-    # Rough decoded size — exactness does not matter for a threshold.
     if len(b64) * 3 // 4 > MATERIALIZE_MAX_BYTES:
         return out
     path = cache_media(out)
@@ -202,17 +184,12 @@ def cache_media(att: dict) -> Optional[Path]:
     """
     try:
         TEMP_DIR.mkdir(parents=True, exist_ok=True)
-        # The attachment id may come from a peer (``file_id``), so it must be
-        # reduced to a safe token before it becomes part of a path.
         token = safe_token(attachment_id(att))
         suffix = Path(safe_filename(att.get("name") or "photo.png")).suffix or ".png"
         if len(suffix) > 8 or not suffix.startswith("."):
             suffix = ".png"
         path = TEMP_DIR / f"chat_media_{token}{suffix}"
         if not path.exists():
-            # A file we are sending ourselves is still on disk: materialising it
-            # from the local path costs nothing, whereas decoding it would mean
-            # holding a multi-gigabyte base64 blob in memory just to show it.
             local = str(att.get("local_path") or "")
             if local and not _remote_path(local):
                 try:
@@ -228,7 +205,6 @@ def cache_media(att: dict) -> Optional[Path]:
         return None
 
 
-#: Backwards-compatible alias — the function is no longer photo-specific.
 cache_photo = cache_media
 
 
@@ -271,8 +247,6 @@ def render_attachment_html(att: dict, store: AttachmentStore) -> str:
     kind = attachment_kind(att)
 
     if att.get("unavailable") or not (att.get("data_b64") or att.get("local_path")):
-        # Replayed from a room's history without its bytes (the history keeps
-        # only the newest attachments).  A broken image would read as a bug.
         noun = T(_KIND_KEYS.get(kind, "attach_kind_file"))
         return (
             f'<i>{noun}: {name} ({size} {T("unit_bytes")}) — '
@@ -329,14 +303,10 @@ def attachment_from_url(store: AttachmentStore, url_str: str) -> Tuple[bytes, st
             if not att:
                 raise ValueError("attachment_unavailable")
             data = decode_attachment(att)
-            # decode_attachment is deliberately quiet about an unreadable
-            # local_path or missing bytes; saving a 0-byte file in place of a
-            # photo the user expects would look like silent data loss.
             if not data and _safe_int(att.get("size")) > 0:
                 raise ValueError("attachment_unavailable")
             return data, safe_filename(att.get("name") or "file.bin")
 
-    # Legacy links produced by older builds: file:<base64>:<name>:<size>
     if url_str.startswith("file:"):
         parts = url_str[5:].split(":")
         if len(parts) < 2:

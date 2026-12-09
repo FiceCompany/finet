@@ -16,11 +16,6 @@ logger = logging.getLogger("finet.banwords")
 
 LANGS = list(DEFAULTS.keys())
 
-#: One sealed list instead of seventeen editable text files.  BayEvery is the
-#: one surface where a word list decides what strangers read, so the shipped
-#: list must not be something a user can quietly rewrite: the runtime reads this
-#: blob — AES-256-GCM, so a single flipped byte fails the tag — and never the
-#: plain ``.txt`` files.  ``tools/build_banwords.py`` regenerates it.
 SEALED_NAME = "finet-banwords.bin"
 SEAL_MAGIC = b"FBWM1"
 SEAL_INFO = b"finet.banwords.v1"
@@ -28,11 +23,6 @@ SEAL_SALT_LEN = 16
 SEAL_NONCE_LEN = 12
 SEAL_TAG_LEN = 16
 
-#: Seed the blob key is derived from.  It ships inside the executable, so this
-#: is obfuscation, not secrecy: it stops a word being removed in a text editor
-#: and makes a forged list fail authentication, but somebody who reads the code
-#: can extract the seed and rebuild a blob.  Integrity of the shipped files as a
-#: whole is what ``core.integrity``'s signed manifest covers.
 SEAL_SEED = b"finet.banwords.sealed.v1|7c1f4a9e2d6b5a30"
 
 LEET_MAP = str.maketrans({
@@ -42,10 +32,6 @@ _SEP_RE = re.compile(r"[\s\-_\.\,\!\?\*]+")
 _SINGLE_LETTER_RE = re.compile(r"(?<!\w)\w(?!\w)")
 
 
-#: Characters that read as the same letter in Cyrillic and Latin.  "cука" with a
-#: Latin ``c`` is the same word to a reader and to a moderation team, so the
-#: comparison treats each pair as one character instead of letting the alphabet
-#: hide it.
 _HOMOGLYPHS = {
     "а": "a", "е": "e", "о": "o", "р": "p", "с": "c", "у": "y", "х": "x",
     "к": "k", "м": "m", "т": "t", "в": "b", "н": "h", "і": "i", "ѕ": "s",
@@ -71,7 +57,6 @@ def _word_pattern(word: str) -> str:
 
 
 def _normalize(text: str, leet: bool = True) -> str:
-    # casefold, unlike lower(), handles Unicode case pairs (for example ß).
     text = unicodedata.normalize("NFKC", text).casefold()
     if leet:
         text = text.translate(LEET_MAP)
@@ -151,11 +136,7 @@ def open_sealed_words(raw: bytes) -> Optional[Set[str]]:
 class BanwordFilter:
     def __init__(self, banwords_dir: Path | None = None):
         self.dir = banwords_dir or BANWORDS_DIR
-        #: An explicit directory means the caller (a test, a custom list) wants
-        #: exactly those files.  The shipped build never passes one, so it reads
-        #: only the sealed blob.
         self.explicit_dir = banwords_dir is not None
-        #: True when the loaded words came from the authenticated blob.
         self.sealed = False
         self.words: Set[str] = set()
         self._entries: list[tuple[str, bool, Optional[re.Pattern[str]], str]] = []
@@ -195,15 +176,9 @@ class BanwordFilter:
         return set(), False
 
     def _load_dir(self) -> None:
-        # Resource files are the source of truth for an explicit directory.
-        # Defaults are deliberately used only for a missing language file:
-        # rewriting resources here used to silently restore words that a user
-        # had removed.
         try:
             self.dir.mkdir(parents=True, exist_ok=True)
         except OSError:
-            # A read-only wordlist directory is still usable: the built-in
-            # DEFAULTS below cover every language.
             pass
         for lang in LANGS:
             path = self.dir / f"{lang}.txt"
@@ -250,8 +225,6 @@ class BanwordFilter:
                 if not self.words:
                     self._add_defaults()
                 return
-            # No sealed list in a source checkout: the compiled-in list is still
-            # trusted, the editable one is not.
             self._add_defaults()
         finally:
             self._rebuild_index()
@@ -273,33 +246,17 @@ class BanwordFilter:
             or self._indexed_words != self.words
         ):
             self._rebuild_index()
-        # The same text without the leet table.  The table turns a trailing
-        # "123" into "i23", which makes `fuck123` look like `fucki23` and hides
-        # the word behind what is now a letter; matching the unsubstituted form
-        # too keeps the suffix from acting as a disguise.
         plain = _normalize(text, False)
         forms = [norm] if plain == norm else [norm, plain]
-        # Letters spaced out one by one escape a word boundary — "п о х у й" is
-        # the standard way around a wordlist — so a text that is mostly
-        # one-letter tokens is also searched with its spaces dropped.  The gate
-        # matters: squeezing every text would make `hell` match inside `hello
-        # how are you`, which is a false positive on ordinary English.
         single_letters = len(_SINGLE_LETTER_RE.findall(norm))
         squeezed = norm.replace(" ", "") if single_letters >= 3 else ""
-        # Prefer longer matches first (pre-sorted in self._entries)
         for w, is_cjk, compiled, compact in self._entries:
-            # CJK text normally has no whitespace word delimiters.  For those
-            # entries an exact Unicode substring is the meaningful boundary.
             if is_cjk:
                 if any(w in form for form in forms) or (
                     squeezed and len(w) >= 4 and w in squeezed
                 ):
                     return w
                 continue
-            # Normalized punctuation and repeated whitespace are spaces.  The
-            # boundary is "not a letter" rather than "not a word character":
-            # `hell` must not match inside `hello`, but `fuck123` is the same
-            # word with a suffix and has to be caught.
             if compiled is not None and any(compiled.search(form) for form in forms):
                 return w
             if squeezed and len(w) >= 4 and compact in squeezed:

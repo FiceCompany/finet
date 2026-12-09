@@ -19,17 +19,10 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, Iterable, Optional
 
 NTP_PORT = 123
-#: Public pools/hosts any platform can resolve.  Tried in order.
 NTP_SERVERS = ("pool.ntp.org", "time.cloudflare.com", "time.google.com")
-#: Seconds between the NTP epoch (1900) and the Unix epoch (1970).
 NTP_EPOCH_OFFSET = 2_208_988_800
-#: The rule being protected needs hours, not milliseconds.
 CACHE_SECONDS = 10 * 60
-#: An offline lookup fails fast for a while instead of stalling the UI again
-#: on every click while the machine has no route to the NTP servers.
 FAILURE_SECONDS = 60
-#: Plausibility window: 2020-01-01 … 2100-01-01.  A server outside it is
-#: unusable (and a device clock lying about the year must not be trusted).
 _MIN_VALID = 1_577_836_800.0
 _MAX_VALID = 4_102_444_800.0
 
@@ -55,7 +48,7 @@ def parse_ntp_timestamp(data: bytes) -> Optional[float]:
 
 
 def _query(server: str, timeout: float) -> Optional[float]:
-    packet = b"\x1b" + b"\0" * 47  # client mode, version 3, no auth
+    packet = b"\x1b" + b"\0" * 47
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.settimeout(timeout)
         sock.sendto(packet, (server, NTP_PORT))
@@ -98,8 +91,6 @@ def internet_time(
         except Exception:
             return None
 
-    # Every server is asked at the same time: three sequential 1.2 s timeouts
-    # would freeze the tab for nearly four seconds on a machine with no route.
     servers = tuple(servers)
     with ThreadPoolExecutor(max_workers=max(1, min(len(servers), 3))) as pool:
         answers = list(pool.map(attempt, servers))

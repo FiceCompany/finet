@@ -39,7 +39,6 @@ from PyQt6.QtWidgets import (
 
 from finet.ui import icons, themes
 
-#: Glyph and i18n key per action.  The order here is the order on screen.
 ACTION_SPECS = {
     "attach": ("paperclip", "attach"),
     "photo": ("image", "photo"),
@@ -49,12 +48,9 @@ ACTION_SPECS = {
     "call": ("phone", "call"),
 }
 
-#: Round action buttons are 30 px, the send button 32 px: the send arrow is the
-#: primary control and reads as slightly heavier without shouting.
 ACTION_PX = 30
 SEND_PX = 32
 GLYPH_PX = 16
-#: Height of a word button in the classic themes, and of the send button there.
 CLASSIC_PX = 26
 
 
@@ -83,8 +79,6 @@ class RoundActionButton(QToolButton):
 
     def setText(self, text: str) -> None:  # noqa: N802 - Qt name
         super().setText(text)
-        # Icon-only means the label is invisible; the tooltip and the accessible
-        # name are then the only way to know what the button does.
         if text:
             self.setToolTip(text)
             self.setAccessibleName(text)
@@ -105,8 +99,6 @@ class RoundActionButton(QToolButton):
             return
         self.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
         self.setIcon(QIcon())
-        # Fixed size is what makes a glyph button round; word buttons size
-        # themselves from their text (and from the language).
         self.setMinimumSize(0, 0)
         self.setMaximumSize(16_777_215, 16_777_215)
         self.setFixedHeight(CLASSIC_PX)
@@ -117,7 +109,7 @@ class RoundActionButton(QToolButton):
 
     def retint(self, colour: str) -> None:
         if not self.compact:
-            return  # a word button has nothing to tint
+            return
         glyph, _key = ACTION_SPECS.get(self.action_name, ("chat", "chat"))
         self.setIcon(icons.icon(glyph, colour, GLYPH_PX))
 
@@ -125,9 +117,6 @@ class RoundActionButton(QToolButton):
 class colors:  # noqa: N801 - tiny palette holder, mirrors dsstyle's vocabulary
     """The composer palette, kept as a class so tests can pin exact values."""
 
-    #: Frosted glass: a translucent white fill over the window's ambient light,
-    #: so the field reads as glass rather than as a painted rectangle.  Focus
-    #: lifts it one step and warms the border to the accent.
     surface = "rgba(255, 255, 255, 0.040)"
     surface_focus = "rgba(255, 255, 255, 0.060)"
     border = "rgba(255, 255, 255, 0.090)"
@@ -139,9 +128,6 @@ class colors:  # noqa: N801 - tiny palette holder, mirrors dsstyle's vocabulary
     accent_press = "#0fb6d0"
 
 
-#: The classic themes keep the composer they always had: a plain field with a
-#: row of word buttons.  No pill, no glass, no glyphs — the theme's own input
-#: styling is left alone so Darkness stays Darkness.
 COMPOSER_CLASSIC_QSS = """
 QFrame#composer {
     background: transparent;
@@ -181,7 +167,6 @@ QToolButton#composerSend:disabled {
 }
 """
 
-#: Kept for the callers that still name the old constant.
 COMPOSER_FLAT_QSS = COMPOSER_CLASSIC_QSS
 
 COMPOSER_QSS = f"""
@@ -298,8 +283,6 @@ class Composer(QFrame):
     ) -> None:
         super().__init__(parent)
         self.setObjectName("composer")
-        #: ``QWidget`` already has an ``actions()`` method, so the round buttons
-        #: live in ``_actions`` and are exposed through the ``actions`` property.
         self._actions: Dict[str, RoundActionButton] = {}
         self._sheet = ""
         self._glow = 0.0
@@ -332,8 +315,6 @@ class Composer(QFrame):
         self.btn_send = SendButton(self)
         self.btn_send.clicked.connect(self.send_requested.emit)
         row.addWidget(self.btn_send)
-        # ``sync_theme`` ran before there were buttons to restyle, so the row is
-        # laid out once more now that it is complete.
         self._modern = None
         self._apply_mode(themes.is_modern_theme())
 
@@ -363,8 +344,6 @@ class Composer(QFrame):
         row = self.layout()
         if row is None:
             return
-        # Keep whichever labels the window already resolved, so a rebuild after
-        # a room-config change does not silently drop back to English.
         labels = {name: button.text() for name, button in self._actions.items()}
         while row.count():
             item = row.takeAt(0)
@@ -382,8 +361,6 @@ class Composer(QFrame):
         row.addSpacing(2)
         row.addWidget(self.input, 1)
         row.addWidget(self.btn_send)
-        # Rebuilt buttons start compact; put the row back the way this theme
-        # wants it (glyphs on the left, or words after the field).
         self._modern = None
         self._apply_mode(themes.is_modern_theme())
 
@@ -438,7 +415,6 @@ class Composer(QFrame):
             if abs(self._glow - self._glow_anim.endValue()) > 0.01:
                 self._glow_anim.start()
         except (RuntimeError, AttributeError):
-            # The composer was torn down between the focus event and now.
             self._glow = 1.0 if on else 0.0
 
     def _advance_glow(self, value) -> None:
@@ -455,8 +431,6 @@ class Composer(QFrame):
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             painter.setBrush(Qt.BrushStyle.NoBrush)
             radius = 18.0
-            # One ring of light, not a glow: the border already turns cyan on
-            # focus, and a stack of haloes read as a toy.
             for inset, alpha, width in (
                 (1.0, 44, 1.4),
                 (3.2, 14, 2.6),
@@ -526,7 +500,6 @@ class Composer(QFrame):
             style.polish(self)
 
     def showEvent(self, event) -> None:  # noqa: N802 - Qt name
-        # A theme may have changed while this chat was hidden behind another tab.
         self.sync_theme()
         super().showEvent(event)
 

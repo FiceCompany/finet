@@ -36,8 +36,6 @@ logger = logging.getLogger("finet.ui.connections")
 class ConnectionsView(QWidget):
     """Fi.Connections tab: create/join overlay networks, see members, route traffic."""
 
-    #: The user opted out entirely: the hub hides the tab and, when this is the
-    #: active transport, moves discovery back to the default method.
     opt_out_requested = pyqtSignal()
 
     def __init__(self, account, password: str, network, parent=None, on_open_chat=None):
@@ -53,8 +51,6 @@ class ConnectionsView(QWidget):
         self._rebuilding = False
         self._rebuilding_members = False
         self._last_persist: Optional[tuple] = None
-        #: Set while leaving; a roster snapshot built before the leaves were
-        #: processed must not resurrect the memberships on disk.
         self._left_connections = False
 
         root = QVBoxLayout(self)
@@ -201,8 +197,6 @@ class ConnectionsView(QWidget):
         self._networks = []
         self._active_id = ""
         self._selected_id = None
-        # Force the next snapshot through the persistence check even though the
-        # signature (empty, empty) may match what was last written.
         self._last_persist = None
         try:
             update_mutable_profile(
@@ -223,8 +217,6 @@ class ConnectionsView(QWidget):
         networks = list((snapshot or {}).get("networks") or [])
         if self._left_connections:
             if networks:
-                # Built before the node processed our leaves.  Showing (and
-                # persisting) it would undo the opt-out for one tick.
                 return
             self._left_connections = False
         self._networks = networks
@@ -299,11 +291,7 @@ class ConnectionsView(QWidget):
         selected_item = None
         self._rebuilding_members = True
         try:
-            # ``clear()`` tears the rows down; it ran on every language switch
-            # and on every roster update, and destroying rows while Qt was
-            # repolishing the tab is where the native crash appeared.  When the
-            # same people are on screen, only their text changes, so the rows
-            # are patched in place.
+            # ``clear()`` tears the rows down; it ran on every language switch and on every roster update, and destroying...
             same_roster = self.member_list.count() == len(members) and all(
                 (self.member_list.item(i).data(Qt.ItemDataRole.UserRole) or {}).get("nid")
                 == m.get("nid")
@@ -497,7 +485,4 @@ class ConnectionsView(QWidget):
         self.mem_box.setTitle(T("members"))
         self.member_detail.setText(T("member_select_hint"))
         self._update_status()
-        # Redraws the detail lines and asks for the roster again: the rows carry
-        # a translated "this is you" suffix, but ``_refresh_members`` patches
-        # their text in place when the people did not change.
         self._on_select()
