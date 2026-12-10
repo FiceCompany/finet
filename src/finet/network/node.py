@@ -9,6 +9,7 @@ import logging
 import os
 import secrets
 import socket
+import sys
 import threading
 import time
 import uuid
@@ -476,6 +477,7 @@ class FinetNode:
         self._bootstrap_task: Optional[Any] = None
         self._bootstrap_wake = asyncio.Event()
         self.nat_mapping: Optional[Any] = None
+        self.nat_udp_mapping: Optional[Any] = None
         self.nat_status: Dict[str, Any] = {"state": "disabled" if not self.nat_enabled else "pending"}
         # ── relay role ───────────────────────────────────────────────────────
         # Whether this node can accept inbound connections is not a setting, it
@@ -703,6 +705,21 @@ class FinetNode:
         msg_id = envelope.get("msg_id")
         if msg_id and any(env.get("msg_id") == msg_id for env in self._recent_gossip):
             return
+        payload = envelope.get("payload") or {}
+        if isinstance(payload, dict) and payload.get("type") == "presence":
+            sender = envelope.get("sender") or payload.get("peer_id") or payload.get("nid")
+            if sender:
+                kept: Deque[Dict[str, Any]] = deque(maxlen=self._recent_gossip.maxlen)
+                removed_bytes = 0
+                for env in self._recent_gossip:
+                    ep = env.get("payload") or {}
+                    es = env.get("sender") or (ep.get("peer_id") if isinstance(ep, dict) else "") or (ep.get("nid") if isinstance(ep, dict) else "")
+                    if isinstance(ep, dict) and ep.get("type") == "presence" and es == sender:
+                        removed_bytes += self._byte_size(env)
+                        continue
+                    kept.append(env)
+                self._recent_gossip = kept
+                self._recent_gossip_bytes = max(0, self._recent_gossip_bytes - removed_bytes)
         self._recent_gossip_bytes += size
         while (
             self._recent_gossip
@@ -716,8 +733,13 @@ class FinetNode:
         self._recent_gossip.append(envelope)
 
     async def _send_recent_gossip(self, conn: PeerConnection) -> None:
-        for env in list(self._recent_gossip):
+        recent = list(self._recent_gossip)[-60:]
+        for idx, env in enumerate(recent):
+            if not getattr(conn, "alive", True):
+                break
             await conn.send({"action": "gossip", "protocol": "finet/gossip", "payload": env})
+            if (idx + 1) % 20 == 0:
+                await asyncio.sleep(0)
 
     async def _relay_gossip(
         self, envelope: Dict[str, Any], exclude: Optional[Set[str]] = None
@@ -867,6 +889,12 @@ class FinetNode:
         transport, _protocol = await loop.create_datagram_endpoint(
             lambda: _UDPProtocol(self), local_addr=("0.0.0.0", self.port), allow_broadcast=True
         )
+        sock = transport.get_extra_info("socket")
+        if sys.platform == "win32" and sock is not None and hasattr(socket, "SIO_UDP_CONNRESET"):
+            try:
+                sock.ioctl(socket.SIO_UDP_CONNRESET, False)
+            except OSError:
+                pass
         self._udp_transport = transport
 
     async def _discover_stun_mapping(self) -> Dict[str, Any]:
@@ -1187,6 +1215,23 @@ class FinetNode:
                     break
 
         async def dial_batch() -> None:
+            # Start UDP hole punching right away for newly discovered WAN endpoints
+            # instead of idling for the first 15s punch-loop interval.
+            if self._udp_transport is not None:
+                punch_now = time.monotonic()
+                punched_initial = 0
+                for h, p in targets[:8]:
+                    key = (h, p)
+                    if key in self._udp_punched:
+                        continue
+                    state = self._punch_state.setdefault(key, {})
+                    if punch_now - float(state.get("last_knock", 0.0) or 0.0) < self.PUNCH_INTERVAL:
+                        continue
+                    state["last_knock"] = punch_now
+                    if self._send_udp_datagram(key, self._punch_packet("punch")):
+                        punched_initial += 1
+                if punched_initial:
+                    logger.debug("Triggered initial UDP punch to %d DHT target(s)", punched_initial)
             # Concurrent, because a dial to a dead address costs the full 5 s
             # connect timeout.  Sequentially, a handful of stale DHT records
             # would keep every live peer waiting behind them for half a minute —
@@ -1211,7 +1256,7 @@ class FinetNode:
 
     # ── reachability ─────────────────────────────────────────────────────────
     async def _open_nat_mapping(self) -> None:
-        """Ask the local router to forward our TCP port (UPnP, then NAT-PMP)."""
+        """Ask the local router to forward our TCP and UDP ports (UPnP, then NAT-PMP)."""
         if not self.nat_enabled:
             self.nat_status = {"state": "disabled"}
             return
@@ -1231,6 +1276,14 @@ class FinetNode:
             }
             if mapping.ok:
                 logger.info("Router accepted a port mapping: %s", mapping.summary())
+                try:
+                    udp_map = await asyncio.to_thread(
+                        nat_mod.open_port, self.port, "UDP", NAT_MAPPING_LIFETIME
+                    )
+                    if udp_map.ok:
+                        self.nat_udp_mapping = udp_map
+                except Exception:
+                    pass
             else:
                 logger.info("No automatic port mapping: %s", mapping.error)
         except Exception as exc:  # noqa: BLE001 - never block startup
@@ -1238,6 +1291,14 @@ class FinetNode:
             self.nat_status = {"state": "unavailable", "error": str(exc)}
 
     async def _close_nat_mapping(self) -> None:
+        if self.nat_udp_mapping:
+            try:
+                from finet.network import nat as nat_mod
+
+                await asyncio.to_thread(nat_mod.close_port, self.port, "UDP", self.nat_udp_mapping)
+            except Exception:
+                pass
+            self.nat_udp_mapping = None
         if not self.nat_mapping:
             return
         try:
@@ -2696,6 +2757,18 @@ class FinetNode:
             payload["sig_eph"] = tcrypto.sign_hello(self._sign_private, payload)
         return {"action": "hello", "protocol": "finet/control", "payload": payload}
 
+    @staticmethod
+    def _is_public_ip(host: str) -> bool:
+        try:
+            addr = ipaddress.ip_address(str(host or "").strip())
+        except ValueError:
+            return False
+        if not addr.is_global or addr.is_private or addr.is_loopback or addr.is_link_local:
+            return False
+        if isinstance(addr, ipaddress.IPv4Address) and addr in ipaddress.ip_network("100.64.0.0/10"):
+            return False
+        return True
+
     def _adopt_connection(self, conn: PeerConnection) -> Optional[PeerConnection]:
         """Both endpoints select the same socket during simultaneous cross-dials.
 
@@ -2724,10 +2797,12 @@ class FinetNode:
             old.close()
         self._track_read_loop(conn)
         if not conn.outbound:
-            # Someone opened a connection to us.  That is the only evidence of
-            # reachability that is not an inference from a port mapping, so it
-            # promotes us to a relay for the nodes that cannot do the same.
-            self.note_inbound()
+            # Only an inbound dial from a genuine public IP proves the router
+            # accepts internet traffic; LAN/loopback links must not promote a
+            # NAT'd node into a false public relay.
+            peer_addr = conn.writer.get_extra_info("peername") or ("", 0)
+            if self._is_public_ip(str(peer_addr[0] or "")):
+                self.note_inbound()
         if self.on_peer:
             address = conn.writer.get_extra_info("peername") or ("", 0)
             profile = conn.profile
@@ -2886,9 +2961,10 @@ class FinetNode:
                 sent_hello = True
                 hello = await read_packet(reader, timeout=5)
                 if hello is None:
-                    if sent_hello and not current_sig and time.monotonic() - started < 3.0:
+                    elapsed = time.monotonic() - started
+                    if sent_hello and not current_sig and elapsed < 3.0:
                         continue
-                    self._remember_dial_error(key, "not a Fi.Net peer")
+                    self._remember_dial_error(key, "timed out" if elapsed >= 4.5 else "not a Fi.Net peer")
                     return None
                 conn = self._connection_from_hello(hello, reader, writer, outbound=True)
                 if conn is None:
@@ -3022,6 +3098,35 @@ class FinetNode:
         action = pkt.get("action")
         protocol = pkt.get("protocol", "")
         payload = pkt.get("payload") or {}
+
+        if action == "hello":
+            session = self._udp_sessions.get(key)
+            if session is None:
+                return
+            self.dht.merge_gossip(payload.get("dht") or [])
+            incoming = payload.get("profile")
+            if isinstance(incoming, dict):
+                session["profile"] = dict(incoming)
+                self._udp_punched[key] = time.monotonic()
+                nid = str(incoming.get("nid") or session.get("nid") or "")
+                already_tcp = bool(nid) and any(
+                    (p.profile or {}).get("nid") == nid for p in self.peers.values()
+                )
+                if self.on_peer and not already_tcp:
+                    try:
+                        self.on_peer({
+                            "peer_id": str(payload.get("peer_id") or session.get("peer_id") or peer_id),
+                            "nid": nid,
+                            "linklocal": str(incoming.get("linklocal") or ""),
+                            "name": str(incoming.get("name") or nid[:12] or peer_id),
+                            "host": key[0],
+                            "port": int(payload.get("port") or key[1]),
+                            "mode": "udp",
+                            "profile": dict(incoming),
+                        })
+                    except Exception:
+                        pass
+            return
 
         if action == "gossip" or protocol == "finet/gossip":
             env = payload if "topic" in payload else payload
@@ -3626,6 +3731,9 @@ class FinetNode:
                 logger.info("UDP hole open with %s:%s — mesh traffic can flow over UDP", *key)
             state["ack_seen"] = now
             self._udp_punched[key] = now
+            if not state.get("hello_sent"):
+                state["hello_sent"] = now
+                self._schedule_udp_greet(key)
             return
         # "punch": somebody is knocking on our endpoint.
         sealed = self._open_udp_session(key, payload or {})
@@ -3638,8 +3746,44 @@ class FinetNode:
             # …and the sender proved who it is, which is the only thing that
             # makes its later datagrams worth re-relaying.
             self._udp_punched[key] = now
+            if not state.get("hello_sent"):
+                state["hello_sent"] = now
+                self._schedule_udp_greet(key)
         self._send_udp_datagram(key, self._punch_packet("punch_ack"))
         logger.info("UDP punch from %s:%s — replied, the hole is open both ways", *key)
+
+    def _schedule_udp_greet(self, key: Tuple[str, int]) -> None:
+        loop = self._loop
+        if loop is None or not self._running:
+            return
+        addr = f"udp://{key[0]}:{key[1]}"
+        hello_pkt = {
+            "action": "hello",
+            "protocol": "finet/control",
+            "payload": {
+                "profile": self.profile(),
+                "peer_id": self.peer_id,
+                "port": self.announced_port(),
+                "dht": self.dht.dump_for_gossip(20, self._gossip_priority()),
+            },
+        }
+        presence_env = self.gossip.make_envelope(
+            MESH_TOPIC_BAYEVERY,
+            self._bayevery_presence_payload(include_media=False),
+            self.peer_id,
+        )
+
+        async def _send_greet() -> None:
+            await self._send_udp_addr(addr, hello_pkt)
+            await self._send_udp_addr(
+                addr,
+                {"action": "gossip", "protocol": "finet/gossip", "payload": presence_env},
+            )
+
+        try:
+            asyncio.create_task(_send_greet())
+        except RuntimeError:
+            pass
 
     async def _safe_dial(self, host: str, port: int) -> None:
         """Best-effort dial that never raises into a loop task."""
@@ -3680,9 +3824,15 @@ class FinetNode:
                 own = self._own_endpoints()
                 knocked = 0
                 for key, _seen in list(self._recent_dht_peers.items())[:32]:
-                    if key in own or key in self._udp_punched:
+                    if key in own:
                         continue
                     state = self._punch_state.setdefault(key, {})
+                    if key in self._udp_punched:
+                        # Keep NAT pinholes warm while the punched UDP hole is active.
+                        if now - float(state.get("last_keepalive", 0.0) or 0.0) >= 25.0:
+                            state["last_keepalive"] = now
+                            self._send_udp_datagram(key, self._punch_packet("punch"))
+                        continue
                     if now - float(state.get("last_knock", 0.0) or 0.0) < self.PUNCH_INTERVAL:
                         continue
                     state["last_knock"] = now
@@ -5304,23 +5454,29 @@ class FinetNode:
         self, packet: Dict[str, Any], exclude_addr=None, limit: Optional[int] = None
     ) -> None:
         sent: Set[str] = set()
+        candidates: List[str] = []
+        for key in list(self._udp_punched.keys()) + list(self._udp_sessions.keys()):
+            addr = f"udp://{key[0]}:{key[1]}"
+            if addr not in candidates:
+                candidates.append(addr)
         for item in self.dht.dump_for_gossip(200):
-            if limit is not None and len(sent) >= limit:
-                break
             value = item.get("value") or {}
             for addr in value.get("udp_addrs") or []:
-                if addr in sent:
+                if addr not in candidates:
+                    candidates.append(addr)
+        for addr in candidates:
+            if addr in sent:
+                continue
+            if limit is not None and len(sent) >= limit:
+                break
+            try:
+                host, port = self._parse_net_addr(addr, "udp")
+                if exclude_addr and host == exclude_addr[0] and port == exclude_addr[1]:
                     continue
-                if limit is not None and len(sent) >= limit:
-                    break
-                try:
-                    host, port = self._parse_net_addr(addr, "udp")
-                    if exclude_addr and host == exclude_addr[0] and port == exclude_addr[1]:
-                        continue
-                except Exception:
-                    continue
-                if await self._send_udp_addr(addr, packet):
-                    sent.add(addr)
+            except Exception:
+                continue
+            if await self._send_udp_addr(addr, packet):
+                sent.add(addr)
 
     async def broadcast(self, packet: Dict[str, Any], exclude: Optional[Set[str]] = None) -> None:
         exclude = exclude or set()
@@ -5433,6 +5589,11 @@ class FinetNode:
                         return await peer.send(packet)
             else:
                 self._nid_resolve_misses[nid] = time.monotonic()
+        # Direct punched UDP session matching nid (NAT traversal when TCP is blocked).
+        for (uhost, uport), session in list(self._udp_sessions.items()):
+            if session.get("nid") == nid:
+                if await self._send_udp_addr(f"udp://{uhost}:{uport}", packet):
+                    return True
         # Last resort: neither of us may be dialable — a hard-NAT user on a 4G
         # link cannot accept an inbound connection at all, so without this the
         # message is simply lost.

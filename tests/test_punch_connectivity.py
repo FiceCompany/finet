@@ -32,7 +32,7 @@ from finet.core.identity import (  # noqa: E402
     generate_identity_seed,
     generate_peer_keypair_material,
 )
-from finet.network.node import FinetNode  # noqa: E402
+from finet.network.node import FinetNode, PeerConnection  # noqa: E402
 
 
 def _secret(name: str) -> bytes:
@@ -158,6 +158,92 @@ def test_punch_wire_handshake_between_live_nodes() -> None:
     asyncio.run(scenario())
 
 
+def test_lan_inbound_does_not_confirm_wan_reachability() -> None:
+    """An inbound socket from LAN/CGNAT must not promote a node to direct/relay."""
+    node = _make("NID_LAN_CHECK", 59886)
+    node._track_read_loop = lambda _conn: None
+    assert node.inbound_confirmed is False
+
+    class _FakeWriter:
+        def __init__(self, ip: str):
+            self._ip = ip
+
+        def get_extra_info(self, key: str, default=None):
+            return (self._ip, 44444) if key == "peername" else default
+
+        def close(self) -> None:
+            pass
+
+    lan_conn = PeerConnection("peer-lan", None, _FakeWriter("192.168.1.5"), {"nid": "N_LAN"})
+    node._adopt_connection(lan_conn)
+    assert node.inbound_confirmed is False
+
+    cgnat_conn = PeerConnection("peer-cgnat", None, _FakeWriter("100.64.1.5"), {"nid": "N_CGNAT"})
+    node._adopt_connection(cgnat_conn)
+    assert node.inbound_confirmed is False
+
+    pub_conn = PeerConnection("peer-pub", None, _FakeWriter("1.1.1.1"), {"nid": "N_PUB"})
+    node._adopt_connection(pub_conn)
+    assert node.inbound_confirmed is True
+
+
+def test_gossip_replay_capped_and_presence_deduped() -> None:
+    """Caching presence beats deduplicates by sender and initial replay avoids burst kick."""
+    node = _make("NID_GOSSIP_CAP", 59887)
+    for i in range(300):
+        env = {"msg_id": f"p-{i}", "sender": "peer-1", "payload": {"type": "presence", "n": i}}
+        node._cache_gossip(env)
+    assert len(node._recent_gossip) == 1
+    assert node._recent_gossip[0]["msg_id"] == "p-299"
+
+    for i in range(120):
+        node._cache_gossip({"msg_id": f"m-{i}", "sender": f"u-{i}", "payload": {"type": "chat"}})
+
+    sent_packets = []
+
+    class _FakeConn:
+        alive = True
+
+        async def send(self, pkt):
+            sent_packets.append(pkt)
+            return True
+
+    asyncio.run(node._send_recent_gossip(_FakeConn()))
+    assert len(sent_packets) == 60
+
+
+def test_punched_udp_carries_broadcast_and_t2t() -> None:
+    """Open UDP sessions/punched endpoints receive BayEvery broadcasts and T2T by nid."""
+    async def scenario() -> None:
+        a = _make("NID_UDP_A", 59889)
+        b = _make("NID_UDP_B", 59890)
+        for n in (a, b):
+            n._running = True
+            n._loop = asyncio.get_running_loop()
+            await n._start_udp_transport()
+        try:
+            a._send_udp_datagram(("127.0.0.1", 59890), a._punch_packet("punch"))
+            await asyncio.sleep(0.4)
+            assert ("127.0.0.1", 59890) in a._udp_sessions
+            delivered = await a.send_to_nid(b.account.nid, {"action": "ping", "protocol": "finet/t2t", "payload": {"to_nid": b.account.nid}})
+            assert delivered is True
+            b_got = []
+
+            async def _fake_send_addr(addr: str, pkt: dict) -> bool:
+                b_got.append((addr, pkt))
+                return True
+
+            a._send_udp_addr = _fake_send_addr  # type: ignore[method-assign]
+            await a._broadcast_udp_known({"action": "gossip", "protocol": "finet/gossip", "payload": {"msg_id": "x"}})
+            assert any(addr == "udp://127.0.0.1:59890" for addr, _ in b_got)
+        finally:
+            for n in (a, b):
+                n._running = False
+                n._udp_transport.close()
+
+    asyncio.run(scenario())
+
+
 if __name__ == "__main__":
     # The suite is real-assert based, but until now it had no entry point:
     # `python tests/test_punch_connectivity.py` executed nothing at all.
@@ -167,6 +253,9 @@ if __name__ == "__main__":
         test_punch_ignores_own_echoes_and_endpoints,
         test_status_snapshot_carries_punch_counters,
         test_punch_wire_handshake_between_live_nodes,
+        test_lan_inbound_does_not_confirm_wan_reachability,
+        test_gossip_replay_capped_and_presence_deduped,
+        test_punched_udp_carries_broadcast_and_t2t,
     ]
     _failed = 0
     for _fn in _tests:

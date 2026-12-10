@@ -153,6 +153,8 @@ REM Ship the user guide and the licence inside the signed payload, next to the
 REM executable the user actually launches.
 if exist "RELEASE_README.txt" copy /Y "RELEASE_README.txt" "%DIST%\README-RU.txt" >nul
 if exist "LICENSE.md" copy /Y "LICENSE.md" "%DIST%\LICENSE.md" >nul
+if exist "LICENSE.en.md" copy /Y "LICENSE.en.md" "%DIST%\LICENSE.en.md" >nul
+if exist "LICENSE.es.md" copy /Y "LICENSE.es.md" "%DIST%\LICENSE.es.md" >nul
 if not exist "%DIST%\README-RU.txt" (
     echo [ERROR] Could not stage the user guide
     exit /b 1

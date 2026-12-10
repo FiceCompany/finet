@@ -34,12 +34,22 @@ import random
 import secrets
 import socket
 import struct
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
 logger = logging.getLogger("finet.mainline_dht")
+
+
+def _disable_udp_connreset(sock: socket.socket) -> None:
+    """Ignore ICMP Port Unreachable (WSAECONNRESET) on shared UDP sockets on Windows."""
+    if sys.platform == "win32" and hasattr(socket, "SIO_UDP_CONNRESET"):
+        try:
+            sock.ioctl(socket.SIO_UDP_CONNRESET, False)
+        except OSError:
+            pass
 
 # Well-known public Mainline DHT bootstrap routers.
 # ``router.bitcomet.com`` used to be in this list but stopped resolving, and a
@@ -523,6 +533,7 @@ class MainlineRendezvous:
         probes: Dict[str, float] = {}
         pending: Dict[bytes, Tuple[str, float]] = {}
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        _disable_udp_connreset(sock)
         try:
             try:
                 sock.bind(("0.0.0.0", 0))
@@ -626,6 +637,7 @@ class MainlineRendezvous:
         if self._sock:
             return self._sock
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        _disable_udp_connreset(sock)
         try:
             sock.bind(("0.0.0.0", 0))
         except OSError:
@@ -724,6 +736,8 @@ class MainlineRendezvous:
                 data, _addr = sock.recvfrom(4096)
             except socket.timeout:
                 return None
+            except ConnectionResetError:
+                continue
             except Exception:
                 return None
             try:
@@ -750,6 +764,88 @@ class MainlineRendezvous:
             if resp.get(b"y") == b"e":
                 return None
         return None
+
+    def _rpc_batch(
+        self,
+        sock: Optional[socket.socket],
+        requests: List[Tuple[str, int, str, Dict[bytes, object]]],
+        timeout: Optional[float] = None,
+        on_reply: Optional[Callable[[int, Dict], None]] = None,
+    ) -> Dict[int, Dict]:
+        """Send multiple DHT RPCs concurrently and match replies by tid."""
+        if not requests:
+            return {}
+        # Respect monkeypatched self._rpc in tests (or calls with sock=None).
+        if sock is None or getattr(self._rpc, "__func__", None) is not MainlineRendezvous._rpc:
+            res: Dict[int, Dict] = {}
+            for idx, (ip, port, method, args) in enumerate(requests):
+                if not self._running:
+                    break
+                ans = self._rpc(sock, ip, port, method, args)
+                if ans:
+                    res[idx] = ans
+                    if on_reply is not None:
+                        on_reply(idx, ans)
+            return res
+        pending: Dict[bytes, Tuple[int, str, int]] = {}
+        results: Dict[int, Dict] = {}
+        for idx, (ip, port, method, args) in enumerate(requests):
+            if not self._running:
+                break
+            tid = secrets.token_bytes(2)
+            while tid in pending:
+                tid = secrets.token_bytes(2)
+            message = {b"t": tid, b"y": b"q", b"q": method.encode("ascii"), b"a": args}
+            try:
+                sock.sendto(bencode(message), (ip, port))
+            except Exception:
+                continue
+            pending[tid] = (idx, ip, port)
+            with self._lock:
+                self._stats["packets_sent"] = int(self._stats["packets_sent"]) + 1
+                self._stats["last_packet"] = time.time()
+
+        wait = self.timeout if timeout is None else max(0.1, float(timeout))
+        deadline = time.monotonic() + wait
+        while pending and self._running:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                sock.settimeout(remaining)
+                data, _addr = sock.recvfrom(4096)
+            except socket.timeout:
+                break
+            except ConnectionResetError:
+                continue
+            except Exception:
+                break
+            try:
+                resp = bdecode(data)
+            except Exception:
+                continue
+            if not isinstance(resp, dict):
+                continue
+            kind = resp.get(b"y")
+            if kind == b"r":
+                with self._lock:
+                    self._stats["packets_received"] = int(self._stats["packets_received"]) + 1
+                    self._stats["last_packet"] = time.time()
+                rtid = resp.get(b"t")
+                entry = pending.pop(rtid, None) if isinstance(rtid, bytes) else None
+                if entry is not None:
+                    idx, ip, port = entry
+                    with self._lock:
+                        self._remember_good_node(ip, port)
+                        self._note_observed_ip(resp.get(b"r") or {})
+                    results[idx] = resp
+                    if on_reply is not None:
+                        on_reply(idx, resp)
+            elif kind == b"e":
+                rtid = resp.get(b"t")
+                if isinstance(rtid, bytes):
+                    pending.pop(rtid, None)
+        return results
 
     def _remember_good_node(self, ip: str, port: int) -> None:
         """Keep a short pool of nodes that answer, for the presence ping.
@@ -968,18 +1064,15 @@ class MainlineRendezvous:
         """
         candidates: Dict[bytes, Tuple[str, int]] = {}
         responded = 0
-        for ip, port in self._seeds:
-            if not self._running:
-                break
-            resp = self._rpc(sock, ip, port, "find_node", {b"id": self.node_id, b"target": target})
-            if not resp:
-                continue
+        seed_reqs = [
+            (ip, port, "find_node", {b"id": self.node_id, b"target": target})
+            for ip, port in self._seeds
+        ]
+
+        def _on_seed(idx: int, resp: Dict) -> None:
+            nonlocal responded
+            ip, port = self._seeds[idx]
             responded += 1
-            # Published as we go, not only when the whole lookup finishes.
-            # A first iterative lookup legitimately takes ~20-25 s (five rounds
-            # against five routers, each with its own timeout), and reporting
-            # "connecting" with zero answered nodes for all of it reads exactly
-            # like "the DHT is broken" when it is in fact still working.
             with self._lock:
                 self._stats["responding_nodes"] = max(
                     int(self._stats["responding_nodes"]), int(responded)
@@ -992,6 +1085,8 @@ class MainlineRendezvous:
                 candidates.setdefault(rid, (ip, port))
             for node_id, node_ip, node_port in _decode_nodes(body.get(b"nodes") or b""):
                 candidates.setdefault(node_id, (node_ip, node_port))
+
+        self._rpc_batch(sock, seed_reqs, on_reply=_on_seed)
 
         queried: Set[bytes] = set()
         peers: Set[Tuple[str, int]] = set()
@@ -1006,14 +1101,15 @@ class MainlineRendezvous:
             batch = [nid for _dist, nid in unqueried[:3]]
             if not batch:
                 break
+            batch_reqs = []
             for node_id in batch:
-                if not self._running:
-                    break
                 queried.add(node_id)
                 ip, port = candidates[node_id]
-                resp = self._rpc(sock, ip, port, "get_peers", {b"id": self.node_id, b"info_hash": target})
-                if not resp:
-                    continue
+                batch_reqs.append((ip, port, "get_peers", {b"id": self.node_id, b"info_hash": target}))
+            batch_resps = self._rpc_batch(sock, batch_reqs)
+            for idx, resp in batch_resps.items():
+                node_id = batch[idx]
+                ip, port = candidates[node_id]
                 responded += 1
                 body = resp.get(b"r") or {}
                 rid = body.get(b"id") or node_id
@@ -1030,14 +1126,12 @@ class MainlineRendezvous:
 
         if announce_port and tokens:
             ranked = sorted(tokens.keys(), key=lambda nid: _xor_distance(nid, target))
+            ann_reqs = []
             for node_id in ranked[:8]:
-                if not self._running:
-                    break
                 ip, port = candidates.get(node_id, (None, None))
                 if not ip:
                     continue
-                self._rpc(
-                    sock,
+                ann_reqs.append((
                     ip,
                     port,
                     "announce_peer",
@@ -1048,7 +1142,9 @@ class MainlineRendezvous:
                         b"port": int(announce_port),
                         b"token": tokens[node_id],
                     },
-                )
+                ))
+            if ann_reqs:
+                self._rpc_batch(sock, ann_reqs, timeout=1.5)
         return peers, responded
 
     def _loop(self) -> None:

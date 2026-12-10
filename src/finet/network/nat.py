@@ -181,9 +181,20 @@ def gateway_candidates() -> List[str]:
                     continue
     for hop, _metric in routes:
         add(hop)
+    local_ips: List[str] = []
     if local:
+        local_ips.append(local)
+    try:
+        from finet.network import netif
+
+        for ip in netif.advertised_ipv4(local):
+            if ip not in local_ips:
+                local_ips.append(ip)
+    except Exception:
+        pass
+    for lip in local_ips:
         try:
-            subnet = ipaddress.IPv4Network(f"{local}/24", strict=False)
+            subnet = ipaddress.IPv4Network(f"{lip}/24", strict=False)
         except ValueError:
             subnet = None
         if subnet is not None:
@@ -285,23 +296,38 @@ def _ssdp_discover(timeout: float = 2.5) -> List[str]:
     """Return candidate device description URLs from SSDP responders."""
     locations: List[str] = []
     targets = ("urn:schemas-upnp-org:device:InternetGatewayDevice:1", "upnp:rootdevice")
+    iface_ips: List[str] = [""]
+    try:
+        from finet.network import netif
+
+        for ip in netif.advertised_ipv4(_local_ipv4()):
+            if ip and ip not in iface_ips:
+                iface_ips.append(ip)
+    except Exception:
+        pass
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 2)
             sock.settimeout(timeout)
-            for target in targets:
-                message = (
-                    "M-SEARCH * HTTP/1.1\r\n"
-                    f"HOST: {SSDP_ADDR}:{SSDP_PORT}\r\n"
-                    'MAN: "ssdp:discover"\r\n'
-                    "MX: 2\r\n"
-                    f"ST: {target}\r\n\r\n"
-                ).encode("ascii")
-                try:
-                    sock.sendto(message, (SSDP_ADDR, SSDP_PORT))
-                except OSError:
-                    continue
+            for iface in iface_ips:
+                if iface:
+                    try:
+                        sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(iface))
+                    except OSError:
+                        continue
+                for target in targets:
+                    message = (
+                        "M-SEARCH * HTTP/1.1\r\n"
+                        f"HOST: {SSDP_ADDR}:{SSDP_PORT}\r\n"
+                        'MAN: "ssdp:discover"\r\n'
+                        "MX: 2\r\n"
+                        f"ST: {target}\r\n\r\n"
+                    ).encode("ascii")
+                    try:
+                        sock.sendto(message, (SSDP_ADDR, SSDP_PORT))
+                    except OSError:
+                        continue
             deadline = time.monotonic() + timeout
             while time.monotonic() < deadline:
                 try:
