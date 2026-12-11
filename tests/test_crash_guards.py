@@ -215,7 +215,7 @@ def test_composer_follows_the_theme() -> None:
 
     from finet.ui import themes
     from finet.ui.composer import (
-        COMPOSER_CLASSIC_LIGHT_QSS,
+        COMPOSER_DARK10_QSS,
         COMPOSER_FLAT_QSS,
         Composer,
     )
@@ -236,12 +236,12 @@ def test_composer_follows_the_theme() -> None:
               "the classic sheet is the flat one")
         themes.apply_theme(app, "Dark10's")
         popular.sync_theme()
-        check(popular.styleSheet() == COMPOSER_CLASSIC_LIGHT_QSS,
-              "Dark10's uses the light classic sheet", popular.styleSheet()[:40])
+        check(popular.styleSheet() == COMPOSER_DARK10_QSS,
+              "Dark10's uses its graphite classic sheet", popular.styleSheet()[:40])
         check(
             popular.action("photo").toolButtonStyle()
             == Qt.ToolButtonStyle.ToolButtonTextOnly,
-            "and keeps the word buttons on the paper canvas",
+            "and keeps the word buttons on the dark canvas",
         )
         themes.apply_theme(app, "Modern-like")
         popular.sync_theme()

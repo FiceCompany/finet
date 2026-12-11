@@ -147,14 +147,15 @@ def test_themes() -> None:
           normalize_theme("Dark10") == "Dark10's"
           and normalize_theme("Dark10s") == "Dark10's")
     dark10 = THEMES["Dark10's"]
-    check("Dark10's has the split palette",
-          "#232220" in dark10 and "#F5F5F5" in dark10 and "#6BC260" in dark10)
+    check("Dark10's has the graphite palette",
+          "#1B1A19" in dark10 and "#232220" in dark10 and "#6BC260" in dark10)
     check("Dark10's keeps square 3-4 px corners",
           "border-radius: 4px" in dark10 and "border-radius: 10px" not in dark10)
-    from finet.ui.themes import is_dark10_theme
+    from finet.ui.themes import is_dark10_theme, is_dark_theme
 
-    check("Dark10's is a split theme, not a dark one",
-          is_dark10_theme("Dark10's") and not is_dark10_theme("Modern-like"))
+    check("Dark10's is a dark theme with its own helper",
+          is_dark10_theme("Dark10's") and not is_dark10_theme("Modern-like")
+          and is_dark_theme("Dark10's"))
     check("unknown names fall back safely", normalize_theme("Nope") == DEFAULT_THEME)
     modern = THEMES["Modern-like"]
     check("Modern-like has a real stylesheet", len(modern.strip()) > 200, str(len(modern)))

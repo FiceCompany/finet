@@ -170,10 +170,9 @@ QToolButton#composerSend:disabled {
 
 COMPOSER_FLAT_QSS = COMPOSER_CLASSIC_QSS
 
-# Dark10's keeps the classic row of word buttons, but those sit on a paper
-# canvas instead of the dark field the other classics use: ink labels, a
-# hairline hover and a solid green send button.
-COMPOSER_CLASSIC_LIGHT_QSS = """
+# Dark10's keeps the classic row of word buttons, but the canvas under them is
+# graphite: muted labels, a hairline hover and a solid green send button.
+COMPOSER_DARK10_QSS = """
 QFrame#composer {
     background: transparent;
     border: none;
@@ -182,18 +181,19 @@ QToolButton#composerAction {
     background: transparent;
     border: 1px solid transparent;
     border-radius: 4px;
-    color: #1E1E1E;
+    color: #9E9E9E;
     font-size: 12px;
     font-weight: 600;
     padding: 2px 8px;
 }
 QToolButton#composerAction:hover {
-    background: #F5F5F5;
-    border-color: #DCDCDC;
+    background: #32312F;
+    border-color: #3A3937;
+    color: #FFFFFF;
 }
 QToolButton#composerAction:pressed {
-    background: #E0E0E0;
-    border-color: #CCCCCC;
+    background: #3E3D3A;
+    border-color: #4A4946;
 }
 QToolButton#composerSend {
     background: #6BC260;
@@ -212,7 +212,7 @@ QToolButton#composerSend:pressed {
 }
 QToolButton#composerSend:disabled {
     background: transparent;
-    color: #9E9E9E;
+    color: #777777;
 }
 """
 
@@ -499,14 +499,15 @@ class Composer(QFrame):
         """Follow the application theme, including a switch made after build.
 
         Only Modern-like is the glass composer: a pill with round glyphs inside
-        it.  The five classic themes keep the field and the word buttons they
-        have always had — see :meth:`_apply_mode`.
+        it.  The classic themes keep the field and the word buttons they have
+        always had — see :meth:`_apply_mode`.  Dark10's uses the same words on
+        its own graphite sheet.
         """
         modern = themes.is_modern_theme()
         if modern:
             sheet = COMPOSER_QSS
         elif themes.is_dark10_theme():
-            sheet = COMPOSER_CLASSIC_LIGHT_QSS
+            sheet = COMPOSER_DARK10_QSS
         else:
             sheet = COMPOSER_CLASSIC_QSS
         if sheet != self._sheet:

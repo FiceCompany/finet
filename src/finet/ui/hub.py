@@ -1181,8 +1181,8 @@ class ActiveSessionBar(QFrame):
         super().__init__(parent)
         self.setObjectName("ActiveSessionBar")
         # A neutral wash rather than white-on-white: the bar lives on the light
-        # canvas in the split themes and on a dark canvas elsewhere, and grey
-        # translucency reads on both.
+        # canvases of the classic themes and on a dark canvas elsewhere, and
+        # grey translucency reads on both.
         self.setStyleSheet(
             "#ActiveSessionBar { background: rgba(128, 128, 128, 0.10); "
             "border: 1px solid rgba(128, 128, 128, 0.32); border-radius: 4px; }"

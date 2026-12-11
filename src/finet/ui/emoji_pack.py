@@ -323,7 +323,14 @@ class EmojiPicker(QFrame):
     def __init__(self, pack: Optional[EmojiPack] = None, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent, Qt.WindowType.Popup)
         self.setObjectName("emojiPicker")
-        if themes.is_dark_theme():
+        if themes.is_dark10_theme():
+            sheet = (
+                "QFrame#emojiPicker { background: #232220; border: 1px solid #3A3937;"
+                " border-radius: 4px; }"
+                "QToolButton { border: none; border-radius: 3px; background: transparent; }"
+                "QToolButton:hover { background: #32312F; }"
+            )
+        elif themes.is_dark_theme():
             sheet = (
                 "QFrame#emojiPicker { background: #1b1e24; border: 1px solid #3a3f4a;"
                 " border-radius: 8px; }"
