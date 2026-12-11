@@ -617,6 +617,9 @@ class T2TView(QWidget):
     call_activity_changed = pyqtSignal(dict)
 
     MAX_QUOTED_LINES = 2000
+    # How long a peer that answered a handshake or a LAN announce is still
+    # treated as present when no TCP link is visible (a UDP punch, for one).
+    ONLINE_PRESENCE_TTL = 120.0
 
     def __init__(self, account, network, t2t_service, parent=None):
         super().__init__(parent)
@@ -751,7 +754,9 @@ class T2TView(QWidget):
         self.input.setPlaceholderText(T("t2t_input_hint"))
         self.input.returnPressed.connect(lambda: self._send(False))
         self.input.image_pasted.connect(self._attach_path)
-        self.composer = Composer(self.input, actions=("attach", "photo", "video", "call"))
+        self.composer = Composer(
+            self.input, actions=("attach", "photo", "video", "voice", "call")
+        )
         self.btn_send = self.composer.btn_send
         self.btn_send.clicked.connect(lambda: self._send(False))
         self.btn_send.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -760,7 +765,10 @@ class T2TView(QWidget):
         self.btn_send_opts.setFixedWidth(34)
         self.btn_send_opts.setToolTip(T("t2t_send_opts_hint"))
         self.btn_send_opts.clicked.connect(self._open_send_options_menu)
-        self.btn_voice_note = QPushButton(T("t2t_voice_note"))
+        # The voice note lives with the other composer glyphs in Modern-like and
+        # becomes a plain "ГС" word-button in the classic themes; no emoji in
+        # either case, because the round button draws its own microphone.
+        self.btn_voice_note = self.composer.action("voice")
         self.btn_voice_note.setToolTip(T("t2t_voice_hint", hotkey=self._voice_key_name()))
         self.btn_voice_note.pressed.connect(self._start_voice_rec)
         self.btn_voice_note.released.connect(self._stop_and_send_voice_rec)
@@ -768,7 +776,6 @@ class T2TView(QWidget):
         comp_row.setContentsMargins(0, 0, 0, 0)
         comp_row.setSpacing(6)
         comp_row.addWidget(self.composer, 1)
-        comp_row.addWidget(self.btn_voice_note)
         comp_row.addWidget(self.btn_send_opts)
         self.btn_photo = self.composer.action("photo")
         self.btn_photo.clicked.connect(lambda: self._send_file(True))
@@ -782,6 +789,7 @@ class T2TView(QWidget):
                          (self.btn_video, "video"), (self.btn_file, "attach"),
                          (self.btn_call, "call")):
             btn.setText(T(key))
+        self.btn_voice_note.setText(T("t2t_voice_note"))
         self.reply_label = QLabel("")
         self.reply_label.setTextFormat(Qt.TextFormat.RichText)
         self.reply_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -853,6 +861,13 @@ class T2TView(QWidget):
         self._audio_meta: dict[str, tuple[str, float]] = {}
         self._pinned_msgs: dict[str, dict] = {}
         self._online_nids: set[str] = set()
+        self._online_seen: dict[str, float] = {}
+        self._online_link_seen: dict[str, float] = {}
+        self._peer_online: dict[str, tuple[str, str]] = {}
+        # One offline hint per conversation and per offline period: sending
+        # three lines to somebody who is away must not print the same notice
+        # three times.  An incoming packet or a fresh handshake clears it.
+        self._offline_notified: set[str] = set()
         self._detached_chats: dict[str, DetachedT2TChatWindow] = {}
         self._voice_recorder: VoiceNoteRecorder | None = None
         self._voice_recording = False
@@ -1582,14 +1597,121 @@ class T2TView(QWidget):
         self.btn_voice_note.setToolTip(T("t2t_voice_hint", hotkey=self._voice_key_name()))
         self._apply_contact_filter()
 
-    def _refresh_online_cache(self) -> set[str]:
+    @staticmethod
+    def _peer_profile(item) -> dict:
+        """Normalise a connection object or a peer record to a plain profile."""
+        if isinstance(item, dict):
+            profile = item.get("profile")
+        else:
+            profile = getattr(item, "profile", None)
+        merged = dict(profile) if isinstance(profile, dict) else {}
+        for key in ("nid", "linklocal", "name", "peer_id"):
+            if merged.get(key):
+                continue
+            if isinstance(item, dict):
+                merged[key] = str(item.get(key) or "")
+            else:
+                merged[key] = str(getattr(item, key, "") or "")
+        return merged if (merged.get("nid") or merged.get("linklocal")) else {}
+
+    def _live_peer_profiles(self) -> list[dict]:
+        """Profiles of peers the transport can reach right now.
+
+        ``node.peers`` stores connection objects, not dictionaries, so reading
+        it directly here used to raise as soon as the online/offline tabs were
+        switched on.  The node's list helpers already return plain records;
+        the raw table stays as a fallback for lightweight test doubles.
+        """
         node = getattr(self.network, "node", None)
-        if node is not None:
-            for peer in (getattr(node, "peers", {}) or {}).values():
-                nid = str(((peer or {}).get("profile") or {}).get("nid") or (peer or {}).get("nid") or "")
-                if nid:
-                    self._online_nids.add(nid)
+        if node is None:
+            return []
+        profiles: list[dict] = []
+        helper_ok = False
+        for getter_name in ("list_connected", "list_lan_peers"):
+            getter = getattr(node, getter_name, None)
+            if not callable(getter):
+                continue
+            try:
+                items = getter() or []
+            except Exception:
+                logger.debug("reading live peers failed", exc_info=True)
+                continue
+            helper_ok = True
+            for item in items:
+                profile = self._peer_profile(item)
+                if profile:
+                    profiles.append(profile)
+        if helper_ok:
+            return profiles
+        try:
+            for item in list((getattr(node, "peers", {}) or {}).values()):
+                profile = self._peer_profile(item)
+                if profile:
+                    profiles.append(profile)
+        except Exception:
+            logger.debug("reading raw peers failed", exc_info=True)
+        return profiles
+
+    def _remember_online(self, nid: str, linklocal: str) -> None:
+        now = time.monotonic()
+        if nid:
+            self._online_seen[nid] = now
+        if linklocal:
+            self._online_link_seen[linklocal] = now
+
+    def _refresh_online_cache(self) -> set[str]:
+        now = time.monotonic()
+        for profile in self._live_peer_profiles():
+            self._remember_online(
+                str(profile.get("nid") or ""), str(profile.get("linklocal") or "")
+            )
+        cutoff = now - self.ONLINE_PRESENCE_TTL
+        for store in (self._online_seen, self._online_link_seen):
+            for key, seen_at in list(store.items()):
+                if seen_at < cutoff:
+                    store.pop(key, None)
+        self._online_nids = set(self._online_seen)
         return self._online_nids
+
+    def _peer_is_online(self, mode: str, target: str) -> bool:
+        """Whether this contact answered recently or holds a live link now.
+
+        Presence is deliberately time-limited: a peer met once must not stay
+        "online" forever, or the offline hint would never be shown again.
+        """
+        target = str(target or "")
+        if not target:
+            return False
+        now = time.monotonic()
+        for profile in self._live_peer_profiles():
+            nid = str(profile.get("nid") or "")
+            linklocal = str(profile.get("linklocal") or "")
+            self._remember_online(nid, linklocal)
+            if mode == "locals":
+                if linklocal and linklocal == target:
+                    return True
+            elif nid and nid == target:
+                return True
+        if mode == "locals":
+            seen_at = self._online_link_seen.get(target, 0.0)
+        else:
+            seen_at = self._online_seen.get(target, 0.0)
+        return bool(seen_at) and now - seen_at <= self.ONLINE_PRESENCE_TTL
+
+    def _note_offline_once(self, cid: str, mode: str, target: str) -> None:
+        """Tell the user once that the peer is away, not on every message."""
+        if not cid:
+            return
+        if self._peer_is_online(mode, target):
+            self._offline_notified.discard(cid)
+            return
+        if cid in self._offline_notified:
+            return
+        self._offline_notified.add(cid)
+        notice = system_html(T("t2t_offline_notice"))
+        self.chat.append(notice)
+        if cid in self._detached_chats:
+            self._detached_chats[cid].append_html(notice)
 
     def _apply_contact_filter(self) -> None:
         show_tabs = bool(getattr(self.account, "t2t_status_tabs", True))
@@ -2401,7 +2523,10 @@ class T2TView(QWidget):
                 f"<span style='color:#ffab00' title='{html.escape(T('t2t_queued'))}'>⏳</span>"
             )
             if first:
-                self.chat.append(system_html(T("t2t_waiting_key")))
+                if self._peer_is_online(mode, target):
+                    self.chat.append(system_html(T("t2t_waiting_key")))
+                else:
+                    self._note_offline_once(cid, mode, target)
             self.svc.request_key(mode, target)
             self._persist_contact(cid)
             self._replies.pop(cid, None)
@@ -2426,6 +2551,7 @@ class T2TView(QWidget):
         self.chat.append(out_html)
         if cid in self._detached_chats:
             self._detached_chats[cid].append_html(out_html)
+        self._note_offline_once(cid, mode, target)
         if self.network._loop and cid:
             save_meta: dict = {}
             if reply:
@@ -2677,8 +2803,20 @@ class T2TView(QWidget):
         row.  Fi.Connections shows who is nearby; a private chat is started by
         the user or by a message.
         """
-        if nid := str((peer.get("profile") or {}).get("nid") or peer.get("nid") or ""):
-            self._online_nids.add(nid)
+        profile = peer.get("profile") or {}
+        nid = str(profile.get("nid") or peer.get("nid") or "")
+        linklocal = str(profile.get("linklocal") or peer.get("linklocal") or "")
+        peer_id = str(peer.get("peer_id") or "")
+        if peer_id and (nid or linklocal):
+            self._peer_online[peer_id] = (nid, linklocal)
+        if nid or linklocal:
+            self._remember_online(nid, linklocal)
+            if nid:
+                self._offline_notified.discard(self.svc.contact_id("enet", nid=nid))
+            if linklocal:
+                self._offline_notified.discard(
+                    self.svc.contact_id("locals", linklocal=linklocal)
+                )
             self._apply_contact_filter()
         if peer.get("mode") != "locals" and not peer.get("linklocal"):
             return
@@ -2698,6 +2836,21 @@ class T2TView(QWidget):
             return
         self._add_contact_ui("locals", profile, peer.get("peer_id", ""), persist=False)
 
+    def on_peer_lost(self, peer_id: str) -> None:
+        """A closed link stops counting as presence immediately."""
+        nid, linklocal = self._peer_online.pop(str(peer_id or ""), ("", ""))
+        if not nid and not linklocal:
+            return
+        live = self._live_peer_profiles()
+        if nid and not any(str(p.get("nid") or "") == nid for p in live):
+            self._online_seen.pop(nid, None)
+            self._online_nids.discard(nid)
+        if linklocal and not any(
+            str(p.get("linklocal") or "") == linklocal for p in live
+        ):
+            self._online_link_seen.pop(linklocal, None)
+        self._apply_contact_filter()
+
     def on_packet(self, peer_id: str, packet: dict) -> None:
         handled = self.svc.handle_packet(peer_id, packet)
         if not handled:
@@ -2706,6 +2859,17 @@ class T2TView(QWidget):
         sender = handled.get("sender") or {}
         if sender and self._is_own_profile(sender):
             return
+        if sender:
+            # Anything arriving from the peer proves they are back: the next
+            # message to them may show the offline hint again after a new gap.
+            sender_mode, _sender_target = self._resolve_mode_and_target(
+                sender, handled.get("transport", "")
+            )
+            self._offline_notified.discard(
+                self.svc.contact_id(
+                    sender_mode, sender.get("nid", ""), sender.get("linklocal", "")
+                )
+            )
         if kind == "msg":
             payload = handled["payload"]
             sender = handled.get("sender") or {}

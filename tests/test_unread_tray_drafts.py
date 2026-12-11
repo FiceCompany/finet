@@ -377,12 +377,19 @@ def test_tray_balloon() -> None:
           shown and shown[0][0].endswith("Alice") and shown[0][1] == "are you there",
           str(shown))
     check("a balloon never raises the window", raised == [], str(raised))
+    toast = getattr(hub, "_toast", None)
+    check("the in-app card carries the same line",
+          toast is not None and toast.body_label.text() == "are you there",
+          toast.body_label.text() if toast is not None else "no card")
 
     shown.clear()
     hub._tray = None
     MainHub._notify_tray(hub, "Alice", "no tray here")
     check("a platform without a tray drops the notice instead of raising",
           shown == [], str(shown))
+    check("the in-app card still shows without a tray",
+          toast is not None and toast.body_label.text() == "no tray here",
+          toast.body_label.text() if toast is not None else "no card")
 
     class _Boom:
         def showMessage(self, *_a):
@@ -395,6 +402,9 @@ def test_tray_balloon() -> None:
     except Exception as exc:
         raised = f"{type(exc).__name__}: {exc}"
     check("a failing tray does not break the message path", raised == "", raised)
+    if toast is not None:
+        toast.close()
+        toast.deleteLater()
 
     from finet.ui import i18n
 
@@ -440,6 +450,9 @@ def test_tray_menu_builds_on_a_platform_that_has_a_tray() -> None:
         host.account = types.SimpleNamespace(name="Alice")
         host._show_from_tray = lambda: None
         host._on_tray_activated = lambda reason: None
+        host._copy_nid_from_tray = lambda: None
+        host._toggle_notifications_from_tray = lambda enabled: None
+        host._quit_from_tray = lambda: None
         raised = ""
         tray = None
         try:
@@ -451,7 +464,8 @@ def test_tray_menu_builds_on_a_platform_that_has_a_tray() -> None:
         menu = tray.contextMenu() if tray is not None else None
         labels = [a.text() for a in menu.actions() if a.text()] if menu else []
         check("the menu offers open and quit",
-              labels == [i18n.T("tray_open"), i18n.T("tray_quit")], str(labels))
+              i18n.T("tray_open") in labels and i18n.T("tray_quit") in labels,
+              str(labels))
         check("the menu is owned by a widget, so it outlives the call",
               menu is not None and isinstance(menu.parent(), QWidget),
               type(menu.parent()).__name__ if menu else "no menu")

@@ -45,6 +45,7 @@ ACTION_SPECS = {
     "video": ("video", "video"),
     "gif": ("gif", "gif"),
     "emoji": ("smile", "emoji"),
+    "voice": ("mic", "voice"),
     "call": ("phone", "call"),
 }
 

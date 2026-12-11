@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import List
 
 from PyQt6.QtCore import QSize, Qt, QEvent, QTimer, pyqtSignal
-from PyQt6.QtGui import QColor, QIcon
+from PyQt6.QtGui import QColor, QCursor, QIcon
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -1144,6 +1144,109 @@ class ActiveSessionBar(QFrame):
         self.setVisible(True)
 
 
+class NotificationToast(QFrame):
+    """A small always-on-top card used when the OS tray balloon is silent.
+
+    Windows may mute ``QSystemTrayIcon.showMessage`` for an unpackaged app,
+    Focus Assist may swallow it, and a desktop without a system tray has no
+    balloon at all.  The card is the same notification without those
+    dependencies: it is a top-level tool window, so it also appears while the
+    main window is hidden in the tray, and it never takes focus.
+    """
+
+    clicked = pyqtSignal()
+
+    WIDTH = 380
+    HEIGHT = 92
+
+    def __init__(self) -> None:
+        super().__init__(
+            None,
+            Qt.WindowType.ToolTip
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.WindowDoesNotAcceptFocus,
+        )
+        self.setObjectName("NotificationToast")
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, False)
+        self.setFixedSize(self.WIDTH, self.HEIGHT)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setStyleSheet(
+            """
+            QFrame#NotificationToast {
+                background: rgba(18, 20, 24, 244);
+                border: 1px solid rgba(34, 211, 238, 110);
+                border-radius: 12px;
+            }
+            QLabel#toastTitle {
+                color: #e8eaed;
+                font-size: 13px;
+                font-weight: 600;
+                background: transparent;
+            }
+            QLabel#toastBody {
+                color: #aeb6c2;
+                font-size: 12px;
+                background: transparent;
+            }
+            QLabel#toastDot {
+                color: #22d3ee;
+                font-size: 15px;
+                font-weight: 700;
+                background: transparent;
+            }
+            """
+        )
+        row = QHBoxLayout(self)
+        row.setContentsMargins(14, 12, 16, 12)
+        row.setSpacing(10)
+        dot = QLabel("●")
+        dot.setObjectName("toastDot")
+        dot.setFixedWidth(12)
+        row.addWidget(dot, 0, Qt.AlignmentFlag.AlignTop)
+        text_col = QVBoxLayout()
+        text_col.setContentsMargins(0, 0, 0, 0)
+        text_col.setSpacing(4)
+        self.title_label = QLabel("")
+        self.title_label.setObjectName("toastTitle")
+        self.title_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.body_label = QLabel("")
+        self.body_label.setObjectName("toastBody")
+        self.body_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.body_label.setWordWrap(True)
+        text_col.addWidget(self.title_label)
+        text_col.addWidget(self.body_label, 1)
+        row.addLayout(text_col, 1)
+        self._hide_timer = QTimer(self)
+        self._hide_timer.setSingleShot(True)
+        self._hide_timer.timeout.connect(self.hide)
+
+    def show_notification(self, title: str, body: str, timeout_ms: int = 6000) -> None:
+        self.title_label.setText(str(title or "")[:140])
+        self.body_label.setText(str(body or "")[:260])
+        self._place()
+        self.show()
+        self.raise_()
+        self._hide_timer.start(max(1500, int(timeout_ms)))
+
+    def _place(self) -> None:
+        screen = QApplication.screenAt(QCursor.pos()) or QApplication.primaryScreen()
+        if screen is None:
+            return
+        area = screen.availableGeometry()
+        self.move(
+            area.right() - self.width() - 18,
+            area.bottom() - self.height() - 18,
+        )
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802 - Qt name
+        self._hide_timer.stop()
+        self.hide()
+        self.clicked.emit()
+        super().mousePressEvent(event)
+
+
 class MainHub(QWidget):
     def __init__(self, account, password: str):
         super().__init__()
@@ -1152,6 +1255,8 @@ class MainHub(QWidget):
         self.password = password
         self._last_net_error = ""
         self._last_net_error_at = 0.0
+        self._toast: NotificationToast | None = None
+        self._toast_source = ""
         self._closing = False
         self.setWindowTitle(f"Fi.Net — {account.name}")
         self.resize(1100, 700)
@@ -1507,11 +1612,17 @@ class MainHub(QWidget):
             self._refresh_active_bar()
 
     def _notify_tray(self, who: str, text: str, source: str = "t2t") -> None:
-        """Play sound (for room events) and show a tray balloon when allowed."""
+        """Play a sound and show the notice as an in-app card and a balloon.
+
+        The card is the reliable half: it works with no system tray, with
+        Windows notifications muted, and while the main window is hidden.  The
+        balloon stays for platforms where it is the user's preferred surface.
+        """
         if not notification_allowed(getattr(self, "account", None), source):
             return
         src = str(source or "t2t").strip().lower()
-        if src in ("servers", "fields"):
+        MainHub._show_toast(self, who, text, src)
+        if src in ("servers", "fields", "local"):
             try:
                 name = str(getattr(self.account, "notify_sound", "") or "")
                 path = SOUNDS_DIR / (name or DEFAULT_NOTIFY_SOUND)
@@ -1526,6 +1637,8 @@ class MainHub(QWidget):
         if tray is None:
             return
         try:
+            if hasattr(tray, "supportsMessages") and not tray.supportsMessages():
+                return
             tray.showMessage(
                 f"Fi.Net — {str(who or '')}"[:120],
                 str(text or "")[:200],
@@ -1534,6 +1647,36 @@ class MainHub(QWidget):
             )
         except Exception:
             logger.debug("tray notification failed", exc_info=True)
+
+    def _show_toast(self, who: str, text: str, source: str) -> None:
+        """Show or refresh the in-app notification card."""
+        try:
+            toast = getattr(self, "_toast", None)
+            if toast is None:
+                toast = NotificationToast()
+                toast.clicked.connect(lambda: MainHub._open_toast_source(self))
+                self._toast = toast
+            self._toast_source = source
+            toast.show_notification(f"Fi.Net — {who or ''}", text or "")
+        except Exception:
+            logger.debug("in-app notification failed", exc_info=True)
+
+    def _open_toast_source(self) -> None:
+        """A click on the card brings up the place the notice came from."""
+        source = str(getattr(self, "_toast_source", "") or "")
+        target = {
+            "t2t": getattr(self, "t2t_view", None),
+            "calls": getattr(self, "t2t_view", None),
+            "servers": getattr(self, "servers_view", None),
+            "fields": getattr(self, "fields_view", None),
+        }.get(source)
+        if target is None:
+            return
+        try:
+            self._show_from_tray()
+            self.tabs.setCurrentWidget(target)
+        except Exception:
+            logger.debug("opening a notification target failed", exc_info=True)
 
     def changeEvent(self, event) -> None:
         """Coming back to the window is reading the chat that is on screen."""
@@ -1847,6 +1990,10 @@ class MainHub(QWidget):
 
     def _on_peer_lost(self, peer_id: str) -> None:
         try:
+            self.t2t_view.on_peer_lost(peer_id)
+        except Exception:
+            logger.exception("t2t peer_lost handler failed")
+        try:
             self.servers_view.on_peer_lost(peer_id)
         except Exception:
             logger.exception("peer_lost handler failed")
@@ -1935,6 +2082,14 @@ class MainHub(QWidget):
                     pass
             if getattr(self, "_tray", None) is not None:
                 self._tray.hide()
+            toast = getattr(self, "_toast", None)
+            if toast is not None:
+                self._toast = None
+                try:
+                    toast.close()
+                    toast.deleteLater()
+                except Exception:
+                    logger.debug("closing the notification card failed", exc_info=True)
             self.network.stop_network()
         if self.network.isRunning() and not self.network.wait(3000):
             logger.info("network thread is still stopping; waiting for it")
