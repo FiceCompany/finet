@@ -738,6 +738,32 @@ class T2TService:
         )
         return file_id
 
+    def send_reaction(
+        self,
+        mode: str,
+        target: str,
+        msg_id: str,
+        emoji: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Send a sealed reaction for one message, if the peer's key is known."""
+        if not target or not msg_id or not self.has_key(mode, target):
+            return None
+        pkt = self.protect_packet(
+            t2t_proto.make_reaction(
+                msg_id,
+                emoji,
+                self.account.public_profile(),
+                transport=mode,
+            ),
+            mode,
+            target,
+        )
+        if mode == "locals":
+            self.submit({"op": "send_linklocal", "linklocal": target, "packet": pkt})
+        else:
+            self.submit({"op": "send_nid", "nid": target, "packet": pkt})
+        return pkt
+
     def send_pin(
         self,
         mode: str,
@@ -767,7 +793,7 @@ class T2TService:
             self.submit({"op": "send_nid", "nid": target, "packet": pkt})
         return pkt
 
-    ENCRYPTED_ACTIONS = frozenset({"msg", "file_chunk", "receipt", "pin_msg"})
+    ENCRYPTED_ACTIONS = frozenset({"msg", "file_chunk", "receipt", "pin_msg", "reaction"})
 
     MAX_INCOMING_TRANSFERS = 32
 
@@ -833,6 +859,16 @@ class T2TService:
         if action == "pin_msg":
             return {
                 "kind": "pin_msg",
+                "payload": payload,
+                "sender": sender,
+                "peer_id": peer_id,
+                "transport": payload.get("transport", "enet"),
+            }
+        if action == "reaction":
+            if not str(payload.get("msg_id") or "") or not str(payload.get("emoji") or ""):
+                return None
+            return {
+                "kind": "reaction",
                 "payload": payload,
                 "sender": sender,
                 "peer_id": peer_id,

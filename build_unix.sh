@@ -15,6 +15,19 @@ case "$OS" in
   *) echo "This script supports Linux and macOS only." >&2; exit 1 ;;
 esac
 
+# Gatekeeper only accepts a Developer ID signature plus a notarization ticket.
+# Pass the identity and one set of notary credentials to get a quiet first
+# launch; without them the build still succeeds but macOS warns.
+MACOS_IDENTITY="${FINET_MACOS_IDENTITY:-}"
+NOTARY_PROFILE="${FINET_NOTARY_PROFILE:-}"
+NOTARY_APPLE_ID="${FINET_NOTARY_APPLE_ID:-}"
+NOTARY_TEAM_ID="${FINET_NOTARY_TEAM_ID:-}"
+NOTARY_PASSWORD="${FINET_NOTARY_PASSWORD:-}"
+if [ "$OS" = "Darwin" ] && [ -z "$MACOS_IDENTITY" ]; then
+  echo "WARNING: FINET_MACOS_IDENTITY is not set; the app will be ad-hoc signed and Gatekeeper will warn." >&2
+  echo "         Set it to a 'Developer ID Application: ...' identity and provide notary credentials." >&2
+fi
+
 MODE="standalone"
 if [ "${1:-}" = "--app" ]; then
   if [ "$OS" != "Darwin" ]; then
@@ -141,6 +154,25 @@ if [ -d "$SP/_sounddevice_data" ]; then
   fi
 fi
 
+sign_macos_nested() {
+  # Sign every nested framework and dylib before the manifest is written: the
+  # manifest hashes those files, and re-signing them afterwards would break the
+  # startup integrity check.  ``--deep`` is deliberately not used — it re-signs
+  # the Qt frameworks in a way that makes PyQt6 crash on import.
+  local app="$1"
+  local identity="$2"
+  if [ ! -d "$app/Contents/Frameworks" ]; then
+    return 0
+  fi
+  while IFS= read -r -d '' fw; do
+    codesign --force --options runtime --timestamp --sign "$identity" "$fw"
+  done < <(find "$app/Contents/Frameworks" -type d -name "*.framework" -print0)
+  while IFS= read -r -d '' lib; do
+    codesign --force --options runtime --timestamp --sign "$identity" "$lib"
+  done < <(find "$app/Contents" -type f \( -name "*.dylib" -o -name "*.so" -o -name "*.so.*" \) -print0)
+  codesign --force --options runtime --timestamp --sign "$identity" "$app/Contents/MacOS/FiNet"
+}
+
 OUT="dist-linux"
 if [ "$OS" = "Darwin" ]; then
   OUT="dist-macos"
@@ -214,6 +246,11 @@ Plugins = PyQt6/Qt6/plugins
 EOF
 fi
 
+if [ "$MODE" = "app" ] && [ -n "$MACOS_IDENTITY" ]; then
+  echo "Signing nested code with $MACOS_IDENTITY..."
+  sign_macos_nested "$OUT/FiNet.app" "$MACOS_IDENTITY"
+fi
+
 # codesign rewrites the main executable while sealing the bundle, so a hash
 # taken before signing can never match it.  Leave FiNet out of the manifest on
 # macOS; the platform code signature protects that file, the manifest covers
@@ -238,7 +275,11 @@ if [ "$MODE" = "app" ]; then
   # first; integrity.verify_release() looks there as a fallback.
   mkdir -p "$OUT/FiNet.app/Contents/Resources"
   mv -f "$DIST/FiNet.manifest" "$DIST/FiNet.manifest.sig" "$OUT/FiNet.app/Contents/Resources/"
-  codesign --force --sign - "$OUT/FiNet.app"
+  if [ -n "$MACOS_IDENTITY" ]; then
+    codesign --force --options runtime --timestamp --sign "$MACOS_IDENTITY" "$OUT/FiNet.app"
+  else
+    codesign --force --sign - "$OUT/FiNet.app"
+  fi
   codesign --verify --deep --strict --verbose=2 "$OUT/FiNet.app"
   "$PYTHON" tools/verify_release.py "$DIST"
 fi
@@ -276,6 +317,27 @@ fi
 # Remove the per-user folders created by the smoke run before packaging.
 rm -rf "$DIST"/{users,files,temp,data,sounds,banwords,icons}
 rm -f "$DIST/finet.log" "$DIST/finet-crash.log" "$DIST/finet-integrity.log" "$DIST/.finet-instance.lock"
+
+if [ "$OS" = "Darwin" ] && [ "$MODE" = "app" ] && [ -n "$MACOS_IDENTITY" ]; then
+  if [ -n "$NOTARY_PROFILE" ] || { [ -n "$NOTARY_APPLE_ID" ] && [ -n "$NOTARY_TEAM_ID" ] && [ -n "$NOTARY_PASSWORD" ]; }; then
+    echo "Submitting Fi.Net.app for notarization (this can take several minutes)..."
+    notarize_dir="$(mktemp -d -t finet-notarize)"
+    notarize_zip="$notarize_dir/Fi.Net.zip"
+    ditto -c -k --sequesterRsrc --keepParent "$OUT/FiNet.app" "$notarize_zip"
+    if [ -n "$NOTARY_PROFILE" ]; then
+      xcrun notarytool submit "$notarize_zip" --keychain-profile "$NOTARY_PROFILE" --wait
+    else
+      xcrun notarytool submit "$notarize_zip" \
+        --apple-id "$NOTARY_APPLE_ID" --team-id "$NOTARY_TEAM_ID" \
+        --password "$NOTARY_PASSWORD" --wait
+    fi
+    rm -rf "$notarize_dir"
+    xcrun stapler staple "$OUT/FiNet.app"
+    xcrun stapler validate "$OUT/FiNet.app"
+  else
+    echo "WARNING: notarization credentials are not set; Gatekeeper will still warn on first launch." >&2
+  fi
+fi
 
 if [ "$OS" = "Linux" ]; then
   tar -C "$OUT" -czf "FiNet-1.4.0-linux-$(uname -m).tar.gz" FiNet.dist

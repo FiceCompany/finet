@@ -62,6 +62,7 @@ class NetworkThread(QThread):
     media_history_changed = pyqtSignal(list, list)
     drop_history_changed = pyqtSignal(list)
     t2t_pin_changed = pyqtSignal(str, object)
+    t2t_reaction_changed = pyqtSignal(str, str)
     device_revoked_self = pyqtSignal(str)
     device_sync = pyqtSignal(dict)
 
@@ -239,6 +240,16 @@ class NetworkThread(QThread):
                     payload.get("meta"),
                     payload.get("ts"),
                 )
+            elif action == "t2t_reaction":
+                mid = str(payload.get("msg_id") or "")
+                cid = str(payload.get("contact_id") or payload.get("chat_id") or "")
+                if mid and await self.db.set_message_reaction(
+                    mid,
+                    str(payload.get("role") or "out"),
+                    str(payload.get("emoji") or ""),
+                    cid,
+                ):
+                    self.t2t_reaction_changed.emit(cid, mid)
         except Exception:
             logger.debug("device sync apply failed for %s", action, exc_info=True)
             return
@@ -1012,7 +1023,11 @@ class NetworkThread(QThread):
         elif op == "search_history":
             query = str(cmd.get("query") or "")
             rows = await self.db.search_messages(
-                query, cmd.get("contact_id") or None, int(cmd.get("limit") or 100)
+                query,
+                cmd.get("contact_id") or None,
+                int(cmd.get("limit") or 100),
+                date_from=cmd.get("date_from"),
+                date_to=cmd.get("date_to"),
             )
             self.history_searched.emit(query, rows)
         elif op == "load_all_history":
@@ -1044,6 +1059,30 @@ class NetworkThread(QThread):
         elif op == "drop_history_clear":
             await self.db.drop_history_clear()
             await self._emit_drop_history()
+        elif op in ("t2t_reaction_set", "t2t_reaction_apply"):
+            cid = str(cmd.get("contact_id") or "")
+            mid = str(cmd.get("msg_id") or "")
+            role = "in" if str(cmd.get("role") or "") == "in" else "out"
+            emoji = str(cmd.get("emoji") or "")[:16]
+            if mid and await self.db.set_message_reaction(mid, role, emoji, cid):
+                self.t2t_reaction_changed.emit(cid, mid)
+                if op == "t2t_reaction_set" and not cmd.get("_from_sync") and self.node:
+                    payload = {
+                        "chat_id": cid,
+                        "msg_id": mid,
+                        "role": role,
+                        "emoji": emoji,
+                    }
+                    self._spawn(
+                        lambda row=payload: self.node.broadcast_own_devices(
+                            {
+                                "protocol": PROTOCOL_SYNC,
+                                "action": "t2t_reaction",
+                                "payload": row,
+                            }
+                        ),
+                        key=("sync",),
+                    )
         elif op == "t2t_pin_set":
             cid = str(cmd.get("contact_id") or "")
             if cid:

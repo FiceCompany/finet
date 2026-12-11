@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import List
 
 from PyQt6.QtCore import QSize, Qt, QEvent, QTimer, pyqtSignal
-from PyQt6.QtGui import QColor, QCursor, QIcon
+from PyQt6.QtGui import QColor, QCursor, QIcon, QPainter, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -105,6 +105,7 @@ from finet.ui.profile_media import (
 from finet.ui.servers import ServersView
 from finet.ui.t2t import T2TView
 from finet.ui.themes import THEME_NAMES, apply_interface_font, apply_theme, normalize_theme
+from finet.ui import emoji_pack
 from finet.ui import icons as finet_icons
 from finet.ui.games import FavoriteGamesEditor
 from finet.ui.unsaved import UnsavedBar, confirm_unsaved
@@ -219,6 +220,7 @@ class SettingsTab(QWidget):
 
         self._build_notify_group(account)
         self._build_gif_group(account)
+        self._build_emoji_group(account)
         self._build_devices_group(account)
         self.account_devices = AccountDevicesBox(account, password, network=network)
         self.unsaved = UnsavedBar(self._save)
@@ -240,6 +242,7 @@ class SettingsTab(QWidget):
         self._layout.addRow(self.notify_box)
         self._add_row("downloads_dir", downloads_row)
         self._layout.addRow(self.gif_box)
+        self._layout.addRow(self.emoji_box)
         self._layout.addRow(self.devices_box)
         self._layout.addRow(self.account_devices)
         self._layout.addRow(info_row)
@@ -253,7 +256,7 @@ class SettingsTab(QWidget):
             self.notify, self.call_sound,
             self.chk_notify_enabled, self.chk_notify_t2t, self.chk_notify_calls,
             self.chk_notify_servers, self.chk_notify_fields,
-            self.downloads_dir, self.device_input, self.device_output,
+            self.downloads_dir, self.emoji_pack, self.device_input, self.device_output,
             self.device_camera,
         )
         self._applied_theme = normalize_theme(account.theme)
@@ -434,6 +437,114 @@ class SettingsTab(QWidget):
         self.gif_box = box
         self._refresh_gif_provider()
 
+    # ── emoji packs ──────────────────────────────────────────────────────────
+    def _build_emoji_group(self, account) -> None:
+        """Let the user replace the system emoji with their own image set.
+
+        The pack is a ZIP of images named after Unicode code points; the format
+        is the one every emoji pack already uses, so importing one needs no
+        conversion.  Selection is saved with the rest of the tab rather than
+        written through on change: the picker and every open chat redraw from
+        ``account.emoji_pack``, and a half-chosen pack should not leak into
+        them before the user presses Save.
+        """
+        box = QGroupBox(T("emoji_pack_group"))
+        form = QFormLayout(box)
+
+        self.emoji_pack = QComboBox()
+        self.btn_emoji_import = QPushButton(T("emoji_pack_import"))
+        self.btn_emoji_import.clicked.connect(self._import_emoji_pack)
+        self.btn_emoji_delete = QPushButton(T("emoji_pack_delete"))
+        self.btn_emoji_delete.clicked.connect(self._delete_emoji_pack)
+        self.emoji_pack.currentIndexChanged.connect(self._sync_emoji_buttons)
+
+        row = QWidget()
+        row_layout = QHBoxLayout(row)
+        row_layout.setContentsMargins(0, 0, 0, 0)
+        row_layout.addWidget(self.emoji_pack, 1)
+        row_layout.addWidget(self.btn_emoji_import)
+        row_layout.addWidget(self.btn_emoji_delete)
+        form.addRow(row)
+
+        hint = QLabel(T("emoji_pack_hint"))
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: palette(mid);")
+        self._label_keys.append(("emoji_pack_hint", hint, ""))
+        form.addRow("", hint)
+
+        self.emoji_box = box
+        self._reload_emoji_packs()
+
+    def _reload_emoji_packs(self, select: str | None = None) -> None:
+        """Rebuild the pack picker, keeping the requested pack selected."""
+        combo = getattr(self, "emoji_pack", None)
+        if combo is None:
+            return
+        if select is None:
+            wanted = str(combo.currentData() or getattr(self.account, "emoji_pack", "") or "")
+        else:
+            wanted = str(select or "")
+        combo.blockSignals(True)
+        try:
+            combo.clear()
+            combo.addItem(T("emoji_pack_default"), "")
+            for row in emoji_pack.list_packs(self.account):
+                label = f"{row['name']}  ({int(row.get('count') or 0)})"
+                combo.addItem(label, str(row.get("id") or ""))
+            index = combo.findData(wanted)
+            combo.setCurrentIndex(index if index >= 0 else 0)
+        finally:
+            combo.blockSignals(False)
+        self._sync_emoji_buttons()
+
+    def _sync_emoji_buttons(self) -> None:
+        button = getattr(self, "btn_emoji_delete", None)
+        if button is not None:
+            button.setEnabled(bool(self.emoji_pack.currentData()))
+
+    def _import_emoji_pack(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, T("emoji_pack_import"), "", "ZIP (*.zip);;All files (*)"
+        )
+        if not path:
+            return
+        try:
+            info = emoji_pack.import_pack(self.account, path)
+        except Exception as exc:  # noqa: BLE001 - a bad archive is a user error
+            QMessageBox.warning(self, T("msg_err"), T("emoji_pack_bad", error=str(exc)))
+            return
+        self._reload_emoji_packs(select=str(info.get("id") or ""))
+        try:
+            self.unsaved.mark_dirty()
+        except Exception:
+            pass
+        QMessageBox.information(
+            self,
+            T("emoji_pack_group"),
+            T("emoji_pack_imported", name=info.get("name", ""), count=info.get("count", 0)),
+        )
+
+    def _delete_emoji_pack(self) -> None:
+        pack_id = str(self.emoji_pack.currentData() or "")
+        if not pack_id:
+            return
+        name = self.emoji_pack.currentText()
+        answer = QMessageBox.question(
+            self,
+            T("emoji_pack_delete"),
+            T("emoji_pack_delete_confirm", name=name),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        emoji_pack.delete_pack(self.account, pack_id)
+        self._reload_emoji_packs(select="")
+        try:
+            self.unsaved.mark_dirty()
+        except Exception:
+            pass
+
     def _refresh_gif_provider(self) -> None:
         """Say which catalogue is actually answering, in the user's language."""
         from finet.services import gif_service
@@ -548,6 +659,10 @@ class SettingsTab(QWidget):
         self.gif_provider_caption.setText(T("gif_provider"))
         self.gif_key.setPlaceholderText(T("gif_key_placeholder"))
         self._refresh_gif_provider()
+        self.emoji_box.setTitle(T("emoji_pack_group"))
+        self.btn_emoji_import.setText(T("emoji_pack_import"))
+        self.btn_emoji_delete.setText(T("emoji_pack_delete"))
+        self._reload_emoji_packs(select=str(self.emoji_pack.currentData() or ""))
         self._refill_device_pickers()
         self.unsaved.retranslate()
 
@@ -735,6 +850,7 @@ class SettingsTab(QWidget):
                 compacted_mode=self.chk_compacted_mode.isChecked(),
                 voice_note_key=(self.voice_note_key.text().strip() or "V").upper(),
                 downloads_dir=self.downloads_dir.text().strip(),
+                emoji_pack=str(self.emoji_pack.currentData() or ""),
                 connections_tab=self.connections_tab.isChecked(),
                 gif_api_key=self.gif_key.text().strip(),
                 gif_provider=str(self.gif_provider_combo.currentData() or ""),
@@ -1383,6 +1499,8 @@ class MainHub(QWidget):
         self.network.device_revoked_self.connect(self._on_self_device_revoked)
         self.network.device_sync.connect(self.t2t_view.on_device_sync)
         self.network.peer_lost.connect(self._on_peer_lost)
+        self.network.chat_unread_changed.connect(self._on_chat_unread_changed)
+        self.network.chat_states_ready.connect(self._on_chat_states)
 
         self.tabs.addTab(self.t2t_view, T("tab_t2t"))
         self.tabs.addTab(self.bay_view, T("tab_bay"))
@@ -1394,8 +1512,12 @@ class MainHub(QWidget):
         self.tabs.addTab(self.profile_settings, T("tab_profile_settings"))
         self._sync_connections_tab()
 
+        self._tray_unread: dict[str, int] = {}
+        self._tray_unread_total = 0
+        self._tray_base_icon = None
         self.network.start()
         self._tray = self._make_tray()
+        self._refresh_tray_unread()
         self.settings.icon_changed.connect(self._refresh_app_icon)
         self.settings.look_changed.connect(self._apply_tab_icons)
         self.settings.settings_saved.connect(self._on_settings_saved)
@@ -1428,6 +1550,7 @@ class MainHub(QWidget):
             icon = QApplication.windowIcon()
         if icon.isNull():
             icon = QIcon.fromTheme("network-server", QIcon())
+        self._tray_base_icon = QIcon(icon)
         tray = QSystemTrayIcon(icon, self)
         tray.setToolTip(f"Fi.Net — {self.account.name}")
         menu = QMenu(self)
@@ -1436,6 +1559,9 @@ class MainHub(QWidget):
         )
         self._tray_status_action.setEnabled(False)
         self._tray_state_text = T("connecting")
+        self._tray_unread_action = menu.addAction("")
+        self._tray_unread_action.setEnabled(False)
+        self._tray_unread_action.setVisible(False)
         menu.addSeparator()
         act_open = menu.addAction(T("tray_open"), self._show_from_tray)
         act_hide = menu.addAction(T("tray_hide"), self.hide)
@@ -1476,6 +1602,9 @@ class MainHub(QWidget):
         tray.setContextMenu(menu)
         tray.activated.connect(self._on_tray_activated)
         tray.show()
+        refresh_unread = getattr(self, "_refresh_tray_unread", None)
+        if callable(refresh_unread):
+            refresh_unread()
         return tray
 
     def _open_tray_tab(self, widget: QWidget) -> None:
@@ -1496,6 +1625,102 @@ class MainHub(QWidget):
                 2500,
             )
 
+    # -- unread counter -------------------------------------------------------
+    def _unread_source(self, chat_id: str) -> str:
+        """Which notification switch owns a stored chat id."""
+        cid = str(chat_id or "")
+        if not cid.startswith("server:"):
+            return "t2t"
+        sid = cid.split(":", 1)[1]
+        try:
+            server = (self.server_svc.active or {}).get(sid) or {}
+        except Exception:
+            server = {}
+        return "fields" if isinstance(server, dict) and server.get("field") else "servers"
+
+    def _on_chat_unread_changed(self, chat_id: str, count: int) -> None:
+        cid = str(chat_id or "")
+        if not cid:
+            return
+        value = max(0, int(count or 0))
+        if value:
+            self._tray_unread[cid] = value
+        else:
+            self._tray_unread.pop(cid, None)
+        self._refresh_tray_unread()
+
+    def _on_chat_states(self, rows: list) -> None:
+        """Seed the tray from the counters stored by earlier sessions."""
+        self._tray_unread.clear()
+        for row in rows or []:
+            cid = str((row or {}).get("chat_id") or "")
+            value = max(0, int((row or {}).get("unread") or 0))
+            if cid and value:
+                self._tray_unread[cid] = value
+        self._refresh_tray_unread()
+
+    def _refresh_tray_unread(self) -> None:
+        """Show a badge only for chats whose notification source is enabled."""
+        total = 0
+        for cid, value in self._tray_unread.items():
+            if value > 0 and notification_allowed(self.account, self._unread_source(cid)):
+                total += value
+        self._tray_unread_total = total
+        tray = getattr(self, "_tray", None)
+        if tray is None:
+            return
+        try:
+            tray.setToolTip(
+                T("tray_unread_tip", name=self.account.name, count=total)
+                if total
+                else f"Fi.Net — {self.account.name}"
+            )
+        except Exception:
+            logger.debug("tray tooltip update failed", exc_info=True)
+        action = getattr(self, "_tray_unread_action", None)
+        if action is not None:
+            action.setText(T("tray_unread_action", count=total))
+            action.setVisible(total > 0)
+        base = getattr(self, "_tray_base_icon", None)
+        if base is None or base.isNull():
+            return
+        if total <= 0:
+            tray.setIcon(base)
+            return
+        # Build every size the tray may ask for instead of one large pixmap:
+        # a 64 px badge scaled down to a 16 px tray cell makes the digits
+        # unreadable, while drawing each size keeps them legible.
+        text = str(total) if total < 100 else "99+"
+        badge = QIcon()
+        for size in (16, 24, 32, 48, 64):
+            pixmap = QPixmap(size, size)
+            pixmap.fill(Qt.GlobalColor.transparent)
+            painter = QPainter(pixmap)
+            try:
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                base.paint(painter, 0, 0, size, size)
+                diameter = max(
+                    9, int(size * (0.86 if len(text) > 2 else 0.66))
+                )
+                left = size - diameter
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor("#d93025"))
+                painter.drawEllipse(left, 0, diameter, diameter)
+                painter.setPen(QColor("#ffffff"))
+                font = painter.font()
+                font.setPixelSize(
+                    max(7, int(diameter * (0.42 if len(text) > 2 else 0.64)))
+                )
+                font.setBold(True)
+                painter.setFont(font)
+                painter.drawText(
+                    left, 0, diameter, diameter, Qt.AlignmentFlag.AlignCenter, text
+                )
+            finally:
+                painter.end()
+            badge.addPixmap(pixmap)
+        tray.setIcon(badge)
+
     def _toggle_notifications_from_tray(self, enabled: bool) -> None:
         enabled = bool(enabled)
         self.account.notify_enabled = enabled
@@ -1509,6 +1734,7 @@ class MainHub(QWidget):
             update_mutable_profile(self.account, self.password, notify_enabled=enabled)
         except Exception:
             logger.debug("saving tray notify toggle failed", exc_info=True)
+        self._refresh_tray_unread()
 
     def _quit_from_tray(self) -> None:
         self._force_quit = True
@@ -1520,9 +1746,8 @@ class MainHub(QWidget):
         if icon.isNull():
             return
         self.setWindowIcon(icon)
-        tray = getattr(self, "_tray", None)
-        if tray is not None:
-            tray.setIcon(icon)
+        self._tray_base_icon = QIcon(icon)
+        self._refresh_tray_unread()
 
     def _on_tray_activated(self, reason) -> None:
         if reason in (
@@ -1948,6 +2173,7 @@ class MainHub(QWidget):
             self._tray_status_action.setText(
                 T("tray_status", name=self.account.name, state=state_txt)
             )
+        self._refresh_tray_unread()
         self._refresh_active_bar()
         self.net_status.setText(T("connected") if self.network.node else T("connecting"))
         self._net_state("online" if self.network.node else "pending")
@@ -2020,6 +2246,7 @@ class MainHub(QWidget):
 
     def _on_settings_saved(self) -> None:
         self.btn_media_history.setVisible(bool(getattr(self.account, "show_media_history", True)))
+        self._refresh_tray_unread()
         refresh = getattr(self.t2t_view, "refresh_settings", None)
         if refresh:
             refresh()

@@ -22,6 +22,8 @@ from PyQt6.QtWidgets import (
 
 from finet.core.config import BAYEVERY_MAX_ATTACHMENT_BYTES, BAYEVERY_MAX_CHARS
 from finet.ui.attachments import attachment_from_url, render_attachment_html
+from finet.ui import emoji_pack
+from finet.ui.chat_menu import show_copy_menu
 from finet.ui.composer import Composer
 from finet.ui.i18n import T
 from finet.ui.network_scope import network_badge
@@ -47,6 +49,8 @@ class BayEveryView(QWidget):
         self.chat.setOpenExternalLinks(False)
         self.chat.setOpenLinks(False)
         self.chat.anchorClicked.connect(self._handle_file_click)
+        self.chat.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.chat.customContextMenuRequested.connect(self._chat_menu)
         self.input = QLineEdit()
         self.input.setMaxLength(BAYEVERY_MAX_CHARS)
         self.input.returnPressed.connect(self._send)
@@ -88,6 +92,10 @@ class BayEveryView(QWidget):
         self._prune_timer.setInterval(5000)
         self._prune_timer.timeout.connect(self._prune_tick)
         self._prune_timer.start()
+
+    def _chat_menu(self, pos) -> None:
+        """Copy the BayEvery line under the cursor."""
+        show_copy_menu(self.chat, pos, self)
 
     def _prune_tick(self) -> None:
         if self.svc.prune_inactive():
@@ -183,7 +191,7 @@ class BayEveryView(QWidget):
         self.input.clear()
         self._pending_attach = None
         self._show_pending("")
-        self.chat.append(nick_html(self.account.name, self.account.color, self.account.n_font, self.account.snpid) + f": {html.escape(text)}")
+        self.chat.append(nick_html(self.account.name, self.account.color, self.account.n_font, self.account.snpid) + f": {emoji_pack.render_for(self.account, text)}")
         if pending_attach:
             self._render_attachment(pending_attach)
 
@@ -215,7 +223,7 @@ class BayEveryView(QWidget):
                     p.get("sender_snpid", ""),
                     nid=str(p.get("sender_nid") or ""),
                 )
-                + f": {html.escape(text)}"
+                + f": {emoji_pack.render_for(self.account, text)}"
             )
             att = p.get("attachment")
             if att:

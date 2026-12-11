@@ -10,10 +10,12 @@ import uuid
 from pathlib import Path
 from urllib.parse import unquote
 
-from PyQt6.QtCore import QEvent, QSize, Qt, QTimer, QUrl, pyqtSignal
+from PyQt6.QtCore import QDate, QDateTime, QEvent, QSize, Qt, QTime, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QDesktopServices, QIcon, QImage, QKeySequence, QTextCursor
 from PyQt6.QtWidgets import (
     QApplication,
+    QCheckBox,
+    QDateEdit,
     QDialog,
     QFileDialog,
     QFrame,
@@ -45,7 +47,8 @@ from finet.core.games import clean_games
 from finet.network.protocols import t2t as t2t_proto
 from finet.storage.db import account_storage_dir
 from finet.network.webrtc.session import VoiceSession, AIORTC_AVAILABLE, AUDIO_IO_AVAILABLE
-from finet.ui import dsstyle, icons as finet_icons, motion
+from finet.ui import dsstyle, emoji_pack, icons as finet_icons, motion
+from finet.ui.chat_menu import block_text_at, show_copy_menu
 from finet.ui.composer import Composer
 from finet.ui.i18n import T
 from finet.ui.media import (
@@ -81,6 +84,15 @@ STATUS_GLYPHS = {
     "read": ("\u2713\u2713", "#4aa8ff"),
     "failed": ("\u26a0", "#d93025"),
 }
+
+# One-to-one chats need exactly the three answers the user asked for; keeping
+# the set closed also means a peer cannot stuff a paragraph into a reaction.
+REACTION_CHOICES = (
+    ("👍", "t2t_react_like"),
+    ("❤️", "t2t_react_love"),
+    ("👎", "t2t_react_dislike"),
+)
+REACTION_EMOJIS = frozenset(emoji for emoji, _key in REACTION_CHOICES)
 
 
 def save_clipboard_image(mime) -> str:
@@ -583,6 +595,8 @@ class DetachedT2TChatWindow(QDialog):
         self.chat = QTextBrowser()
         self.chat.setOpenExternalLinks(False)
         self.chat.setOpenLinks(False)
+        self.chat.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.chat.customContextMenuRequested.connect(self._chat_menu)
         lay.addWidget(self.chat, 1)
         row = QHBoxLayout()
         self.input = QLineEdit()
@@ -593,6 +607,9 @@ class DetachedT2TChatWindow(QDialog):
         row.addWidget(self.input, 1)
         row.addWidget(self.btn_send)
         lay.addLayout(row)
+
+    def _chat_menu(self, pos) -> None:
+        show_copy_menu(self.chat, pos, self)
 
     def _send_now(self) -> None:
         txt = str(self.input.text() or "").strip()
@@ -642,6 +659,7 @@ class T2TView(QWidget):
         self._call_status_key = "call_idle"
         self._presence_echoed: dict[tuple[str, str], float] = {}
         self._chat_cache: dict[str, str] = {}
+        self._applied_emoji_pack = str(getattr(account, "emoji_pack", "") or "")
         self._rendered_ids: dict[str, set[str]] = {}
         self._seen_incoming: dict[str, set[str]] = {}
         self._pending_receipts: dict[str, dict[str, tuple[str, str]]] = {}
@@ -745,6 +763,23 @@ class T2TView(QWidget):
         self.btn_hist_find.clicked.connect(self._search_history)
         hist_row_q.addWidget(self.hist_query, 1)
         hist_row_q.addWidget(self.btn_hist_find)
+        hist_date_q = QHBoxLayout()
+        self.hist_by_date = QCheckBox(T("t2t_history_by_date"))
+        self.hist_by_date.setToolTip(T("t2t_history_date_hint"))
+        self.hist_date_from = QDateEdit(QDate.currentDate().addMonths(-1))
+        self.hist_date_to = QDateEdit(QDate.currentDate())
+        for edit in (self.hist_date_from, self.hist_date_to):
+            edit.setCalendarPopup(True)
+            edit.setDisplayFormat("dd.MM.yyyy")
+            edit.setEnabled(False)
+        self.hist_by_date.toggled.connect(
+            lambda on: [edit.setEnabled(bool(on)) for edit in (self.hist_date_from, self.hist_date_to)]
+        )
+        hist_date_q.addWidget(self.hist_by_date)
+        hist_date_q.addWidget(self.hist_date_from)
+        hist_date_q.addWidget(QLabel("—"))
+        hist_date_q.addWidget(self.hist_date_to)
+        hist_date_q.addStretch(1)
         self.hist_results = QListWidget()
         self.hist_results.setMaximumHeight(140)
         self.hist_results.setToolTip(T("t2t_history_hint"))
@@ -755,8 +790,10 @@ class T2TView(QWidget):
         self.input.returnPressed.connect(lambda: self._send(False))
         self.input.image_pasted.connect(self._attach_path)
         self.composer = Composer(
-            self.input, actions=("attach", "photo", "video", "voice", "call")
+            self.input, actions=("attach", "photo", "video", "emoji", "voice", "call")
         )
+        emoji_pack.install_picker(self.composer, self.account, self.input)
+        self.btn_emoji = self.composer.action("emoji")
         self.btn_send = self.composer.btn_send
         self.btn_send.clicked.connect(lambda: self._send(False))
         self.btn_send.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -787,7 +824,7 @@ class T2TView(QWidget):
         self.btn_call.clicked.connect(self._start_call)
         for btn, key in ((self.btn_send, "send"), (self.btn_photo, "photo"),
                          (self.btn_video, "video"), (self.btn_file, "attach"),
-                         (self.btn_call, "call")):
+                         (self.btn_emoji, "emoji"), (self.btn_call, "call")):
             btn.setText(T(key))
         self.btn_voice_note.setText(T("t2t_voice_note"))
         self.reply_label = QLabel("")
@@ -827,6 +864,7 @@ class T2TView(QWidget):
         right_l.addWidget(self.pin_banner)
         right_l.addWidget(self._call_dock)
         right_l.addLayout(hist_row_q)
+        right_l.addLayout(hist_date_q)
         right_l.addWidget(self.hist_results)
         right_l.addWidget(self.chat, 1)
         self.audio_player = AudioMiniPlayer(self)
@@ -886,10 +924,15 @@ class T2TView(QWidget):
             self.network.outbox_retry.connect(self.on_outbox_retry)
             self.network.t2t_file_progress.connect(self._on_t2t_file_progress)
             self.network.t2t_pin_changed.connect(self._on_t2t_pin_loaded)
+            self.network.t2t_reaction_changed.connect(self.on_reaction_changed)
         except Exception:
             pass
         self._jump_target: tuple[str, str] = ("", "")
         self._loading_all = False
+        self._reaction_reload_scroll: int | None = None
+        self._reaction_reload_pending = False
+        self._last_search_from: float | None = None
+        self._last_search_to: float | None = None
         QTimer.singleShot(0, self.load_contacts)
 
     def retranslate(self) -> None:
@@ -906,6 +949,7 @@ class T2TView(QWidget):
         self.btn_photo.setText(T("photo"))
         self.btn_video.setText(T("video"))
         self.btn_file.setText(T("attach"))
+        self.btn_emoji.setText(T("emoji"))
         self.btn_call.setText(T("call"))
         self._refresh_pin_button()
         self.btn_save_hist.setText(T("t2t_save_history"))
@@ -915,6 +959,8 @@ class T2TView(QWidget):
             self._outbox_dialog.retranslate()
         self.hist_query.setPlaceholderText(T("t2t_history_search"))
         self.btn_hist_find.setText(T("t2t_history_find"))
+        self.hist_by_date.setText(T("t2t_history_by_date"))
+        self.hist_by_date.setToolTip(T("t2t_history_date_hint"))
         self.hist_results.setToolTip(T("t2t_history_hint"))
         self.input.setPlaceholderText(T("t2t_input_hint"))
         self.chat.setToolTip(T("t2t_chat_hint"))
@@ -1596,6 +1642,20 @@ class T2TView(QWidget):
         self.status_tabs.setVisible(bool(getattr(self.account, "t2t_status_tabs", True)))
         self.btn_voice_note.setToolTip(T("t2t_voice_hint", hotkey=self._voice_key_name()))
         self._apply_contact_filter()
+        self._refresh_emoji_pack()
+
+    def _refresh_emoji_pack(self) -> None:
+        """Redraw the open conversation after the user switches emoji packs."""
+        pack_id = str(getattr(self.account, "emoji_pack", "") or "")
+        if pack_id == getattr(self, "_applied_emoji_pack", None):
+            return
+        self._applied_emoji_pack = pack_id
+        cid = self.current_contact_id
+        if not cid or not self.network._loop or self._loading_all:
+            return
+        self._reaction_reload_scroll = self.chat.verticalScrollBar().value()
+        self._loading_all = True
+        self.network.submit({"op": "load_all_history", "chat_id": cid})
 
     @staticmethod
     def _peer_profile(item) -> dict:
@@ -1938,9 +1998,27 @@ class T2TView(QWidget):
         decrypting a history is work for the storage thread, not the GUI.
         """
         q = str(self.hist_query.text() or "").strip()
-        if not q or not self.network._loop:
+        by_date = bool(self.hist_by_date.isChecked())
+        if not self.network._loop or (not q and not by_date):
             return
-        self.network.submit({"op": "search_history", "query": q})
+        date_from = date_to = None
+        if by_date:
+            first, last = self.hist_date_from.date(), self.hist_date_to.date()
+            if first > last:
+                first, last = last, first
+            date_from = float(first.startOfDay().toSecsSinceEpoch())
+            # The end day is included, so the upper bound is the next midnight.
+            date_to = float(last.addDays(1).startOfDay().toSecsSinceEpoch())
+        self._last_search_from = date_from
+        self._last_search_to = date_to
+        self.network.submit(
+            {
+                "op": "search_history",
+                "query": q,
+                "date_from": date_from,
+                "date_to": date_to,
+            }
+        )
 
     def on_history_results(self, query: str, rows: list) -> None:
         """Show the stored matches, newest first, across every conversation.
@@ -1954,7 +2032,12 @@ class T2TView(QWidget):
         self.hist_results.clear()
         for row in rows or []:
             row = row or {}
-            stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(float(row.get("ts") or 0)))
+            stamp_ts = float(row.get("ts") or 0)
+            if self._last_search_from is not None and stamp_ts < self._last_search_from:
+                continue
+            if self._last_search_to is not None and stamp_ts >= self._last_search_to:
+                continue
+            stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(stamp_ts))
             snippet = " ".join(str(row.get("body") or "").split())[:120]
             item = QListWidgetItem(
                 f"{stamp} · {self._contact_name(str(row.get('contact_id') or ''))}: {snippet}"
@@ -2018,6 +2101,12 @@ class T2TView(QWidget):
     def on_history_loaded(self, cid: str, rows: list) -> None:
         """Rebuild the pane from every stored message and retry the jump."""
         if cid != self.current_contact_id:
+            # The user changed chats while the rebuild was in flight.  The
+            # answer belongs to the old pane, but the flag still has to be
+            # cleared or the next reload for the new chat never starts.
+            self._loading_all = False
+            self._reaction_reload_scroll = None
+            self._reaction_reload_pending = False
             return
         self._loading_all = False
         self._rendered_ids[cid] = set()
@@ -2026,6 +2115,18 @@ class T2TView(QWidget):
             self._append_msg(row or {})
         self._chat_cache[cid] = self.chat.toHtml()
         self._try_jump(allow_load=False)
+        if self._reaction_reload_scroll is not None:
+            bar = self.chat.verticalScrollBar()
+            bar.setValue(min(int(self._reaction_reload_scroll), bar.maximum()))
+            self._reaction_reload_scroll = None
+        if self._reaction_reload_pending:
+            # A reaction arrived while this rebuild was in flight; it is not
+            # part of ``rows``, so ask once more for the pane to include it.
+            self._reaction_reload_pending = False
+            if self.network._loop:
+                self._reaction_reload_scroll = self.chat.verticalScrollBar().value()
+                self._loading_all = True
+                self.network.submit({"op": "load_all_history", "chat_id": cid})
 
     def _append_msg(self, m: dict) -> None:
         mid = str(m.get("msg_id") or "")
@@ -2053,13 +2154,17 @@ class T2TView(QWidget):
             )
             return
         who = T("label_you") if direction == "out" else T("label_peer")
+        reactions = self._reaction_html(meta)
         if kind == "text":
             status_mark = ""
             if direction == "out":
                 glyph, color = STATUS_GLYPHS.get(str(meta.get("status") or ""), ("", ""))
                 if glyph:
                     status_mark = f" <span style='color:{color};'>{glyph}</span>"
-            self.chat.append(f"{anchor}{quote}<b>{who}:</b> {html.escape(body)}{status_mark}")
+            self.chat.append(
+                f"{anchor}{quote}<b>{who}:</b> "
+                f"{emoji_pack.render_for(self.account, body)}{status_mark}{reactions}"
+            )
         elif kind in ("photo", "video", "file"):
             own = direction == "out"
             label = T(f'{"your" if own else "peer"}_{kind}')
@@ -2073,13 +2178,39 @@ class T2TView(QWidget):
                 except (OSError, ValueError):
                     pass
             if kind == "photo" and safe_url:
-                self.chat.append(f"{anchor}{quote}<b>{label}</b><br><img src='{safe_url}' width='400'><br><i>{name}</i>")
+                self.chat.append(
+                    f"{anchor}{quote}<b>{label}</b><br><img src='{safe_url}' width='400'>"
+                    f"<br><i>{name}</i>{reactions}"
+                )
             elif safe_url:
-                self.chat.append(f"{anchor}{quote}<b>{label}</b> <a href='{safe_url}'>{name}</a>")
+                self.chat.append(
+                    f"{anchor}{quote}<b>{label}</b> <a href='{safe_url}'>{name}</a>{reactions}"
+                )
             else:
-                self.chat.append(f"{anchor}{quote}<b>{label}</b> {name}")
+                self.chat.append(f"{anchor}{quote}<b>{label}</b> {name}{reactions}")
         else:
-            self.chat.append(f"{anchor}{quote}<b>{who}:</b> [{html.escape(kind)}] {html.escape(body)}")
+            self.chat.append(
+                f"{anchor}{quote}<b>{who}:</b> [{html.escape(kind)}] "
+                f"{emoji_pack.render_for(self.account, body)}{reactions}"
+            )
+
+    def _reaction_html(self, meta: dict) -> str:
+        """The little row of reactions stored beside one message."""
+        reactions = meta.get("reactions")
+        if not isinstance(reactions, dict):
+            return ""
+        values = []
+        for emoji, _key in REACTION_CHOICES:
+            if emoji in reactions.values():
+                values.append(emoji)
+        values.extend(
+            str(value) for value in reactions.values()
+            if value and str(value) not in values and str(value) in REACTION_EMOJIS
+        )
+        if not values:
+            return ""
+        drawn = " ".join(emoji_pack.render_for(self.account, emoji) for emoji in values)
+        return f" <span style='color:#8fa1b3;font-size:13px;'>{drawn}</span>"
 
     # -- convenient input: quoting, dropping, pasting ----------------------
     def _note_line(self, mid: str, name: str, text: str) -> None:
@@ -2113,15 +2244,64 @@ class T2TView(QWidget):
         mid = self._message_at(pos)
         line = self._lines.get(mid) or {}
         selected = self.chat.textCursor().selectedText().replace("\u2029", "\n").strip()
-        text = selected or str(line.get("text") or "")
+        block = block_text_at(self.chat, pos)
+        message_text = str(line.get("text") or block)
         menu = QMenu(self.chat)
-        if text:
-            menu.addAction(T("t2t_copy"), lambda: QApplication.clipboard().setText(text))
+        if message_text:
+            menu.addAction(
+                T("t2t_copy_message"),
+                lambda text=message_text: QApplication.clipboard().setText(text),
+            )
+        if selected:
+            menu.addAction(
+                T("t2t_copy"),
+                lambda text=selected: QApplication.clipboard().setText(text),
+            )
         if line and self.current_contact_id:
+            menu.addSeparator()
             menu.addAction(T("t2t_reply"), lambda: self._start_reply(mid))
             menu.addAction(T("t2t_pin_msg"), lambda: self._pin_message_for_both(mid))
+            react = menu.addMenu(T("t2t_react"))
+            for emoji, label_key in REACTION_CHOICES:
+                react.addAction(
+                    f"{emoji}  {T(label_key)}",
+                    lambda emoji=emoji: self._react_to(mid, emoji),
+                )
         if menu.actions():
             menu.exec(self.chat.mapToGlobal(pos))
+
+    def _react_to(self, mid: str, emoji: str) -> None:
+        """Store a reaction locally and send it sealed to the peer."""
+        cid = self.current_contact_id
+        if not cid or not mid or emoji not in REACTION_EMOJIS:
+            return
+        if self.network._loop:
+            self.network.submit(
+                {
+                    "op": "t2t_reaction_set",
+                    "contact_id": cid,
+                    "msg_id": str(mid),
+                    "emoji": str(emoji),
+                    "role": "out",
+                }
+            )
+        if self.current_target:
+            try:
+                self.svc.send_reaction(self.current_mode, self.current_target, str(mid), str(emoji))
+            except Exception:
+                logger.debug("sending a reaction failed", exc_info=True)
+
+    def on_reaction_changed(self, cid: str, _msg_id: str) -> None:
+        """Redraw the conversation when a reaction lands on either side."""
+        cid = str(cid or "")
+        if not cid or cid != self.current_contact_id or not self.network._loop:
+            return
+        if self._loading_all:
+            self._reaction_reload_pending = True
+            return
+        self._reaction_reload_scroll = self.chat.verticalScrollBar().value()
+        self._loading_all = True
+        self.network.submit({"op": "load_all_history", "chat_id": cid})
 
     def _contact_menu(self, lw, pos) -> None:
         item = lw.itemAt(pos)
@@ -2166,7 +2346,10 @@ class T2TView(QWidget):
             return
         pkt = self.svc.send_text(mode, target, text)
         payload = pkt["payload"]
-        line_html = f'<a name="{html.escape(str(payload.get("id") or ""), quote=True)}"></a><b>You:</b> {html.escape(text)}'
+        line_html = (
+            f'<a name="{html.escape(str(payload.get("id") or ""), quote=True)}"></a>'
+            f"<b>You:</b> {emoji_pack.render_for(self.account, text)}"
+        )
         if cid == self.current_contact_id:
             self.chat.append(line_html)
         if cid in self._detached_chats:
@@ -2519,7 +2702,7 @@ class T2TView(QWidget):
             self.chat.append(
                 f'<a name="{html.escape(str(msg_id), quote=True)}"></a>'
                 + quote_html(reply)
-                + f"<b>You:</b> {html.escape(text)}{silent_hint} "
+                + f"<b>You:</b> {emoji_pack.render_for(self.account, text)}{silent_hint} "
                 f"<span style='color:#ffab00' title='{html.escape(T('t2t_queued'))}'>⏳</span>"
             )
             if first:
@@ -2546,7 +2729,7 @@ class T2TView(QWidget):
         out_html = (
             f'<a name="{html.escape(str(payload.get("id") or ""), quote=True)}"></a>'
             + quote_html(reply)
-            + f"<b>You:</b> {html.escape(text)}{silent_hint}"
+            + f"<b>You:</b> {emoji_pack.render_for(self.account, text)}{silent_hint}"
         )
         self.chat.append(out_html)
         if cid in self._detached_chats:
@@ -2897,7 +3080,7 @@ class T2TView(QWidget):
                         sender.get("n_font", "Verdana"),
                         nid=str(sender.get("nid") or ""),
                     )
-                    + f": {html.escape(text)}{silent_hint}"
+                    + f": {emoji_pack.render_for(self.account, text)}{silent_hint}"
                 )
                 live = cid == self.current_contact_id
                 auto_open = not self.current_contact_id
@@ -2950,6 +3133,26 @@ class T2TView(QWidget):
                         T("t2t_incoming_file", sender=who, name=fname, size=size_str, pct=pct)
                     )
                     self.transfer_banner.setVisible(True)
+        elif kind == "reaction":
+            payload = handled["payload"]
+            mid = str(payload.get("msg_id") or "")
+            reaction = str(payload.get("emoji") or "")
+            mode, _target = self._resolve_mode_and_target(
+                sender, handled.get("transport", "")
+            )
+            cid = self.svc.contact_id(
+                mode, sender.get("nid", ""), sender.get("linklocal", "")
+            )
+            if cid and mid and reaction in REACTION_EMOJIS and self.network._loop:
+                self.network.submit(
+                    {
+                        "op": "t2t_reaction_apply",
+                        "contact_id": cid,
+                        "msg_id": mid,
+                        "emoji": reaction,
+                        "role": "in",
+                    }
+                )
         elif kind == "pin_msg":
             payload = handled["payload"]
             mode, _target = self._resolve_mode_and_target(sender, handled.get("transport", ""))

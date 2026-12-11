@@ -533,6 +533,9 @@ class Database:
 
     async def open(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        from finet.core.privacy import restrict_path
+
+        restrict_path(self.path.parent, directory=True)
         self.recovered_backup = None
         existed = self.path.exists() and self.path.stat().st_size > 0
         try:
@@ -612,6 +615,8 @@ class Database:
         scope_value: Optional[str],
         query: str,
         limit: int,
+        date_from: Optional[float] = None,
+        date_to: Optional[float] = None,
     ) -> List[Dict[str, Any]]:
         """Stored messages containing ``query``, newest first.
 
@@ -620,9 +625,15 @@ class Database:
         compared in Python, which also makes the search case-insensitive for
         Cyrillic text the way ``LIKE`` never was.  A keyless database (no
         unlocked identity) stores plain rows and keeps the indexed SQL path.
+
+        ``date_from``/``date_to`` are an optional half-open timestamp range.
+        A date range with an empty query is valid: that is the "everything from
+        those days" search, so the needle is only mandatory when no range was
+        given.
         """
         needle = str(query or "").strip()
-        if not needle:
+        has_range = date_from is not None or date_to is not None
+        if not needle and not has_range:
             return []
         if table not in ("messages", "server_messages"):
             raise ValueError(f"unknown message table {table!r}")
@@ -631,23 +642,35 @@ class Database:
             raise ValueError(f"unknown scope column {scope!r}")
         limit = max(1, min(int(limit or 1), 1000))
 
+        conditions: List[str] = []
+        args: List[Any] = []
+        # ``body`` is ciphertext when sealing is on, so the LIKE condition only
+        # belongs to the unsealed query; the sealed path decrypts and compares.
+        if scope:
+            conditions.append(f"{scope}=?")
+            args.append(scope_value)
+        if date_from is not None:
+            conditions.append("ts>=?")
+            args.append(float(date_from))
+        if date_to is not None:
+            conditions.append("ts<?")
+            args.append(float(date_to))
+        where = (" WHERE " + " AND ".join(conditions)) if conditions else ""
+
         if not self.can_seal:
-            sql = f"SELECT * FROM {table} WHERE body LIKE ? ESCAPE '\\'"
-            args: List[Any] = [f"%{_escape_like(needle)}%"]
-            if scope:
-                sql += f" AND {scope}=?"
-                args.append(scope_value)
-            sql += " ORDER BY ts DESC LIMIT ?"
-            args.append(limit)
-            cur = await self.db.execute(sql, args)
+            sql_args = list(args)
+            if needle:
+                where = (
+                    " WHERE "
+                    + " AND ".join([f"body LIKE ? ESCAPE '\\'", *conditions])
+                )
+                sql_args.insert(0, f"%{_escape_like(needle)}%")
+            sql = f"SELECT * FROM {table}{where} ORDER BY ts DESC LIMIT ?"
+            sql_args.append(limit)
+            cur = await self.db.execute(sql, sql_args)
             return [self._message_out(r) for r in await cur.fetchall()]
 
-        sql = f"SELECT * FROM {table}"
-        args = []
-        if scope:
-            sql += f" WHERE {scope}=?"
-            args.append(scope_value)
-        sql += " ORDER BY ts DESC, rowid DESC LIMIT ?"
+        sql = f"SELECT * FROM {table}{where} ORDER BY ts DESC, rowid DESC LIMIT ?"
         args.append(SEARCH_SCAN_ROWS)
         cur = await self.db.execute(sql, args)
         rows = await cur.fetchall()
@@ -656,7 +679,7 @@ class Database:
         out: List[Dict[str, Any]] = []
         for row in rows:
             data = self._message_out(row)
-            if needle_key in str(data.get("body") or "").casefold():
+            if not needle or needle_key in str(data.get("body") or "").casefold():
                 out.append(data)
                 if len(out) >= limit:
                     return out
@@ -960,6 +983,53 @@ class Database:
             )
         await self.db.commit()
 
+    async def set_message_reaction(
+        self, msg_id: str, role: str, emoji: str, contact_id: str = ""
+    ) -> bool:
+        """Set or clear one side's reaction in ``messages.meta_json``.
+
+        Metadata is sealed like the body, so this reads it back, changes the
+        ``reactions`` map and writes it again; the message body is untouched.
+        A supplied ``contact_id`` scopes the update to that conversation, so a
+        sealed reaction cannot be aimed at a message in somebody else's chat.
+        """
+        msg_id = str(msg_id or "")
+        if not msg_id:
+            return False
+        role = "in" if str(role or "") == "in" else "out"
+        scope = str(contact_id or "")
+        if scope:
+            cur = await self.db.execute(
+                "SELECT meta_json FROM messages WHERE id=? AND contact_id=?",
+                (msg_id, scope),
+            )
+        else:
+            cur = await self.db.execute(
+                "SELECT meta_json FROM messages WHERE id=?", (msg_id,)
+            )
+        row = await cur.fetchone()
+        if row is None:
+            return False
+        meta = _json_dict(self._open(row["meta_json"], _META_AAD))
+        reactions = meta.get("reactions")
+        if not isinstance(reactions, dict):
+            reactions = {}
+        value = str(emoji or "")[:16]
+        if value:
+            reactions[role] = value
+        else:
+            reactions.pop(role, None)
+        if reactions:
+            meta["reactions"] = reactions
+        else:
+            meta.pop("reactions", None)
+        await self.db.execute(
+            "UPDATE messages SET meta_json=? WHERE id=?",
+            (self._seal(json.dumps(meta, ensure_ascii=False), _META_AAD), msg_id),
+        )
+        await self.db.commit()
+        return True
+
     async def get_messages(
         self, contact_id: str, limit: int = HISTORY_PAGE_ROWS, before_ts: Optional[float] = None
     ) -> List[Dict[str, Any]]:
@@ -990,10 +1060,16 @@ class Database:
         return await self.get_messages(contact_id, limit=limit, before_ts=before_ts)
 
     async def search_messages(
-        self, query: str, contact_id: Optional[str] = None, limit: int = 100
+        self,
+        query: str,
+        contact_id: Optional[str] = None,
+        limit: int = 100,
+        date_from: Optional[float] = None,
+        date_to: Optional[float] = None,
     ) -> List[Dict[str, Any]]:
         return await self._search_messages(
-            "messages", "contact_id", contact_id or None, query, limit
+            "messages", "contact_id", contact_id or None, query, limit,
+            date_from=date_from, date_to=date_to,
         )
 
     async def delete_message(self, msg_id: str) -> bool:

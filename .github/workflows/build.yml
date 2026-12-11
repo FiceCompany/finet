@@ -163,10 +163,44 @@ jobs:
           chmod 600 "$key"
           echo "FINET_MANIFEST_KEY=$key" >> "$GITHUB_ENV"
 
+      - name: Import the Developer ID certificate
+        env:
+          CERT_BASE64: ${{ secrets.FINET_MACOS_CERT_P12_BASE64 }}
+          CERT_PASSWORD: ${{ secrets.FINET_MACOS_CERT_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.FINET_MACOS_KEYCHAIN_PASSWORD }}
+        run: |
+          if [ -z "${CERT_BASE64:-}" ]; then
+            echo "::notice::FINET_MACOS_CERT_P12_BASE64 is not set; the app will be ad-hoc signed."
+            exit 0
+          fi
+          echo "$CERT_BASE64" | base64 -D > "$RUNNER_TEMP/finet.p12"
+          keychain="$RUNNER_TEMP/finet-signing.keychain-db"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$keychain"
+          security import "$RUNNER_TEMP/finet.p12" -k "$keychain" \
+            -P "$CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: \
+            -s -k "$KEYCHAIN_PASSWORD" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" \
+            $(security list-keychains -d user | tr -d '"')
+          security default-keychain -s "$keychain"
+          identity="$(security find-identity -v -p codesigning "$keychain" \
+            | sed -n 's/.*"\(.*\)"/\1/p' | head -n 1)"
+          if [ -z "$identity" ]; then
+            echo "::error::The imported certificate has no code-signing identity."
+            exit 1
+          fi
+          echo "FINET_MACOS_IDENTITY=$identity" >> "$GITHUB_ENV"
+
       - name: Build
         env:
           FINET_SKIP_TESTS: "1"
           QT_QPA_PLATFORM: offscreen
+          FINET_NOTARY_PROFILE: ${{ secrets.FINET_NOTARY_PROFILE }}
+          FINET_NOTARY_APPLE_ID: ${{ secrets.FINET_NOTARY_APPLE_ID }}
+          FINET_NOTARY_TEAM_ID: ${{ secrets.FINET_NOTARY_TEAM_ID }}
+          FINET_NOTARY_PASSWORD: ${{ secrets.FINET_NOTARY_PASSWORD }}
         run: bash build_unix.sh --app
 
       - name: Upload the archive
@@ -224,10 +258,26 @@ jobs:
           Set-Content -Path $key -Value $env:FINET_MANIFEST_KEY_PEM -NoNewline
           "FINET_MANIFEST_KEY=$key" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
+      - name: Prepare the Windows code-signing certificate
+        shell: pwsh
+        env:
+          PFX_BASE64: ${{ secrets.FINET_WINDOWS_PFX_BASE64 }}
+          PFX_PASSWORD: ${{ secrets.FINET_WINDOWS_PFX_PASSWORD }}
+        run: |
+          if (-not $env:PFX_BASE64) {
+            Write-Host "::notice::FINET_WINDOWS_PFX_BASE64 is not set; the build will be unsigned."
+            exit 0
+          }
+          $path = Join-Path $env:RUNNER_TEMP "finet-signing.pfx"
+          [IO.File]::WriteAllBytes($path, [Convert]::FromBase64String($env:PFX_BASE64))
+          "FINET_WINDOWS_PFX=$path" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "FINET_WINDOWS_PFX_PASSWORD=$env:PFX_PASSWORD" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
       - name: Build
         env:
           FINET_CC: msvc
           QT_QPA_PLATFORM: offscreen
+          FINET_WINDOWS_CERT_SHA1: ${{ secrets.FINET_WINDOWS_CERT_SHA1 }}
         run: cmd /c build_wss.bat
 
       - name: Pack the release

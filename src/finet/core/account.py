@@ -188,6 +188,7 @@ class Account:
     turn_servers: List[str] = field(default_factory=list)
     custom_theme: Optional[Dict[str, Any]] = None
     voice_note_key: str = "V"
+    emoji_pack: str = ""
     show_media_history: bool = True
     t2t_status_tabs: bool = True
     compacted_mode: bool = False
@@ -262,6 +263,7 @@ class Account:
         filtered.setdefault("turn_servers", [])
         filtered.setdefault("custom_theme", None)
         filtered.setdefault("voice_note_key", "V")
+        filtered.setdefault("emoji_pack", "")
         filtered.setdefault("show_media_history", True)
         filtered.setdefault("t2t_status_tabs", True)
         filtered.setdefault("compacted_mode", False)
@@ -747,6 +749,7 @@ def update_mutable_profile(
     turn_servers: Optional[List[str]] = None,
     custom_theme: Any = _UNSET,
     voice_note_key: Optional[str] = None,
+    emoji_pack: Optional[str] = None,
     show_media_history: Optional[bool] = None,
     t2t_status_tabs: Optional[bool] = None,
     compacted_mode: Optional[bool] = None,
@@ -845,6 +848,11 @@ def update_mutable_profile(
     if voice_note_key is not None:
         cleaned_key = str(voice_note_key or "V").strip().upper()[:12] or "V"
         account.voice_note_key = cleaned_key
+    if emoji_pack is not None:
+        account.emoji_pack = "".join(
+            ch for ch in str(emoji_pack or "").strip().lower()
+            if ch.isalnum() or ch in ("-", "_")
+        )[:32]
     if show_media_history is not None:
         account.show_media_history = bool(show_media_history)
     if t2t_status_tabs is not None:

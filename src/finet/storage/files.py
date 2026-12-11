@@ -96,12 +96,27 @@ def incoming_part_path(file_id: object) -> Path:
 
 
 def ensure_dirs(downloads_dir: Optional[Path] = None) -> None:
-    """Create the temp and download directories, ignoring unwritable paths."""
-    for directory in (TEMP_DIR, downloads_dir or DOWNLOADS_DIR):
+    """Create the temp and download directories, ignoring unwritable paths.
+
+    The temp folder and Fi.Net's own ``files`` folder are made owner-only.  A
+    downloads folder the user pointed somewhere else is left alone: on a shared
+    drive that choice may be deliberate, and changing its ACL would surprise
+    everybody using it.
+    """
+    from finet.core.privacy import restrict_path
+
+    target = Path(downloads_dir) if downloads_dir else DOWNLOADS_DIR
+    for directory in (TEMP_DIR, target):
         try:
             Path(directory).mkdir(parents=True, exist_ok=True)
         except OSError:
             continue
+    restrict_path(TEMP_DIR, directory=True)
+    try:
+        if target.resolve() == DOWNLOADS_DIR.resolve():
+            restrict_path(target, directory=True)
+    except OSError:
+        pass
 
 
 def b64_to_pixmap_bytes(b64: str) -> Optional[bytes]:

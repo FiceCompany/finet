@@ -76,6 +76,8 @@ from finet.ui.attachments import (
     render_attachment_html,
 )
 from finet.ui.boards import BoardsHubDialog
+from finet.ui import emoji_pack
+from finet.ui.chat_menu import show_copy_menu
 from finet.ui.devices import (
     DeviceProbe,
     camera_probing_combo,
@@ -1470,6 +1472,8 @@ class ServerWindow(QDialog):
         self.chat.setOpenExternalLinks(False)
         self.chat.setOpenLinks(False)
         self.chat.anchorClicked.connect(self._handle_file_click)
+        self.chat.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.chat.customContextMenuRequested.connect(self._chat_menu)
         self._gif_handler = GifObjectHandler(self.chat, self)
         if not self._gif_handler.register():
             self._gif_handler = None
@@ -3688,6 +3692,10 @@ class ServerWindow(QDialog):
         if nid:
             self._open_profile(nid)
 
+    def _chat_menu(self, pos) -> None:
+        """Copy the room line under the cursor, even without a selection."""
+        show_copy_menu(self.chat, pos, self)
+
     def _render_msg(self, payload: dict, is_own: bool = False) -> None:
         if self._is_field and self._msg_channel(payload) != self._channel:
             return
@@ -3739,7 +3747,7 @@ class ServerWindow(QDialog):
                     payload.get("sender_snpid", ""),
                     nid=sender_nid,
                 )
-                + f": {html.escape(body)}"
+                + f": {emoji_pack.render_for(self.account, body)}"
             )
         if payload.get("attachment"):
             att = payload["attachment"]

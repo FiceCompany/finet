@@ -390,6 +390,13 @@ def ensure_runtime_dirs() -> None:
             d.mkdir(parents=True, exist_ok=True)
         except OSError:
             continue
+    # Private data must not inherit a permissive ACL from a shared parent.
+    # Sounds, banwords and icons are user-editable resources and stay as they
+    # are; account files, the database and received media are not.
+    from finet.core.privacy import restrict_path
+
+    for d in (USERS_DIR, DOWNLOADS_DIR, TEMP_DIR, DATA_DIR):
+        restrict_path(d, directory=True)
     _seed_dir(SOUNDS_DIR, RESOURCES_DIR / "sounds")
     _seed_dir(BANWORDS_DIR, RESOURCES_DIR / "banwords")
 

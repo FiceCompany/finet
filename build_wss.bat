@@ -149,6 +149,65 @@ if not defined RENAME_OK (
     exit /b 1
 )
 
+REM -- Authenticode signing (SmartScreen) ------------------------------------
+REM SmartScreen trusts a SHA-256 Authenticode signature with a trusted
+REM timestamp; an unsigned release always gets "Windows protected your PC".
+REM Set FINET_WINDOWS_PFX + FINET_WINDOWS_PFX_PASSWORD for a .pfx file, or
+REM FINET_WINDOWS_CERT_SHA1 for a certificate already in the user's store.
+REM The signature must be applied BEFORE tools\sign_release.py, because that
+REM manifest records the executable's hash.
+set "SIGNTOOL="
+for /f "delims=" %%i in ('where signtool 2^>nul') do if not defined SIGNTOOL set "SIGNTOOL=%%i"
+if not defined SIGNTOOL (
+    for /d %%d in ("%ProgramFiles(x86)%\Windows Kits\10\bin\10.*") do (
+        if exist "%%d\x64\signtool.exe" set "SIGNTOOL=%%d\x64\signtool.exe"
+    )
+)
+if not defined SIGNTOOL if exist "%ProgramFiles%\Windows Kits\10\bin\x64\signtool.exe" set "SIGNTOOL=%ProgramFiles%\Windows Kits\10\bin\x64\signtool.exe"
+set "TIMESTAMP_URL=%FINET_TIMESTAMP_URL%"
+if not defined TIMESTAMP_URL set "TIMESTAMP_URL=http://timestamp.digicert.com"
+
+if defined FINET_WINDOWS_PFX (
+    if not defined SIGNTOOL (
+        echo [ERROR] signtool.exe not found; install the Windows SDK or unset FINET_WINDOWS_PFX
+        exit /b 1
+    )
+    echo Signing %EXE_NAME% with Authenticode...
+    if defined FINET_WINDOWS_PFX_PASSWORD (
+        "%SIGNTOOL%" sign /fd SHA256 /f "%FINET_WINDOWS_PFX%" /p "%FINET_WINDOWS_PFX_PASSWORD%" /tr "%TIMESTAMP_URL%" /td SHA256 "%SHIPPED_EXE%"
+    ) else (
+        "%SIGNTOOL%" sign /fd SHA256 /f "%FINET_WINDOWS_PFX%" /tr "%TIMESTAMP_URL%" /td SHA256 "%SHIPPED_EXE%"
+    )
+    if errorlevel 1 (
+        echo [ERROR] Authenticode signing failed
+        exit /b 1
+    )
+    "%SIGNTOOL%" verify /pa /v "%SHIPPED_EXE%"
+    if errorlevel 1 (
+        echo [ERROR] Authenticode verification failed
+        exit /b 1
+    )
+) else if defined FINET_WINDOWS_CERT_SHA1 (
+    if not defined SIGNTOOL (
+        echo [ERROR] signtool.exe not found; install the Windows SDK
+        exit /b 1
+    )
+    echo Signing %EXE_NAME% with the certificate %FINET_WINDOWS_CERT_SHA1%...
+    "%SIGNTOOL%" sign /fd SHA256 /sha1 "%FINET_WINDOWS_CERT_SHA1%" /tr "%TIMESTAMP_URL%" /td SHA256 "%SHIPPED_EXE%"
+    if errorlevel 1 (
+        echo [ERROR] Authenticode signing failed
+        exit /b 1
+    )
+    "%SIGNTOOL%" verify /pa /v "%SHIPPED_EXE%"
+    if errorlevel 1 (
+        echo [ERROR] Authenticode verification failed
+        exit /b 1
+    )
+) else (
+    echo [WARN] No Authenticode certificate configured.
+    echo [WARN] SmartScreen will warn until the release is signed with a trusted certificate.
+)
+
 REM Ship the user guide and the licence inside the signed payload, next to the
 REM executable the user actually launches.
 if exist "RELEASE_README.txt" copy /Y "RELEASE_README.txt" "%DIST%\README-RU.txt" >nul

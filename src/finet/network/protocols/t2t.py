@@ -141,6 +141,30 @@ def make_call_signal(
     }
 
 
+def make_reaction(
+    msg_id: str,
+    emoji: str,
+    sender_profile: Dict[str, Any],
+    transport: str = "enet",
+) -> Dict[str, Any]:
+    """A like/heart/dislike attached to one stored message.
+
+    The whole packet is sealed by the service, so a relay cannot invent a
+    reaction or move one onto a different message.
+    """
+    return {
+        "action": "reaction",
+        "protocol": "/finet/t2t/1.0.0",
+        "payload": {
+            "msg_id": str(msg_id or "")[:80],
+            "emoji": str(emoji or "")[:16],
+            "sender": sender_profile,
+            "transport": transport,
+            "ts": time.time(),
+        },
+    }
+
+
 def make_pin_msg(
     msg_id: str,
     text: str,
