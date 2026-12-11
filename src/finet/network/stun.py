@@ -11,6 +11,7 @@ import os
 import secrets
 import socket
 import struct
+import sys
 import time
 from typing import Any, Iterable, Optional
 
@@ -113,6 +114,11 @@ def discover_mapped_address(
             sock = None
             try:
                 sock = socket.socket(family, socktype, proto)
+                if sys.platform == "win32" and hasattr(socket, "SIO_UDP_CONNRESET"):
+                    try:
+                        sock.ioctl(socket.SIO_UDP_CONNRESET, False)
+                    except OSError:
+                        pass
                 sock.settimeout(timeout)
                 if local_port:
                     bind_host = "::" if family == socket.AF_INET6 else "0.0.0.0"
