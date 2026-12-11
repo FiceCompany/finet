@@ -126,11 +126,23 @@ def member_icon(data_b64: str, name: str = "", size: int = 24) -> QIcon:
 
     if not themes.avatars_enabled():
         return QIcon()
-    return QIcon(ds_avatar(data_b64, name, size))
+    # Dark10's asks for a square tile with a softened corner, not a circle.
+    shape = "tile" if themes.is_dark10_theme() else "circle"
+    return QIcon(ds_avatar(data_b64, name, size, shape=shape))
 
 
-def ds_avatar(data_b64: str, name: str = "", size: int = 32, circle: bool = True) -> QPixmap:
-    """A shaped avatar: the uploaded picture, or an initial-letter tile."""
+def ds_avatar(
+    data_b64: str,
+    name: str = "",
+    size: int = 32,
+    circle: bool = True,
+    shape: str = "",
+) -> QPixmap:
+    """A shaped avatar: the uploaded picture, or an initial-letter tile.
+
+    ``shape`` wins over ``circle`` when set: ``"circle"``, ``"squircle"`` or
+    ``"tile"`` (the 3-4 px square used by Dark10's).
+    """
     raw = b""
     try:
         raw = base64.b64decode(str(data_b64 or ""), validate=True)
@@ -160,6 +172,12 @@ def ds_avatar(data_b64: str, name: str = "", size: int = 32, circle: bool = True
             painter.drawText(pixmap.rect(), Qt.AlignmentFlag.AlignCenter, letter)
         finally:
             painter.end()
+    if shape == "tile":
+        return _shape(pixmap, 0.09)
+    if shape == "squircle":
+        return ds_squircle(pixmap)
+    if shape == "circle":
+        return ds_circle(pixmap)
     return ds_circle(pixmap) if circle else ds_squircle(pixmap)
 
 
@@ -215,6 +233,11 @@ def list_qss() -> str:
     """The list sheet for the theme that is on screen right now."""
     from finet.ui import themes
 
+    if themes.is_dark10_theme():
+        # Dark10's draws the graphite column in the application sheet itself
+        # (``QListWidget#dsList``), so the widget keeps no sheet of its own and
+        # the application rules show through.
+        return ""
     return FROSTED_LIST_QSS if themes.is_modern_theme() else DS_LIST_QSS
 
 

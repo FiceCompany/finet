@@ -1180,9 +1180,12 @@ class ActiveSessionBar(QFrame):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("ActiveSessionBar")
+        # A neutral wash rather than white-on-white: the bar lives on the light
+        # canvas in the split themes and on a dark canvas elsewhere, and grey
+        # translucency reads on both.
         self.setStyleSheet(
-            "#ActiveSessionBar { background: rgba(255, 255, 255, 0.04); "
-            "border: 1px solid rgba(255, 255, 255, 0.09); border-radius: 10px; }"
+            "#ActiveSessionBar { background: rgba(128, 128, 128, 0.10); "
+            "border: 1px solid rgba(128, 128, 128, 0.32); border-radius: 4px; }"
         )
         self.on_mute = None
         self.on_stop_share = None
@@ -1968,24 +1971,29 @@ class MainHub(QWidget):
         )
 
     def _apply_tab_icons(self) -> None:
-        """Give the navigation its own glyphs, but only in the Modern-like shell.
+        """Give the navigation its own glyphs in the themes that ask for them.
 
-        The other themes keep the platform look they were designed around, so
-        the icon set is scoped to the theme that asked for it.  The selected
-        tab is painted in the accent so the eye lands on it; the rest stay in
-        the neutral that reads on every surface step.
+        Modern-like and Dark10's draw a monochrome glyph set; the other themes
+        keep the platform look they were designed around.  The selected tab is
+        painted in the theme's accent so the eye lands on it; the rest stay in
+        the muted ink that reads on every surface step.
         """
-        modern = normalize_theme(self.account.theme) == "Modern-like"
+        theme = normalize_theme(self.account.theme)
+        modern = theme == "Modern-like"
+        dark10 = theme == "Dark10's"
         current = self.tabs.currentIndex()
         for widget, key in self._tab_pairs():
             index = self.tabs.indexOf(widget)
             if index < 0:
                 continue
-            if not modern:
+            if not modern and not dark10:
                 self.tabs.setTabIcon(index, QIcon())
                 continue
             glyph = finet_icons.TAB_ICON_BY_KEY.get(key, "network")
-            color = finet_icons.ACCENT if index == current else finet_icons.NEUTRAL
+            if dark10:
+                color = "#6BC260" if index == current else "#9E9E9E"
+            else:
+                color = finet_icons.ACCENT if index == current else finet_icons.NEUTRAL
             self.tabs.setTabIcon(index, finet_icons.icon(glyph, color, 18))
 
     def _open_connections_tab(self) -> None:

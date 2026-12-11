@@ -210,10 +210,15 @@ def test_glyph_buttons_keep_their_words() -> None:
 
 def test_composer_follows_the_theme() -> None:
     print(chr(10) + "-- composer: glass only in Modern-like, the theme's own field elsewhere --")
+    from PyQt6.QtCore import Qt
     from PyQt6.QtWidgets import QApplication, QLineEdit
 
     from finet.ui import themes
-    from finet.ui.composer import COMPOSER_FLAT_QSS, Composer
+    from finet.ui.composer import (
+        COMPOSER_CLASSIC_LIGHT_QSS,
+        COMPOSER_FLAT_QSS,
+        Composer,
+    )
 
     app = QApplication.instance() or QApplication([])
     previous = themes.current_theme()
@@ -229,6 +234,15 @@ def test_composer_follows_the_theme() -> None:
               "a classic theme keeps its own field", popular.styleSheet()[:40])
         check(popular.styleSheet() == COMPOSER_FLAT_QSS,
               "the classic sheet is the flat one")
+        themes.apply_theme(app, "Dark10's")
+        popular.sync_theme()
+        check(popular.styleSheet() == COMPOSER_CLASSIC_LIGHT_QSS,
+              "Dark10's uses the light classic sheet", popular.styleSheet()[:40])
+        check(
+            popular.action("photo").toolButtonStyle()
+            == Qt.ToolButtonStyle.ToolButtonTextOnly,
+            "and keeps the word buttons on the paper canvas",
+        )
         themes.apply_theme(app, "Modern-like")
         popular.sync_theme()
         check("background: rgba(255, 255, 255, 0.040)" in popular.styleSheet(),

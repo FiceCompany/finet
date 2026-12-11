@@ -137,12 +137,24 @@ def test_account_persistence() -> None:
 
 def test_themes() -> None:
     print("\n-- themes --")
-    check("the UI offers exactly the six documented themes",
+    check("the UI offers exactly the seven documented themes",
           tuple(CONFIG_THEMES) == THEME_NAMES, str(CONFIG_THEMES))
     check("Brutalist was renamed", normalize_theme("Brutalist") == "Toxic Green")
     check("Classic was renamed", normalize_theme("Classic") == "GrayClassic")
     check("old Darkness accounts still work", normalize_theme("Dark") == "Darkness")
     check("the modern alias resolves", normalize_theme("Modern") == "Modern-like")
+    check("Dark10's short aliases resolve",
+          normalize_theme("Dark10") == "Dark10's"
+          and normalize_theme("Dark10s") == "Dark10's")
+    dark10 = THEMES["Dark10's"]
+    check("Dark10's has the split palette",
+          "#232220" in dark10 and "#F5F5F5" in dark10 and "#6BC260" in dark10)
+    check("Dark10's keeps square 3-4 px corners",
+          "border-radius: 4px" in dark10 and "border-radius: 10px" not in dark10)
+    from finet.ui.themes import is_dark10_theme
+
+    check("Dark10's is a split theme, not a dark one",
+          is_dark10_theme("Dark10's") and not is_dark10_theme("Modern-like"))
     check("unknown names fall back safely", normalize_theme("Nope") == DEFAULT_THEME)
     modern = THEMES["Modern-like"]
     check("Modern-like has a real stylesheet", len(modern.strip()) > 200, str(len(modern)))

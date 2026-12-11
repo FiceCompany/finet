@@ -331,7 +331,7 @@ class ProfileDialog(QDialog):
 def system_html(text: str) -> str:
     safe_text = html.escape(text or "")
     return (
-        f'<div style="background:rgba(128,128,128,0.25); color:#999; '
+        f'<div style="background:rgba(128,128,128,0.25); color:#808080; '
         f'padding:4px 8px; border-radius:4px; margin:2px 0;">{safe_text}</div>'
     )
 

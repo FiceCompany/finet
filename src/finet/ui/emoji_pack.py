@@ -41,6 +41,7 @@ from PyQt6.QtWidgets import (
 )
 
 from finet.storage.db import account_storage_dir
+from finet.ui import themes
 
 PACKS_DIRNAME = "emoji_packs"
 MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
@@ -322,12 +323,22 @@ class EmojiPicker(QFrame):
     def __init__(self, pack: Optional[EmojiPack] = None, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent, Qt.WindowType.Popup)
         self.setObjectName("emojiPicker")
-        self.setStyleSheet(
-            "QFrame#emojiPicker { background: #1b1e24; border: 1px solid #3a3f4a;"
-            " border-radius: 8px; }"
-            "QToolButton { border: none; border-radius: 5px; background: transparent; }"
-            "QToolButton:hover { background: rgba(255,255,255,0.10); }"
-        )
+        if themes.is_dark_theme():
+            sheet = (
+                "QFrame#emojiPicker { background: #1b1e24; border: 1px solid #3a3f4a;"
+                " border-radius: 8px; }"
+                "QToolButton { border: none; border-radius: 5px; background: transparent; }"
+                "QToolButton:hover { background: rgba(255,255,255,0.10); }"
+            )
+        else:
+            # Paper-canvas themes: a light popup with a hairline and flat hover.
+            sheet = (
+                "QFrame#emojiPicker { background: #FFFFFF; border: 1px solid #CCCCCC;"
+                " border-radius: 4px; }"
+                "QToolButton { border: none; border-radius: 3px; background: transparent; }"
+                "QToolButton:hover { background: #F5F5F5; }"
+            )
+        self.setStyleSheet(sheet)
         outer = QVBoxLayout(self)
         outer.setContentsMargins(6, 6, 6, 6)
         scroll = QScrollArea(self)

@@ -125,7 +125,7 @@ def quote_html(reply: dict) -> str:
     if not isinstance(reply, dict) or not reply.get("id"):
         return ""
     return (
-        f'<span style="color:#8fa1b3">&#8618; {html.escape(str(reply.get("name") or T("member_unknown")))}: '
+        f'<span style="color:#808080">&#8618; {html.escape(str(reply.get("name") or T("member_unknown")))}: '
         f'{html.escape(str(reply.get("text") or ""))}</span><br>'
     )
 
@@ -726,7 +726,7 @@ class T2TView(QWidget):
         self.crypto_status = QLabel(T("e2ee_waiting"))
         self.call_status = QLabel(T("call_idle"))
         self.delivery_status = QLabel("")
-        self.delivery_status.setStyleSheet("color:#8fa1b3;")
+        self.delivery_status.setStyleSheet("color:#808080;")
         self._delivery_recipe: tuple[str, dict] | None = None
         self.pin_banner = QFrame()
         self.pin_banner.setStyleSheet(
@@ -2149,7 +2149,7 @@ class T2TView(QWidget):
             # ``body`` is relayed from the wire and replayed from history, so it must never be injected into the document...
             self.chat.append(
                 anchor
-                + f'<div style="background:rgba(128,128,128,0.25);color:#999;padding:4px;">'
+                + f'<div style="background:rgba(128,128,128,0.25);color:#808080;padding:4px;">'
                 f"{html.escape(body)}</div>"
             )
             return
@@ -2210,7 +2210,7 @@ class T2TView(QWidget):
         if not values:
             return ""
         drawn = " ".join(emoji_pack.render_for(self.account, emoji) for emoji in values)
-        return f" <span style='color:#8fa1b3;font-size:13px;'>{drawn}</span>"
+        return f" <span style='color:#808080;font-size:13px;'>{drawn}</span>"
 
     # -- convenient input: quoting, dropping, pasting ----------------------
     def _note_line(self, mid: str, name: str, text: str) -> None:
@@ -2430,7 +2430,7 @@ class T2TView(QWidget):
             return
         self.reply_label.setText(
             f"<b>{html.escape(T('t2t_replying_to'))}</b> "
-            f"<span style='color:#8fa1b3'>{html.escape(str(reply.get('name') or ''))}: "
+            f"<span style='color:#808080'>{html.escape(str(reply.get('name') or ''))}: "
             f"{html.escape(str(reply.get('text') or ''))}</span>"
         )
         self.reply_bar.setVisible(True)

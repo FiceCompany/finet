@@ -170,6 +170,52 @@ QToolButton#composerSend:disabled {
 
 COMPOSER_FLAT_QSS = COMPOSER_CLASSIC_QSS
 
+# Dark10's keeps the classic row of word buttons, but those sit on a paper
+# canvas instead of the dark field the other classics use: ink labels, a
+# hairline hover and a solid green send button.
+COMPOSER_CLASSIC_LIGHT_QSS = """
+QFrame#composer {
+    background: transparent;
+    border: none;
+}
+QToolButton#composerAction {
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 4px;
+    color: #1E1E1E;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 2px 8px;
+}
+QToolButton#composerAction:hover {
+    background: #F5F5F5;
+    border-color: #DCDCDC;
+}
+QToolButton#composerAction:pressed {
+    background: #E0E0E0;
+    border-color: #CCCCCC;
+}
+QToolButton#composerSend {
+    background: #6BC260;
+    border: none;
+    border-radius: 4px;
+    color: #FFFFFF;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 2px 12px;
+}
+QToolButton#composerSend:hover {
+    background: #59A84F;
+}
+QToolButton#composerSend:pressed {
+    background: #4C9443;
+}
+QToolButton#composerSend:disabled {
+    background: transparent;
+    color: #9E9E9E;
+}
+"""
+
 COMPOSER_QSS = f"""
 QFrame#composer {{
     background: {colors.surface};
@@ -457,7 +503,12 @@ class Composer(QFrame):
         have always had — see :meth:`_apply_mode`.
         """
         modern = themes.is_modern_theme()
-        sheet = COMPOSER_QSS if modern else COMPOSER_CLASSIC_QSS
+        if modern:
+            sheet = COMPOSER_QSS
+        elif themes.is_dark10_theme():
+            sheet = COMPOSER_CLASSIC_LIGHT_QSS
+        else:
+            sheet = COMPOSER_CLASSIC_QSS
         if sheet != self._sheet:
             self._sheet = sheet
             self.setStyleSheet(sheet)

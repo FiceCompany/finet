@@ -169,7 +169,7 @@ def test_main_hub_constructs() -> None:
             hub.settings.theme.itemText(i) for i in range(hub.settings.theme.count())
         ]
         check(
-            "the theme picker offers the six themes, not their legacy aliases",
+            "the theme picker offers the seven themes, not their legacy aliases",
             offered == list(_theme_names),
             str(offered),
         )
