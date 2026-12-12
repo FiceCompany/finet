@@ -23,7 +23,19 @@ NOTARY_PROFILE="${FINET_NOTARY_PROFILE:-}"
 NOTARY_APPLE_ID="${FINET_NOTARY_APPLE_ID:-}"
 NOTARY_TEAM_ID="${FINET_NOTARY_TEAM_ID:-}"
 NOTARY_PASSWORD="${FINET_NOTARY_PASSWORD:-}"
-if [ "$OS" = "Darwin" ] && [ -z "$MACOS_IDENTITY" ]; then
+REQUIRE_SIGNING="${FINET_REQUIRE_SIGNING:-0}"
+if [ "$OS" = "Darwin" ] && [ "$REQUIRE_SIGNING" = "1" ]; then
+  if [ -z "$MACOS_IDENTITY" ]; then
+    echo "ERROR: FINET_REQUIRE_SIGNING=1 but FINET_MACOS_IDENTITY is not set." >&2
+    echo "       Gatekeeper only accepts a Developer ID signature plus notarization." >&2
+    exit 1
+  fi
+  if [ -z "$NOTARY_PROFILE" ] && ! { [ -n "$NOTARY_APPLE_ID" ] && [ -n "$NOTARY_TEAM_ID" ] && [ -n "$NOTARY_PASSWORD" ]; }; then
+    echo "ERROR: FINET_REQUIRE_SIGNING=1 but notarization credentials are not set." >&2
+    echo "       Set FINET_NOTARY_PROFILE or FINET_NOTARY_APPLE_ID/TEAM_ID/PASSWORD." >&2
+    exit 1
+  fi
+elif [ "$OS" = "Darwin" ] && [ -z "$MACOS_IDENTITY" ]; then
   echo "WARNING: FINET_MACOS_IDENTITY is not set; the app will be ad-hoc signed and Gatekeeper will warn." >&2
   echo "         Set it to a 'Developer ID Application: ...' identity and provide notary credentials." >&2
 fi
@@ -183,6 +195,7 @@ if [ "$OS" = "Darwin" ]; then
       --macos-app-name="Fi.Net"
       --macos-signed-app-name=com.ficecompany.finet
       --macos-app-version=1.4.0
+      --macos-app-category-type=public.app-category.social-networking
       --macos-app-protected-resource="NSMicrophoneUsageDescription:Fi.Net records voice messages and calls."
       --macos-app-protected-resource="NSCameraUsageDescription:Fi.Net uses the camera for video calls."
     )
@@ -336,6 +349,15 @@ if [ "$OS" = "Darwin" ] && [ "$MODE" = "app" ] && [ -n "$MACOS_IDENTITY" ]; then
     xcrun stapler validate "$OUT/FiNet.app"
   else
     echo "WARNING: notarization credentials are not set; Gatekeeper will still warn on first launch." >&2
+  fi
+
+  echo "Checking the Gatekeeper assessment..."
+  if ! spctl --assess --type execute --verbose=4 "$OUT/FiNet.app"; then
+    if [ "$REQUIRE_SIGNING" = "1" ]; then
+      echo "ERROR: Gatekeeper still rejects the app after signing/notarization." >&2
+      exit 1
+    fi
+    echo "WARNING: Gatekeeper still rejects the app; check the Developer ID signature and notarization ticket." >&2
   fi
 fi
 

@@ -75,6 +75,15 @@ for %%a in (%*) do (
     if /I "%%a"=="--no-pause" set "NOPAUSE=1"
 )
 
+REM ---- 3b. Строгий режим подписи ----------------------------------------------
+REM build.bat не применяет Authenticode; для релиза с проверкой подписи нужен
+REM build_wss.bat.  Флаг FINET_REQUIRE_SIGNING=1 не должен молча пропускаться.
+if /I "%FINET_REQUIRE_SIGNING%"=="1" (
+    echo [ОШИБКА] build.bat не подписывает exe Authenticode.
+    echo Для строгого релиза используйте build_wss.bat.
+    goto :fail
+)
+
 REM ---- 4. Найти site-packages для DLL PortAudio -------------------------------
 set "SP="
 "%PYTHON%" -c "import os,_sounddevice_data;print(os.path.dirname(os.path.dirname(_sounddevice_data.__file__)))" 2>nul > _finet_sp.txt
@@ -166,6 +175,21 @@ if exist "dist\main.dist" (
 set "BUILT_EXE=dist\FiNet.dist\FiNet.exe"
 if not exist "%BUILT_EXE%" (
     echo [ОШИБКА] Не найден %BUILT_EXE%
+    goto :fail
+)
+
+REM ---- 5b. Встроить манифест приложения ---------------------------------------
+REM DPI Per-Monitor V2, asInvoker, longPathAware и Common Controls v6.
+REM Это ресурс Windows, а не подпись: SmartScreen проверяет Authenticode.
+set "APP_MANIFEST=packaging\windows\FiNet.manifest"
+if not exist "%APP_MANIFEST%" (
+    echo [ОШИБКА] Не найден манифест приложения: %APP_MANIFEST%
+    goto :fail
+)
+echo Встраиваю манифест приложения...
+"%PYTHON%" tools\embed_windows_manifest.py "%BUILT_EXE%" "%APP_MANIFEST%"
+if errorlevel 1 (
+    echo [ОШИБКА] Не удалось встроить манифест приложения.
     goto :fail
 )
 

@@ -149,6 +149,21 @@ if not defined RENAME_OK (
     exit /b 1
 )
 
+REM -- Windows application manifest (DPI, UAC, long paths) --------------------
+REM Windows reads this resource at process start.  It is not a signature and
+REM does not affect SmartScreen; Authenticode below is what SmartScreen checks.
+set "APP_MANIFEST=packaging\windows\FiNet.manifest"
+if not exist "%APP_MANIFEST%" (
+    echo [ERROR] Windows application manifest not found: "%APP_MANIFEST%"
+    exit /b 1
+)
+echo Embedding the Windows application manifest...
+"%PYTHON%" tools\embed_windows_manifest.py "%SHIPPED_EXE%" "%APP_MANIFEST%"
+if errorlevel 1 (
+    echo [ERROR] Could not embed the Windows application manifest
+    exit /b 1
+)
+
 REM -- Authenticode signing (SmartScreen) ------------------------------------
 REM SmartScreen trusts a SHA-256 Authenticode signature with a trusted
 REM timestamp; an unsigned release always gets "Windows protected your PC".
@@ -204,6 +219,11 @@ if defined FINET_WINDOWS_PFX (
         exit /b 1
     )
 ) else (
+    if /I "%FINET_REQUIRE_SIGNING%"=="1" (
+        echo [ERROR] FINET_REQUIRE_SIGNING=1 but no Authenticode certificate is configured.
+        echo [ERROR] Set FINET_WINDOWS_PFX or FINET_WINDOWS_CERT_SHA1.
+        exit /b 1
+    )
     echo [WARN] No Authenticode certificate configured.
     echo [WARN] SmartScreen will warn until the release is signed with a trusted certificate.
 )
