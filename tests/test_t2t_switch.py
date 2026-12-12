@@ -106,6 +106,9 @@ class _FakeView:
     def _refresh_pin_button(self):
         pass
 
+    def _refresh_pin_banner(self, cid: str = "") -> None:
+        pass
+
     def _show_reply_bar(self):
         pass
 

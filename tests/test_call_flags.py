@@ -203,14 +203,15 @@ def test_call_dialog_controls() -> None:
     dialog.set_remote_flags(True, False)
     check(
         "the peer's microphone state is shown",
-        dialog.remote_state_label.text() == T("call_remote_mic_off"),
+        dialog.remote_state_label.text() == T("call_remote_mic_off", name="Bob"),
         dialog.remote_state_label.text(),
     )
     dialog.set_remote_flags(True, True)
     shown = dialog.remote_state_label.text()
     check(
         "the peer's deafen state is shown alongside it",
-        T("call_remote_sound_off") in shown and T("call_remote_mic_off") in shown,
+        T("call_remote_sound_off", name="Bob") in shown
+        and T("call_remote_mic_off", name="Bob") in shown,
         shown,
     )
     dialog.set_state("idle")
@@ -248,6 +249,7 @@ def test_pending_call_state_is_cleared() -> None:
             self._call_target_value = ""
             self._call_timeout = FakeTimer()
             self._ringback = FakeTimer()
+            self._call_stats_timer = FakeTimer()
             self.network = SimpleNamespace(_loop=None)
 
         def _set_call_ui(self, state: str, name: str | None = None) -> None:

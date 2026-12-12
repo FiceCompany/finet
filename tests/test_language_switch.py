@@ -473,7 +473,7 @@ def _assert_language(hub, windows, lang: str) -> None:
     call.set_remote_flags(True, False)
     ok(
         f"[{lang}] the remote mute line follows",
-        call.remote_state_label.text() == tr(lang, "call_remote_mic_off"),
+        call.remote_state_label.text() == tr(lang, "call_remote_mic_off", name="Alice"),
         call.remote_state_label.text(),
     )
 

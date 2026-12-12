@@ -1333,7 +1333,9 @@ class NotificationToast(QFrame):
     clicked = pyqtSignal()
 
     WIDTH = 380
-    HEIGHT = 92
+    HEIGHT = 38
+    MIN_WIDTH = 210
+    MAX_WIDTH = 430
 
     def __init__(self) -> None:
         super().__init__(
@@ -1351,60 +1353,44 @@ class NotificationToast(QFrame):
         self.setStyleSheet(
             """
             QFrame#NotificationToast {
-                background: rgba(18, 20, 24, 244);
-                border: 1px solid rgba(34, 211, 238, 110);
-                border-radius: 12px;
+                background: rgba(20, 22, 26, 238);
+                border: 1px solid rgba(255, 255, 255, 34);
+                border-radius: 10px;
             }
-            QLabel#toastTitle {
+            QLabel#toastText {
                 color: #e8eaed;
-                font-size: 13px;
-                font-weight: 600;
-                background: transparent;
-            }
-            QLabel#toastBody {
-                color: #aeb6c2;
                 font-size: 12px;
-                background: transparent;
-            }
-            QLabel#toastDot {
-                color: #22d3ee;
-                font-size: 15px;
-                font-weight: 700;
                 background: transparent;
             }
             """
         )
         row = QHBoxLayout(self)
-        row.setContentsMargins(14, 12, 16, 12)
-        row.setSpacing(10)
-        dot = QLabel("●")
-        dot.setObjectName("toastDot")
-        dot.setFixedWidth(12)
-        row.addWidget(dot, 0, Qt.AlignmentFlag.AlignTop)
-        text_col = QVBoxLayout()
-        text_col.setContentsMargins(0, 0, 0, 0)
-        text_col.setSpacing(4)
-        self.title_label = QLabel("")
-        self.title_label.setObjectName("toastTitle")
-        self.title_label.setTextFormat(Qt.TextFormat.PlainText)
-        self.body_label = QLabel("")
-        self.body_label.setObjectName("toastBody")
-        self.body_label.setTextFormat(Qt.TextFormat.PlainText)
-        self.body_label.setWordWrap(True)
-        text_col.addWidget(self.title_label)
-        text_col.addWidget(self.body_label, 1)
-        row.addLayout(text_col, 1)
+        row.setContentsMargins(14, 0, 14, 0)
+        row.setSpacing(0)
+        self.text_label = QLabel("")
+        self.text_label.setObjectName("toastText")
+        self.text_label.setTextFormat(Qt.TextFormat.PlainText)
+        row.addWidget(self.text_label, 1)
         self._hide_timer = QTimer(self)
         self._hide_timer.setSingleShot(True)
         self._hide_timer.timeout.connect(self.hide)
 
-    def show_notification(self, title: str, body: str, timeout_ms: int = 6000) -> None:
-        self.title_label.setText(str(title or "")[:140])
-        self.body_label.setText(str(body or "")[:260])
+    def show_notification(self, text: str, timeout_ms: int = 3000) -> None:
+        """Show one short line, then disappear without any ceremony."""
+        line = " ".join(str(text or "").split())
+        elided = self.fontMetrics().elidedText(
+            line, Qt.TextElideMode.ElideRight, self.MAX_WIDTH - 30
+        )
+        self.text_label.setText(elided)
+        width = min(
+            self.MAX_WIDTH,
+            max(self.MIN_WIDTH, self.fontMetrics().horizontalAdvance(elided) + 30),
+        )
+        self.setFixedSize(width, self.HEIGHT)
         self._place()
         self.show()
         self.raise_()
-        self._hide_timer.start(max(1500, int(timeout_ms)))
+        self._hide_timer.start(max(1200, int(timeout_ms)))
 
     def _place(self) -> None:
         screen = QApplication.screenAt(QCursor.pos()) or QApplication.primaryScreen()
@@ -1906,7 +1892,9 @@ class MainHub(QWidget):
         if not notification_allowed(getattr(self, "account", None), source):
             return
         src = str(source or "t2t").strip().lower()
-        MainHub._show_toast(self, who, text, src)
+        key = "notify_from_call" if src == "calls" else "notify_from_message"
+        line = T(key, who=str(who or T("member_unknown")))
+        MainHub._show_toast(self, line, src)
         if src in ("servers", "fields", "local"):
             try:
                 name = str(getattr(self.account, "notify_sound", "") or "")
@@ -1925,16 +1913,16 @@ class MainHub(QWidget):
             if hasattr(tray, "supportsMessages") and not tray.supportsMessages():
                 return
             tray.showMessage(
-                f"Fi.Net — {str(who or '')}"[:120],
+                line[:120],
                 str(text or "")[:200],
                 QSystemTrayIcon.MessageIcon.Information,
-                4000,
+                2500,
             )
         except Exception:
             logger.debug("tray notification failed", exc_info=True)
 
-    def _show_toast(self, who: str, text: str, source: str) -> None:
-        """Show or refresh the in-app notification card."""
+    def _show_toast(self, line: str, source: str) -> None:
+        """Show or refresh the one-line in-app notification card."""
         try:
             toast = getattr(self, "_toast", None)
             if toast is None:
@@ -1942,7 +1930,7 @@ class MainHub(QWidget):
                 toast.clicked.connect(lambda: MainHub._open_toast_source(self))
                 self._toast = toast
             self._toast_source = source
-            toast.show_notification(f"Fi.Net — {who or ''}", text or "")
+            toast.show_notification(line)
         except Exception:
             logger.debug("in-app notification failed", exc_info=True)
 

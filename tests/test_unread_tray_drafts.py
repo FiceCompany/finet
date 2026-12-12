@@ -356,6 +356,7 @@ def test_tray_balloon() -> None:
     import types
 
     from finet.ui.hub import MainHub
+    from finet.ui.i18n import T
 
     shown: list = []
 
@@ -373,14 +374,21 @@ def test_tray_balloon() -> None:
         ),
     )
     MainHub._notify_tray(hub, "Alice", "are you there")
-    check("the balloon names the sender and the line",
-          shown and shown[0][0].endswith("Alice") and shown[0][1] == "are you there",
+    check("the balloon uses the one-line Fi.Net format",
+          shown
+          and shown[0][0] == T("notify_from_message", who="Alice")
+          and shown[0][1] == "are you there"
+          and shown[0][3] <= 3000,
           str(shown))
     check("a balloon never raises the window", raised == [], str(raised))
     toast = getattr(hub, "_toast", None)
-    check("the in-app card carries the same line",
-          toast is not None and toast.body_label.text() == "are you there",
-          toast.body_label.text() if toast is not None else "no card")
+    check("the in-app card is the same one-line notice",
+          toast is not None
+          and toast.text_label.text() == T("notify_from_message", who="Alice"),
+          toast.text_label.text() if toast is not None else "no card")
+    check("the card disappears quickly",
+          toast is not None and 0 < toast._hide_timer.interval() <= 3000,
+          str(toast._hide_timer.interval()) if toast is not None else "no card")
 
     shown.clear()
     hub._tray = None
@@ -388,8 +396,8 @@ def test_tray_balloon() -> None:
     check("a platform without a tray drops the notice instead of raising",
           shown == [], str(shown))
     check("the in-app card still shows without a tray",
-          toast is not None and toast.body_label.text() == "no tray here",
-          toast.body_label.text() if toast is not None else "no card")
+          toast is not None and "Alice" in toast.text_label.text(),
+          toast.text_label.text() if toast is not None else "no card")
 
     class _Boom:
         def showMessage(self, *_a):

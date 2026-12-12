@@ -368,10 +368,11 @@ class CallDialog(QDialog):
     def set_remote_flags(self, muted: bool, deafened: bool) -> None:
         self._remote_flags = (bool(muted), bool(deafened))
         parts: list[str] = []
+        who = self._peer_display()
         if deafened:
-            parts.append(T("call_remote_sound_off"))
+            parts.append(T("call_remote_sound_off", name=who))
         if muted or deafened:
-            parts.append(T("call_remote_mic_off"))
+            parts.append(T("call_remote_mic_off", name=who))
         text = " · ".join(parts)
         self.remote_state_label.setText(text)
         self.remote_state_label.setVisible(bool(text))
@@ -723,7 +724,7 @@ class T2TView(QWidget):
         self.chat_title = QLabel(T("no_chat"))
         self.chat_title.setTextFormat(Qt.TextFormat.RichText)
         self.chat_title.linkActivated.connect(self._open_profile_link)
-        self.crypto_status = QLabel(T("e2ee_waiting"))
+        self.crypto_status = QLabel(T("e2ee_select"))
         self.call_status = QLabel(T("call_idle"))
         self.delivery_status = QLabel("")
         self.delivery_status.setStyleSheet("color:#808080;")
@@ -1194,7 +1195,9 @@ class T2TView(QWidget):
             self.crypto_status.setText(T("e2ee_encrypted"))
             self.crypto_status.setStyleSheet("color:#00c853")
         elif self.current_target:
-            self.crypto_status.setText(T("e2ee_waiting"))
+            self.crypto_status.setText(
+                T("e2ee_waiting", name=self._contact_name(self.current_contact_id))
+            )
             self.crypto_status.setStyleSheet("color:#ffab00")
         else:
             self.crypto_status.setText(T("e2ee_select"))
@@ -1768,7 +1771,7 @@ class T2TView(QWidget):
         if cid in self._offline_notified:
             return
         self._offline_notified.add(cid)
-        notice = system_html(T("t2t_offline_notice"))
+        notice = system_html(T("t2t_offline_notice", name=self._contact_name(cid)))
         self.chat.append(notice)
         if cid in self._detached_chats:
             self._detached_chats[cid].append_html(notice)
@@ -2139,10 +2142,15 @@ class T2TView(QWidget):
         body = T(raw_body) if kind == "system" else raw_body
         meta = m.get("meta") if isinstance(m.get("meta"), dict) else {}
         quote = quote_html(self.svc.clean_reply(meta.get("reply_to")))
+        sender_name = (
+            str(self.account.name or T("label_you"))
+            if direction == "out"
+            else self._contact_name(self.current_contact_id)
+        )
         if mid and kind != "system":
             self._note_line(
                 mid,
-                T("label_you") if direction == "out" else self._contact_name(self.current_contact_id),
+                sender_name,
                 body or str(meta.get("name") or ""),
             )
         if kind == "system":
@@ -2153,7 +2161,7 @@ class T2TView(QWidget):
                 f"{html.escape(body)}</div>"
             )
             return
-        who = T("label_you") if direction == "out" else T("label_peer")
+        who = html.escape(sender_name)
         reactions = self._reaction_html(meta)
         if kind == "text":
             status_mark = ""
@@ -2166,28 +2174,26 @@ class T2TView(QWidget):
                 f"{emoji_pack.render_for(self.account, body)}{status_mark}{reactions}"
             )
         elif kind in ("photo", "video", "file"):
-            own = direction == "out"
-            label = T(f'{"your" if own else "peer"}_{kind}')
             name = html.escape(str(meta.get("name") or T("attach_kind_file")))
             local = str(meta.get("local_path") or "")
             url = QUrl.fromLocalFile(local).toString() if local else ""
             safe_url = html.escape(url, quote=True) if url else ""
-            if own and local:
+            if direction == "out" and local:
                 try:
                     self._sent_file_paths.add(Path(local).resolve())
                 except (OSError, ValueError):
                     pass
             if kind == "photo" and safe_url:
                 self.chat.append(
-                    f"{anchor}{quote}<b>{label}</b><br><img src='{safe_url}' width='400'>"
+                    f"{anchor}{quote}<b>{who}:</b><br><img src='{safe_url}' width='400'>"
                     f"<br><i>{name}</i>{reactions}"
                 )
             elif safe_url:
                 self.chat.append(
-                    f"{anchor}{quote}<b>{label}</b> <a href='{safe_url}'>{name}</a>{reactions}"
+                    f"{anchor}{quote}<b>{who}:</b> <a href='{safe_url}'>{name}</a>{reactions}"
                 )
             else:
-                self.chat.append(f"{anchor}{quote}<b>{label}</b> {name}{reactions}")
+                self.chat.append(f"{anchor}{quote}<b>{who}:</b> {name}{reactions}")
         else:
             self.chat.append(
                 f"{anchor}{quote}<b>{who}:</b> [{html.escape(kind)}] "
@@ -2348,7 +2354,7 @@ class T2TView(QWidget):
         payload = pkt["payload"]
         line_html = (
             f'<a name="{html.escape(str(payload.get("id") or ""), quote=True)}"></a>'
-            f"<b>You:</b> {emoji_pack.render_for(self.account, text)}"
+            f"<b>{html.escape(str(self.account.name or T('label_you')))}:</b> {emoji_pack.render_for(self.account, text)}"
         )
         if cid == self.current_contact_id:
             self.chat.append(line_html)
@@ -2472,7 +2478,14 @@ class T2TView(QWidget):
             q = self._pending_files.setdefault((mode, target), [])
             if len(q) < 4:
                 q.append((src, bool(is_photo), bool(is_video)))
-            QMessageBox.information(self, T("msg_err"), T("t2t_file_waiting_key"))
+            QMessageBox.information(
+                self,
+                T("msg_err"),
+                T(
+                    "t2t_file_waiting_key",
+                    name=self._contact_name(self.current_contact_id),
+                ),
+            )
             return
         self._dispatch_file(
             mode, target, src, size, bool(is_photo), bool(is_video),
@@ -2511,17 +2524,18 @@ class T2TView(QWidget):
         url = html.escape(url_str, quote=True)
         name = html.escape(src.name)
         anchor = f'<a name="{html.escape(str(file_id or ""), quote=True)}"></a>' if file_id else ""
+        who = html.escape(str(self.account.name or T("label_you")))
         if is_photo:
-            line = f"{anchor}<b>{T('your_photo')}</b><br><img src='{url}' width='400'><br><i>{name}</i>"
+            line = f"{anchor}<b>{who}:</b><br><img src='{url}' width='400'><br><i>{name}</i>"
         elif is_video:
-            line = f"{anchor}<b>{T('your_video')}</b> <a href='{url}'>{name}</a>"
+            line = f"{anchor}<b>{who}:</b> <a href='{url}'>{name}</a>"
         elif is_audio:
             lbl = html.escape(audio_title or src.name)
             dur_s = f" ({format_time(int(duration * 1000))})" if duration and duration > 0 else ""
             prefix = T("t2t_voice_title") if is_voice else T("t2t_audio_label")
             line = f"{anchor}<b>{prefix}:</b> <a href='{url}'>{lbl}</a>{dur_s}"
         else:
-            line = f"{anchor}<b>{T('your_file')}</b> <a href='{url}'>{name}</a>"
+            line = f"{anchor}<b>{who}:</b> <a href='{url}'>{name}</a>"
         cid = self.svc.contact_id(
             mode,
             target if mode != "locals" else "",
@@ -2534,7 +2548,7 @@ class T2TView(QWidget):
         self._persist_contact(cid)
         if file_id:
             self._mark_rendered(cid, file_id)
-            self._note_line(file_id, "You", audio_title or src.name)
+            self._note_line(file_id, str(self.account.name or T("label_you")), audio_title or src.name)
         kind_name = "photo" if is_photo else ("video" if is_video else ("audio" if is_audio else "file"))
         if self.network._loop and cid and file_id:
             self.network.submit(
@@ -2697,17 +2711,19 @@ class T2TView(QWidget):
                 )
             self.input.clear()
             self._mark_rendered(cid, msg_id)
-            self._note_line(msg_id, "You", text)
+            self._note_line(msg_id, str(self.account.name or T("label_you")), text)
             silent_hint = f" <span style='color:#94a3b8'>{html.escape(T('t2t_silent_tag'))}</span>" if silent else ""
             self.chat.append(
                 f'<a name="{html.escape(str(msg_id), quote=True)}"></a>'
                 + quote_html(reply)
-                + f"<b>You:</b> {emoji_pack.render_for(self.account, text)}{silent_hint} "
+                + f"<b>{html.escape(str(self.account.name or T('label_you')))}:</b> {emoji_pack.render_for(self.account, text)}{silent_hint} "
                 f"<span style='color:#ffab00' title='{html.escape(T('t2t_queued'))}'>⏳</span>"
             )
             if first:
                 if self._peer_is_online(mode, target):
-                    self.chat.append(system_html(T("t2t_waiting_key")))
+                    self.chat.append(system_html(
+                        T("t2t_waiting_key", name=self._contact_name(cid))
+                    ))
                 else:
                     self._note_offline_once(cid, mode, target)
             self.svc.request_key(mode, target)
@@ -2724,12 +2740,12 @@ class T2TView(QWidget):
         payload = pkt["payload"]
         self._persist_contact(cid)
         self._mark_rendered(cid, payload.get("id"))
-        self._note_line(str(payload.get("id") or ""), "You", text)
+        self._note_line(str(payload.get("id") or ""), str(self.account.name or T("label_you")), text)
         silent_hint = f" <span style='color:#94a3b8'>{html.escape(T('t2t_silent_tag'))}</span>" if silent else ""
         out_html = (
             f'<a name="{html.escape(str(payload.get("id") or ""), quote=True)}"></a>'
             + quote_html(reply)
-            + f"<b>You:</b> {emoji_pack.render_for(self.account, text)}{silent_hint}"
+            + f"<b>{html.escape(str(self.account.name or T('label_you')))}:</b> {emoji_pack.render_for(self.account, text)}{silent_hint}"
         )
         self.chat.append(out_html)
         if cid in self._detached_chats:
@@ -3199,17 +3215,18 @@ class T2TView(QWidget):
                 if duration <= 0 and path:
                     duration = probe_audio_duration(path)
                 self._audio_meta[raw_url] = (audio_title or raw_name, duration)
+            sender_name = html.escape(str(sender.get("name") or T("member_unknown")))
             if is_photo and url:
-                line = f"{anchor}<b>{T('peer_photo')}</b><br><img src='{url}' width='400'><br><i>{name}</i>"
+                line = f"{anchor}<b>{sender_name}:</b><br><img src='{url}' width='400'><br><i>{name}</i>"
             elif is_video and url:
-                line = f"{anchor}<b>{T('peer_video')}</b> <a href='{url}'>{name}</a>"
+                line = f"{anchor}<b>{sender_name}:</b> <a href='{url}'>{name}</a>"
             elif is_audio and url:
                 lbl = html.escape(audio_title or raw_name)
                 dur_s = f" ({format_time(int(duration * 1000))})" if duration and duration > 0 else ""
                 prefix = T("t2t_voice_title") if is_voice else T("t2t_audio_label")
                 line = f"{anchor}<b>{prefix}:</b> <a href='{url}'>{lbl}</a>{dur_s}"
             elif url:
-                line = f"{anchor}<b>{T('peer_file')}</b> <a href='{url}'>{name}</a>"
+                line = f"{anchor}<b>{sender_name}:</b> <a href='{url}'>{name}</a>"
             else:
                 line = ""
             live = bool(cid) and cid == self.current_contact_id
@@ -3304,8 +3321,10 @@ class T2TView(QWidget):
                 mode, sender.get("nid", ""), sender.get("linklocal", "")
             )
             if cid and cid == self.current_contact_id:
+                name = str(sender.get("name") or self._contact_name(cid))
                 self._set_delivery(
-                    "t2t_receipt_read" if state == "read" else "t2t_receipt_delivered"
+                    "t2t_receipt_read" if state == "read" else "t2t_receipt_delivered",
+                    name=name,
                 )
         elif kind == "presence":
             sender = handled.get("sender") or {}

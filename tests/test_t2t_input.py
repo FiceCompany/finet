@@ -39,6 +39,7 @@ from finet.core.config import TEMP_DIR  # noqa: E402
 from finet.network.protocols import t2t as t2t_proto  # noqa: E402
 from finet.services.t2t_service import T2TService  # noqa: E402
 from finet.storage.db import Database  # noqa: E402
+from finet.ui.i18n import T  # noqa: E402
 from finet.ui.t2t import ChatInput, save_clipboard_image  # noqa: E402
 
 checks: list[tuple[str, bool]] = []
@@ -161,6 +162,19 @@ def test_quote_round_trip() -> None:
     check("the quote on the peer side is bounded text, not markup",
           "<b>" not in bob.chat.toHtml().split("первая реплика")[-1][:200],
           bob.chat.toHtml()[-200:])
+
+    alice_text = alice.chat.toPlainText()
+    bob_text = bob.chat.toPlainText()
+    check("an incoming line is signed with the contact's name",
+          "INPUTB:" in alice_text and T("label_peer") not in alice_text,
+          alice_text[-200:])
+    check("an outgoing line is signed with our account name",
+          "INPUTA:" in alice_text and T("label_you") not in alice_text,
+          alice_text[-200:])
+    check("the peer sees both real names, not generic labels",
+          "INPUTA:" in bob_text and "INPUTB:" in bob_text
+          and T("label_you") not in bob_text and T("label_peer") not in bob_text,
+          bob_text[-200:])
 
     alice._start_reply(mid)
     alice.current_contact_id = alice.svc.contact_id("enet", "NIDOTHER")
