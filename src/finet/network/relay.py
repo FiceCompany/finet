@@ -140,8 +140,17 @@ class RelayPeer:
         self.relay_nid = relay_nid
         self.alive = True
         self.from_roster = False
+        # Set once a signed room join proved the nID↔signing-key binding.  A
+        # relay-supplied ``from_profile`` must not be able to rewrite that
+        # identity afterwards.
+        self.identity_verified = False
         self.outbound = False
         self.encrypted = False
+        # A relayed link has no transport keys of its own.  Room traffic that
+        # uses it is sealed with the room key instead; ``relayed`` lets the
+        # server-packet gate tell that case apart from a plaintext direct link,
+        # which must stay refused.
+        self.relayed = True
         self.listen_port = 0
         self.reader = None
         self.writer = _RelayWriter()
@@ -348,14 +357,43 @@ class RelayService:
         if from_nid and proven and from_nid != proven:
             logger.warning("Dropped a relayed packet with a forged sender nID")
             return
+        from_peer = str(payload.get("from_peer") or "")
+        # ``from`` is the hop that actually sent the packet; ``source`` is the
+        # node that started the route.  Keeping them apart lets a two-hop
+        # forward authenticate each link while the receiver still sees the
+        # original sender.
+        source_nid = str(payload.get("source") or from_nid)
+        # The first relay can verify the peer id against the link it arrived
+        # on.  Later hops carry the original id so a two-hop route does not
+        # rename the sender to the intermediate relay.
+        if (
+            hops <= 1
+            and from_peer
+            and getattr(conn, "peer_id", "")
+            and from_peer != getattr(conn, "peer_id", "")
+        ):
+            logger.warning("Dropped a relayed packet with a forged sender peer id")
+            return
+        from_profile = payload.get("from_profile")
+        if not isinstance(from_profile, dict):
+            from_profile = None
         if hops > MAX_RELAY_HOPS:
             self.failed += 1
             logger.debug("Dropping relayed packet after %d hops", hops)
             return
-        if from_nid and from_nid != self._node.account.nid:
-            self.routes[from_nid] = conn
+        for routed_nid in (source_nid, from_nid):
+            if routed_nid and routed_nid != self._node.account.nid:
+                self.routes[routed_nid] = conn
         self.forwarded += 1
-        if await self.deliver(to_nid, from_nid, inner, conn, hops):
+        if await self.deliver(
+            to_nid,
+            source_nid,
+            inner,
+            conn,
+            hops,
+            from_peer=from_peer,
+            from_profile=from_profile,
+        ):
             self.delivered += 1
         else:
             self.failed += 1
@@ -367,16 +405,23 @@ class RelayService:
         inner: Dict[str, Any],
         via_conn: Any = None,
         hops: int = 0,
+        from_peer: str = "",
+        from_profile: Optional[Dict[str, Any]] = None,
     ) -> bool:
         """Hand ``inner`` to ``to_nid``, directly or through another relay."""
+        source_peer = str(from_peer or (getattr(via_conn, "peer_id", "") if via_conn else ""))
+        if isinstance(from_profile, dict):
+            source_profile = dict(from_profile)
+        else:
+            source_profile = dict(getattr(via_conn, "profile", None) or {}) if via_conn else {}
         envelope = {
             "action": "relay",
             "protocol": PROTOCOL_RELAY,
             "payload": {
                 "sub": "deliver",
                 "from": from_nid,
-                "from_peer": getattr(via_conn, "peer_id", "") if via_conn else "",
-                "from_profile": dict(getattr(via_conn, "profile", None) or {}) if via_conn else {},
+                "from_peer": source_peer,
+                "from_profile": source_profile,
                 "relay_nid": self._node.account.nid,
                 "hops": hops,
                 "packet": inner,
@@ -393,7 +438,15 @@ class RelayService:
         if await self._node.deliver_direct(to_nid, envelope):
             return True
         if hops < MAX_RELAY_HOPS:
-            return await self._node.send_via_relay(to_nid, inner, hops + 1, exclude=via_conn)
+            return await self._node.send_via_relay(
+                to_nid,
+                inner,
+                hops + 1,
+                exclude=via_conn,
+                from_nid=from_nid,
+                from_peer=source_peer,
+                from_profile=source_profile,
+            )
         return False
 
 

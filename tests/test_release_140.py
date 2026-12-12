@@ -121,7 +121,10 @@ def test_relay_two_hops() -> None:
         async def deliver_direct(self, _to_nid, _env) -> bool:
             return False
 
-        async def send_via_relay(self, to_nid, inner, hops=1, exclude=None) -> bool:
+        async def send_via_relay(
+            self, to_nid, inner, hops=1, exclude=None,
+            from_nid="", from_peer="", from_profile=None,
+        ) -> bool:
             self.forwarded.append((to_nid, hops, exclude, inner))
             return True
 

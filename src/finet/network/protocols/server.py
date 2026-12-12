@@ -146,8 +146,14 @@ def make_join_code(
     ipv6: str = "",
     ipv4: str = "",
     port: int = 0,
+    host_nid: str = "",
 ) -> str:
     raw = f"{server_id}|{host_peer}|{room_key}|{ipv6}|{ipv4}|{int(port or 0)}"
+    if host_nid:
+        # The trailing field is optional: older parsers stop after the port, so
+        # a 1.4 code still opens on a 1.3 client.  New clients use it to reach
+        # the host through a relay when no direct route exists.
+        raw += f"|{host_nid}"
     encoded = base64.urlsafe_b64encode(raw.encode()).decode().rstrip("=")
     return "FMS" + encoded
 
@@ -173,6 +179,19 @@ def parse_join_code(code: str) -> tuple[str, str, str, str, str, int]:
     except ValueError:
         port = 0
     return server_id, host_peer, room_key, ipv6, ipv4, port
+
+
+def parse_join_code_host_nid(code: str) -> str:
+    """The optional host nID appended by 1.4 invite codes, or ``""``."""
+    if code.startswith("FMS"):
+        code = code[3:]
+    pad = "=" * (-len(code) % 4)
+    try:
+        raw = base64.urlsafe_b64decode(code + pad).decode("utf-8", errors="ignore")
+    except Exception:
+        return ""
+    parts = raw.split("|")
+    return str(parts[6]) if len(parts) > 6 else ""
 
 
 def parse_join_code_old(code: str) -> tuple[str, str, str]:

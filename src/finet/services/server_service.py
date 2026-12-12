@@ -174,13 +174,16 @@ class ServerService:
         ipv6 = _get_ipv6()
         port = int(self.current_port() or DEFAULT_TCP_PORT)
         
-        join_code = srv_proto.make_join_code(sid, host_peer, room_key, ipv6, ipv4, port)
+        join_code = srv_proto.make_join_code(
+            sid, host_peer, room_key, ipv6, ipv4, port, host_nid=self.account.nid
+        )
         
         config = srv_proto.default_server_config()
         server = {
             "id": sid,
             "name": name,
             "host_peer": host_peer,
+            "host_nid": self.account.nid,
             "room_key": room_key,
             "join_code": join_code,
             "ipv4": ipv4,
@@ -222,6 +225,7 @@ class ServerService:
             "id": sid,
             "name": "",
             "host_peer": host_peer,
+            "host_nid": srv_proto.parse_join_code_host_nid(join_code),
             "room_key": room_key,
             "join_code": join_code,
             "ipv4": ipv4,
@@ -251,6 +255,7 @@ class ServerService:
             {
                 "server_id": sid,
                 "room_key": srv.get("room_key"),
+                "host_nid": srv.get("host_nid", ""),
                 "profile": self.account.public_profile(include_media=True),
                 "field": bool(srv.get("field")),
             },
@@ -277,6 +282,7 @@ class ServerService:
             "id": fid,
             "name": str(record.get("name") or fid),
             "host_peer": str(caretaker.get("peer_id") or ""),
+            "host_nid": str(caretaker.get("nid") or ""),
             "room_key": str(room_key or ""),
             "join_code": "",
             "ipv4": str(caretaker.get("host") or ""),
@@ -330,6 +336,7 @@ class ServerService:
             srv["is_host"] = True
             host_pid = self.account.peer_pub[:32] or self.account.nid[:32]
             srv["host_peer"] = host_pid
+            srv["host_nid"] = self.account.nid
             srv.setdefault("members", {})[host_pid] = {
                 "nid": self.account.nid,
                 "name": self.account.name,
@@ -348,6 +355,7 @@ class ServerService:
             if was_host:
                 self.submit({"op": "unhost_server", "server_id": field_id})
                 srv["is_host"] = False
+            srv["host_nid"] = str(role.get("caretaker_nid") or srv.get("host_nid") or "")
             old_peer = str(srv.get("host_peer") or "")
             if peer and (
                 peer != old_peer
@@ -400,6 +408,7 @@ class ServerService:
             {
                 "server_id": sid,
                 "room_key": srv.get("room_key"),
+                "host_nid": srv.get("host_nid", ""),
                 "field": bool(srv.get("field")),
                 "profile": self.account.public_profile(include_media=True),
             },
@@ -525,6 +534,7 @@ class ServerService:
         host_peer = str(row.get("host_peer") or "")
         field = row.get("field") if isinstance(row.get("field"), dict) else {}
         ipv6 = ipv4 = ""
+        host_nid = str(row.get("host_nid") or "")
         if field:
             ipv4 = str(field.get("host") or "")
             port = int(field.get("port") or 0)
@@ -536,12 +546,14 @@ class ServerService:
                 )
                 host_peer = host_peer or str(code_host or "")
                 room_key = room_key or str(code_key or "")
+                host_nid = host_nid or srv_proto.parse_join_code_host_nid(join_code)
             except Exception:
                 pass
         server = {
             "id": sid,
             "name": row.get("name") or "",
             "host_peer": host_peer,
+            "host_nid": host_nid,
             "room_key": room_key,
             "join_code": join_code,
             "ipv4": ipv4,

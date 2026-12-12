@@ -377,14 +377,25 @@ def test_host_passes_chunks_through() -> None:
     data = bytes((i * 7) % 256 for i in range(SERVER_CHUNK_BYTES * 2 + 123))
     _ingest_all(node, data, name="movie.mp4", is_video=True)
     try:
-        check(len(node.relayed) == 3, f"one relayed packet per chunk (got {len(node.relayed)})")
         actions = {pkt.get("action") for _sid, pkt, _ex in node.relayed}
-        check(actions == {"file_chunk"}, f"relayed as file_chunk, never as one big msg ({actions})")
-        payloads = [pkt["payload"] for _sid, pkt, _ex in node.relayed]
+        check(actions == {"file_chunk", "file_uploading"},
+              f"relayed as file_chunk plus upload progress, never as one big msg ({actions})")
+        chunks = [item for item in node.relayed if item[1].get("action") == "file_chunk"]
+        controls = [item for item in node.relayed if item[1].get("action") == "file_uploading"]
+        check(len(chunks) == 3, f"one relayed packet per chunk (got {len(chunks)})")
+        check(len(controls) == 2, f"a start and a done progress packet (got {len(controls)})")
+        check([bool((p.get("payload") or {}).get("done")) for _sid, p, _ex in controls] == [False, True],
+              "the progress packets bracket the transfer")
+        check(all("data_b64" not in p["payload"] for _sid, p, _ex in controls),
+              "the progress packets never carry file bytes")
+        payloads = [pkt["payload"] for _sid, pkt, _ex in chunks]
         check(all(p.get("relay") is True for p in payloads), "every relayed chunk is marked as a relay")
         check(len({p["file_id"] for p in payloads}) == 1, "one relay id for the whole transfer")
         check(payloads[0]["file_id"] != "FID", "the relay id is the host's own, not the sender's")
-        check(all(ex == {"PID1"} for _sid, _pkt, ex in node.relayed),
+        check(all((p.get("payload") or {}).get("file_id") == payloads[0]["file_id"]
+                  for _sid, p, _ex in controls),
+              "the progress packets name the same relay id")
+        check(all(ex == {"PID1"} for _sid, _pkt, ex in chunks),
               "the uploader is not sent its own file back")
         check(all(p.get("chunk_size") == SERVER_CHUNK_BYTES for p in payloads),
               "the chunk size is declared to the receivers")
@@ -430,7 +441,8 @@ def test_hosts_own_upload_is_relayed() -> None:
         meta = dict(_META, name="own.bin", size=len(data))
         loop.run_until_complete(method("S", _make_payload("OWN", i, len(chunks), chunk, **meta)))
     loop.close()
-    check(len(node.relayed) == len(chunks), f"every chunk relayed ({len(node.relayed)})")
+    relayed_chunks = [item for item in node.relayed if item[1].get("action") == "file_chunk"]
+    check(len(relayed_chunks) == len(chunks), f"every chunk relayed ({len(relayed_chunks)})")
     check(all(ex == set() for _sid, _pkt, ex in node.relayed), "nobody is excluded")
     check(node.delivered == [], "the host's own message is not delivered to it twice")
     check(node.hosted_servers["S"]["history"] == [],
@@ -460,7 +472,8 @@ def test_transfer_does_not_trip_the_flood_limiter() -> None:
     try:
         check(conn._rate_tokens > 0, "accepted chunks refund the sender's budget")
         check(conn._rate_strikes == 0, "a sending peer is not accumulating strikes")
-        check(len(node.relayed) == 2, "the transfer still completed")
+        check(len([item for item in node.relayed if item[1].get("action") == "file_chunk"]) == 2,
+              "the transfer still completed")
     finally:
         _cleanup(node)
 
@@ -563,7 +576,9 @@ def test_member_reassembles_a_relayed_file_to_disk() -> None:
     ingest = types.MethodType(FinetNode._ingest_relayed_chunk, client)
     loop = asyncio.new_event_loop()
     # Out of order on purpose: chunks are written at their own offsets.
-    for _sid, pkt, _ex in reversed(host.relayed):
+    for _sid, pkt, _ex in reversed(
+        [item for item in host.relayed if item[1].get("action") == "file_chunk"]
+    ):
         loop.run_until_complete(ingest(_Conn("HOST"), "S", pkt["payload"]))
 
     try:

@@ -105,7 +105,11 @@ def submitted_ops() -> set[str]:
 
 
 def handled_ops(text: str) -> set[str]:
-    return set(re.findall(r'op == "([a-z_0-9]+)"', text))
+    handled = set(re.findall(r'op == "([a-z_0-9]+)"', text))
+    # ``elif op in ("a", "b")`` handles several commands on one branch.
+    for group in re.findall(r'op in \(([^)]*)\)', text):
+        handled |= set(re.findall(r'"([a-z_0-9]+)"', group))
+    return handled
 
 
 def connected_signals() -> set[str]:

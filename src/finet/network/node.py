@@ -391,6 +391,7 @@ class FinetNode:
         self._relay_attempts: Dict[str, float] = {}
         self._relay_failures = 0
         self._relay_peers: Dict[str, RelayPeer] = {}
+        self._peer_nids: Dict[str, str] = {}
         self._relay_hints: List[Tuple[str, int]] = []
         self._relay_hints_lock = threading.Lock()
         self._relay_hint_attempts: Dict[Tuple[str, int], float] = {}
@@ -1404,6 +1405,9 @@ class FinetNode:
         packet: Dict[str, Any],
         hops: int = 1,
         exclude: Optional[PeerConnection] = None,
+        from_nid: str = "",
+        from_peer: str = "",
+        from_profile: Optional[Dict[str, Any]] = None,
     ) -> bool:
         """Forward ``packet`` to ``to_nid`` through whichever relay can reach it.
 
@@ -1413,16 +1417,26 @@ class FinetNode:
         our own relay, then any connected peer willing to relay.  ``exclude``
         keeps a relay from handing a packet straight back where it came from,
         and ``hops`` bounds the chain.
+
+        ``from_nid``/``from_peer`` keep the original sender on a multi-hop
+        route: the immediate hop proves ``from`` on its own link, while the
+        receiver still learns who actually wrote the packet.
         """
         if not to_nid or to_nid == self.account.nid or hops > MAX_RELAY_HOPS:
             return False
+        source_nid = str(from_nid or self.account.nid)
         payload = {
             "sub": "forward",
             "to": to_nid,
             "from": self.account.nid,
+            "source": source_nid,
             "hops": hops,
             "packet": packet,
         }
+        if from_peer:
+            payload["from_peer"] = str(from_peer)
+        if isinstance(from_profile, dict) and from_profile:
+            payload["from_profile"] = dict(from_profile)
         targets: List[PeerConnection] = []
 
         def push(conn: Optional[PeerConnection]) -> None:
@@ -1469,6 +1483,7 @@ class FinetNode:
             )
             peer.from_roster = from_roster
             self._relay_peers[nid] = peer
+            self._peer_nids[peer.peer_id] = nid
             # A real socket to the same node wins over the virtual stand-in: roster and direct discovery race, and overwr...
             current = self.peers.get(peer.peer_id)
             if current is None or isinstance(current, RelayPeer) or not current.alive:
@@ -1486,7 +1501,10 @@ class FinetNode:
                         "profile": peer.profile,
                     }
                 )
-        elif payload.get("from_profile"):
+        elif payload.get("from_profile") and not peer.identity_verified:
+            # Before a signed join this is only a roster hint.  Afterwards the
+            # profile is the identity the join proved, and a relay must not be
+            # able to rewrite the nID or name on the link it carries.
             peer.profile.update(payload["from_profile"])
         if peer.alive and from_roster:
             peer.from_roster = True
@@ -1502,6 +1520,8 @@ class FinetNode:
         for nid, peer in list(self._relay_peers.items()):
             peer.close()
             self._relay_peers.pop(nid, None)
+            if self._peer_nids.get(peer.peer_id) == nid:
+                self._peer_nids.pop(peer.peer_id, None)
             # A real socket may share this peer id — the roster and discovery race — and it must survive the relay link g...
             if self.peers.get(peer.peer_id) is peer:
                 self.peers.pop(peer.peer_id, None)
@@ -4107,17 +4127,109 @@ class FinetNode:
             self.server_room_keys[sid] = key
         return key
 
-    def _seal_server_packet(self, server_id: str, pkt: Dict[str, Any]) -> Dict[str, Any]:
-        """Seal a content packet with the room key before it leaves the node.
+    @staticmethod
+    def _relay_join_canonical(server_id: str, payload: Dict[str, Any]) -> bytes:
+        """The bytes a relayed join signature covers.
+
+        A relay has no transport keys, so the room key proves *a member* wrote
+        the join but not *which* member.  The sealed profile carries its own
+        Ed25519 public key, and this signature is what stops one room member
+        from copying another member's profile and joining under their name.
+        """
+        profile = payload.get("profile")
+        meta = {
+            "server_id": str(server_id or ""),
+            "sender_nid": str(payload.get("sender_nid") or ""),
+            "join_pub": str(payload.get("join_pub") or ""),
+            "join_id": str(payload.get("join_id") or ""),
+            "join_ts": float(payload.get("join_ts") or 0.0),
+            "profile": profile if isinstance(profile, dict) else {},
+        }
+        raw = json.dumps(meta, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        return b"finet.server.join.v1|" + raw.encode("utf-8")
+
+    def _sign_relay_join(
+        self, server_id: str, pkt: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        """Add an identity signature to a join that will cross a relay."""
+        payload = pkt.get("payload")
+        profile = payload.get("profile") if isinstance(payload, dict) else None
+        if not isinstance(payload, dict) or not isinstance(profile, dict):
+            return None
+        nid = str(profile.get("nid") or "")
+        if not nid or nid != self.account.nid:
+            return None
+        signed = dict(payload)
+        signed["sender_nid"] = nid
+        signed["join_pub"] = self._sign_public
+        signed["join_id"] = str(pkt.get("id") or "")
+        signed["join_ts"] = float(pkt.get("ts") or time.time())
+        signature = tcrypto.sign_bytes(
+            self._sign_private, self._relay_join_canonical(server_id, signed)
+        )
+        if not signature:
+            return None
+        signed["join_sig"] = signature
+        return {**pkt, "payload": signed}
+
+    def _verify_relay_join(self, pkt: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Return the sealed join profile when its identity signature is valid."""
+        payload = pkt.get("payload")
+        profile = payload.get("profile") if isinstance(payload, dict) else None
+        if not isinstance(payload, dict) or not isinstance(profile, dict):
+            return None
+        nid = str(profile.get("nid") or "")
+        join_pub = str(payload.get("join_pub") or "")
+        signature = str(payload.get("join_sig") or "")
+        if not nid or not join_pub or not signature:
+            return None
+        profile_pub = str(profile.get("sign_pub") or "")
+        if profile_pub and profile_pub != join_pub:
+            return None
+        if str(payload.get("sender_nid") or "") != nid:
+            return None
+        if str(payload.get("join_id") or "") != str(pkt.get("id") or ""):
+            return None
+        try:
+            stamp = float(payload.get("join_ts") or 0.0)
+        except (TypeError, ValueError):
+            return None
+        if abs(time.time() - stamp) > self.MEMBER_CLOCK_SKEW:
+            return None
+        if not tcrypto.verify_bytes(
+            self._relay_join_canonical(str(payload.get("server_id") or ""), payload),
+            signature,
+            join_pub,
+        ):
+            return None
+        pinned = self._nid_sign_pins.get(nid)
+        if pinned and pinned != join_pub:
+            return None
+        verified = dict(profile)
+        verified["sign_pub"] = join_pub
+        return verified
+
+    def _seal_server_packet(
+        self, server_id: str, pkt: Dict[str, Any], force: bool = False
+    ) -> Dict[str, Any]:
+        """Seal a room packet with the room key before it leaves the node.
 
         Routing fields stay outside the ciphertext so the host can relay a
         packet without being able to rewrite it; the room key never travels
-        through the DHT.  Packets without a known key (a legacy room restored
-        without one) are left alone rather than failing the send.
+        through the DHT.  Content actions are always sealed.  ``force`` seals
+        control actions too, which is what a relayed link needs: a relay has no
+        transport keys, so anything it is allowed to carry must be sealed with
+        the room key instead.  A direct encrypted link keeps the legacy
+        behaviour for those actions.  Packets without a known key (a legacy
+        room restored without one) are left alone rather than failing the send.
         """
         action = str(pkt.get("action") or "")
         payload = pkt.get("payload")
-        if action not in srv_proto.ROOM_ENCRYPTED_ACTIONS or not isinstance(payload, dict):
+        if action == "join_denied":
+            return pkt
+        if not force and action not in srv_proto.ROOM_ENCRYPTED_ACTIONS:
+            return pkt
+        if not isinstance(payload, dict):
             return pkt
         if payload.get("enc") == srv_proto.ROOM_ENVELOPE:
             return pkt
@@ -4170,7 +4282,8 @@ class FinetNode:
         server_id = payload.get("server_id")
         if not server_id:
             return False
-        if not conn.encrypted:
+        relayed = bool(getattr(conn, "relayed", False))
+        if not conn.encrypted and not relayed:
             if action == "join":
                 await conn.send({
                     "action": "join_denied",
@@ -4189,6 +4302,23 @@ class FinetNode:
                 return True
             pkt["payload"] = plain
             payload = plain
+        elif relayed and action != "join_denied":
+            # A relay sees only what it carries.  Content and control alike
+            # must be sealed with the room key, or the relay could read the
+            # join key, rewrite the roster or forge a channel edit.  The one
+            # exception is a plaintext refusal, which has to reach a joiner
+            # whose key was wrong (and carries no room secret).
+            if action == "join":
+                await conn.send({
+                    "action": "join_denied",
+                    "protocol": PROTOCOL_SERVER,
+                    "payload": {"server_id": server_id, "reason": "encryption required"},
+                })
+            logger.warning(
+                "Dropped unsealed server %s from relayed peer %s",
+                action, conn.peer_id,
+            )
+            return True
         if action == "file_chunk" and payload.get("relay"):
             await self._ingest_relayed_chunk(conn, server_id, payload)
             return True
@@ -4203,7 +4333,49 @@ class FinetNode:
                 return True
             profile = dict(conn.profile or {})
             join_profile = payload.get("profile")
-            if (
+            if relayed:
+                # The relay asserted who is on the other end; the sealed join
+                # asserts who wrote it.  Both must agree, and the sealed profile
+                # has to carry a valid signature by that member's own key.
+                verified = self._verify_relay_join(pkt)
+                if verified is None or str(verified.get("nid") or "") != str(conn.nid or ""):
+                    await conn.send(
+                        {
+                            "action": "join_denied",
+                            "protocol": PROTOCOL_SERVER,
+                            "payload": {
+                                "server_id": server_id,
+                                "reason": "identity required",
+                            },
+                        }
+                    )
+                    logger.warning(
+                        "Rejected a relayed join with no valid identity for %s", server_id
+                    )
+                    return True
+                profile = dict(verified)
+                if not self._pin_sign_key(
+                    str(conn.nid or profile.get("nid") or ""),
+                    str(profile.get("sign_pub") or ""),
+                ):
+                    await conn.send(
+                        {
+                            "action": "join_denied",
+                            "protocol": PROTOCOL_SERVER,
+                            "payload": {
+                                "server_id": server_id,
+                                "reason": "identity key changed",
+                            },
+                        }
+                    )
+                    logger.warning(
+                        "Rejected a relayed join whose signing key is not the pinned one for %s",
+                        server_id,
+                    )
+                    return True
+                conn.profile = dict(profile)
+                conn.identity_verified = True
+            elif (
                 isinstance(join_profile, dict)
                 and join_profile.get("nid")
                 and join_profile.get("nid") == profile.get("nid")
@@ -4233,23 +4405,27 @@ class FinetNode:
             already_member = conn.peer_id in self.server_members.get(server_id, set())
             self.server_members.setdefault(server_id, set()).add(conn.peer_id)
             self.server_member_profiles.setdefault(server_id, {})[conn.peer_id] = dict(profile)
+            join_ok = {
+                "action": "join_ok",
+                "protocol": PROTOCOL_SERVER,
+                "payload": {
+                    "server_id": server_id,
+                    "sender_nid": self.account.nid,
+                    "config": cfg,
+                    "name": srv.get("name"),
+                    "network": self.network_tokens(),
+                    "history": [
+                        srv_proto.strip_attachment_data(p)
+                        for p in srv.get("history", [])[-100:]
+                    ],
+                    "members": self._members_payload(server_id),
+                    "boards": srv.get("boards", {}),
+                },
+            }
             await conn.send(
-                {
-                    "action": "join_ok",
-                    "protocol": PROTOCOL_SERVER,
-                    "payload": {
-                        "server_id": server_id,
-                        "config": cfg,
-                        "name": srv.get("name"),
-                        "network": self.network_tokens(),
-                        "history": [
-                            srv_proto.strip_attachment_data(p)
-                            for p in srv.get("history", [])[-100:]
-                        ],
-                        "members": self._members_payload(server_id),
-                        "boards": srv.get("boards", {}),
-                    },
-                }
+                self._seal_server_packet(
+                    server_id, join_ok, force=getattr(conn, "relayed", False)
+                )
             )
             await self._broadcast_member_snapshot(server_id)
             try:
@@ -4355,6 +4531,7 @@ class FinetNode:
                             "field_sync_resp",
                             {"server_id": server_id, "messages": missing},
                         ),
+                        force=getattr(conn, "relayed", False),
                     )
                 )
                 return True
@@ -4471,6 +4648,7 @@ class FinetNode:
                             "field_sync_resp",
                             {"server_id": server_id, "messages": missing},
                         ),
+                        force=getattr(conn, "relayed", False),
                     )
                 )
                 return True
@@ -5018,8 +5196,8 @@ class FinetNode:
         exclude = exclude or set()
         original = pkt.get("payload") if isinstance(pkt.get("payload"), dict) else {}
         plain_pkt = pkt
-        pkt = self._seal_server_packet(server_id, pkt)
-        if pkt.get("action") == "voice" and server_id in self.hosted_servers:
+        sealed_pkt = self._seal_server_packet(server_id, pkt)
+        if sealed_pkt.get("action") == "voice" and server_id in self.hosted_servers:
             payload = original
             roster = self.hosted_servers[server_id].setdefault("voice_members", {})
             if payload.get("sub") == "state" and payload.get("nid"):
@@ -5033,9 +5211,18 @@ class FinetNode:
             if pid not in exclude and self.peers.get(pid)
         ]
         delivered: Set[str] = set()
+
+        def packet_for(peer: Any) -> Dict[str, Any]:
+            # A relay has no transport keys: seal even control actions for it.
+            # Direct encrypted links keep their legacy envelope set.
+            if getattr(peer, "relayed", False):
+                return self._seal_server_packet(server_id, plain_pkt, force=True)
+            return sealed_pkt
+
         if targets:
             results = await asyncio.gather(
-                *(peer.send(pkt) for peer in targets), return_exceptions=True
+                *(peer.send(packet_for(peer)) for peer in targets),
+                return_exceptions=True,
             )
             for peer, result in zip(targets, results):
                 if result is True:
@@ -5296,21 +5483,82 @@ class FinetNode:
             await asyncio.gather(*(peer.send(packet) for peer in targets), return_exceptions=True)
 
     async def send_to_peer(self, peer_id: str, packet: Dict[str, Any]) -> bool:
-        if packet.get("protocol") == PROTOCOL_SERVER:
-            action = packet.get("action")
-            if action in srv_proto.ROOM_ENCRYPTED_ACTIONS:
-                server_id = (packet.get("payload") or {}).get("server_id") or ""
-                packet = self._seal_server_packet(str(server_id), packet)
-            elif action == "join":
-                peer = self.peers.get(peer_id)
-                if peer is None or not peer.encrypted:
-                    logger.warning("Refusing to send a room key to %s without encryption", peer_id)
-                    return False
         peer = self.peers.get(peer_id)
-        if peer is not None and getattr(peer, "alive", True):
+        relayed = bool(peer is not None and getattr(peer, "relayed", False))
+        direct = bool(
+            peer is not None and not relayed and getattr(peer, "alive", True)
+        )
+        action = ""
+        server_id = ""
+        if packet.get("protocol") == PROTOCOL_SERVER:
+            action = str(packet.get("action") or "")
+            server_id = str((packet.get("payload") or {}).get("server_id") or "")
+            host_nid = str((packet.get("payload") or {}).get("host_nid") or "")
+            if action == "join" and host_nid:
+                # The relay path needs an nID, not just the peer id from the
+                # invite code.  New codes carry it; old ones fall back to the
+                # DHT record in _nid_for_peer_id below.
+                self._peer_nids[str(peer_id)] = host_nid
+            if action != "join_denied":
+                if not direct:
+                    # A relay has no transport keys.  Everything it carries,
+                    # including the join that hands over the room key, must be
+                    # sealed with that key, and a join additionally proves the
+                    # member's identity with their own signing key.
+                    if (
+                        action == "join"
+                        and (packet.get("payload") or {}).get("enc")
+                        != srv_proto.ROOM_ENVELOPE
+                    ):
+                        signed = self._sign_relay_join(server_id, packet)
+                        if signed is None:
+                            logger.warning(
+                                "Refusing to relay an unsigned room join to %s", peer_id
+                            )
+                            return False
+                        packet = signed
+                    packet = self._seal_server_packet(server_id, packet, force=True)
+                    if (packet.get("payload") or {}).get("enc") != srv_proto.ROOM_ENVELOPE:
+                        logger.warning(
+                            "Refusing to relay an unsealed room %s to %s",
+                            action, peer_id,
+                        )
+                        return False
+                else:
+                    if action in srv_proto.ROOM_ENCRYPTED_ACTIONS:
+                        packet = self._seal_server_packet(server_id, packet)
+                    if not peer.encrypted:
+                        # A direct cleartext link must never see room traffic,
+                        # encrypted or not: the gate on the other side refuses
+                        # it, and a join would hand it the room key.
+                        logger.warning(
+                            "Refusing to send room %s to %s on a plaintext link",
+                            action, peer_id,
+                        )
+                        return False
+        if direct:
             return await peer.send(packet)
         nid = self._nid_for_peer_id(peer_id)
         if nid:
+            if (
+                packet.get("protocol") == PROTOCOL_SERVER
+                and action != "join_denied"
+                and (packet.get("payload") or {}).get("enc")
+                != srv_proto.ROOM_ENVELOPE
+            ):
+                # The peer may have disappeared between the lookup and here,
+                # or only the DHT knew its nID; seal for the relay in any case.
+                if action == "join":
+                    signed = self._sign_relay_join(server_id, packet)
+                    if signed is None:
+                        return False
+                    packet = signed
+                packet = self._seal_server_packet(server_id, packet, force=True)
+                if (packet.get("payload") or {}).get("enc") != srv_proto.ROOM_ENVELOPE:
+                    logger.warning(
+                        "Refusing to relay unsealed room packet %s to %s", action, peer_id
+                    )
+                    return False
             return await self.send_via_relay(nid, packet)
         return False
 
@@ -5318,6 +5566,9 @@ class FinetNode:
         """The Fi.nID behind a peer id, from the records gossiped to us."""
         if not peer_id:
             return ""
+        known = self._peer_nids.get(peer_id)
+        if known:
+            return str(known)
         for profiles in self.server_member_profiles.values():
             profile = profiles.get(peer_id)
             if profile and profile.get("nid"):
@@ -5325,6 +5576,16 @@ class FinetNode:
         for _key, value in self.dht.scan_prefix("/finet/nid/"):
             if value.get("peer_id") == peer_id:
                 nid = (value.get("profile") or {}).get("nid")
+                if nid:
+                    return str(nid)
+        for _key, value in self.dht.scan_prefix("/finet/server/"):
+            if value.get("host_peer") == peer_id:
+                nid = value.get("admin_nid") or value.get("host_nid")
+                if nid:
+                    return str(nid)
+        for _key, value in self.dht.scan_prefix("/finet/pub-srv/"):
+            if value.get("host_peer") == peer_id:
+                nid = value.get("host_nid") or value.get("admin_nid")
                 if nid:
                     return str(nid)
         return ""
@@ -5570,6 +5831,7 @@ class FinetNode:
             server.get("ipv6", ""),
             server.get("ipv4", ""),
             self.announced_port(),
+            host_nid=self.account.nid,
         )
         if self._rendezvous:
             try:

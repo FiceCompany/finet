@@ -374,15 +374,17 @@ class ScreenRelayHost:
         if op == OP_QUALITY:
             share = self.share_for(server_id, nid)
             if share is not None:
-                await self._relay_server(
-                    server_id,
-                    make_screen_control(
-                        server_id,
-                        OP_QUALITY,
-                        nid=nid,
-                        degraded=bool(payload.get("degraded")),
-                    ),
+                packet = srv_proto.make_server_packet(
+                    "voice",
+                    {
+                        "server_id": server_id,
+                        "sub": "screen",
+                        "op": OP_QUALITY,
+                        "nid": nid,
+                        "degraded": bool(payload.get("degraded")),
+                    },
                 )
+                await self.node.relay_server(server_id, packet)
             return True
         return True
 
@@ -449,7 +451,7 @@ class ScreenRelayHost:
         packet = srv_proto.make_server_packet("voice", {"sub": "screen", **out})
         owner = self._peer_by_nid(server_id, target)
         if owner is not None:
-            await owner.send(packet)
+            await owner.send(self._room_packet(owner, server_id, packet))
         else:
             local = getattr(self.node, "account", None)
             if local is not None and target == str(getattr(local, "nid", "")):
@@ -464,7 +466,7 @@ class ScreenRelayHost:
                 continue
             peer = self._peer_by_nid(server_id, viewer_nid)
             if peer is not None:
-                await peer.send(packet)
+                await peer.send(self._room_packet(peer, server_id, packet))
 
     async def _on_block(self, server_id: str, payload: Dict[str, Any], nid: str) -> None:
         """Apply the broadcaster's drawing ban for this share.
@@ -836,7 +838,25 @@ class ScreenRelayHost:
         if peer is None:
             logger.debug("No connection to %s for a screen signal", to_nid)
             return
-        loop.create_task(self._send_quietly(peer, packet))
+        loop.create_task(self._send_quietly(peer, self._room_packet(peer, server_id, packet)))
+
+    def _room_packet(self, peer: Any, server_id: str, packet: Dict[str, Any]) -> Dict[str, Any]:
+        """Seal a room packet when the peer only exists through a relay.
+
+        A direct link already has transport encryption; a relay link has none,
+        so the host's server-packet gate refuses anything that is not sealed
+        with the room key.  Fake connections used by the UI tests have no
+        ``relayed`` flag and keep receiving the plain packet.
+        """
+        if not getattr(peer, "relayed", False):
+            return packet
+        seal = getattr(self.node, "_seal_server_packet", None)
+        if not callable(seal):
+            return packet
+        sealed = seal(server_id, packet, force=True)
+        if (sealed.get("payload") or {}).get("enc") == srv_proto.ROOM_ENVELOPE:
+            return sealed
+        return packet
 
     @staticmethod
     async def _send_quietly(peer, packet: Dict[str, Any]) -> None:
@@ -856,7 +876,9 @@ class ScreenRelayHost:
             for nid in list((srv.get("voice_members") or {}).keys()):
                 peer = self._peer_by_nid(server_id, str(nid))
                 if peer is not None:
-                    await self._send_quietly(peer, packet)
+                    await self._send_quietly(
+                        peer, self._room_packet(peer, server_id, packet)
+                    )
         else:
             try:
                 await self.node.relay_server(server_id, packet)
@@ -880,32 +902,30 @@ class ScreenRelayHost:
         if not shares:
             return
         try:
-            await conn.send(
-                {
-                    "action": "voice",
-                    "protocol": PROTOCOL_SERVER,
-                    "payload": screen_state_payload(server_id, shares),
-                }
-            )
+            packet = {
+                "action": "voice",
+                "protocol": PROTOCOL_SERVER,
+                "payload": screen_state_payload(server_id, shares),
+            }
+            await conn.send(self._room_packet(conn, server_id, packet))
         except Exception as exc:  # noqa: BLE001 - joining must not fail over this
             logger.debug("Could not send the screen state to a new member: %s", exc)
 
     async def _deny(self, conn, server_id: str, nid: str, reason: str) -> None:
         try:
-            await conn.send(
-                {
-                    "action": "voice",
-                    "protocol": PROTOCOL_SERVER,
-                    "payload": {
-                        "server_id": server_id,
-                        "sub": "screen",
-                        "op": OP_DENIED,
-                        "nid": nid,
-                        "target": nid,
-                        "reason": reason,
-                    },
-                }
-            )
+            packet = {
+                "action": "voice",
+                "protocol": PROTOCOL_SERVER,
+                "payload": {
+                    "server_id": server_id,
+                    "sub": "screen",
+                    "op": OP_DENIED,
+                    "nid": nid,
+                    "target": nid,
+                    "reason": reason,
+                },
+            }
+            await conn.send(self._room_packet(conn, server_id, packet))
         except Exception as exc:
             logger.debug("Screen deny failed: %s", exc)
 
@@ -914,20 +934,19 @@ class ScreenRelayHost:
         if peer is None:
             return
         try:
-            await peer.send(
-                {
-                    "action": "voice",
-                    "protocol": PROTOCOL_SERVER,
-                    "payload": {
-                        "server_id": server_id,
-                        "sub": "screen",
-                        "op": OP_DENIED,
-                        "nid": target,
-                        "target": target,
-                        "reason": reason,
-                    },
-                }
-            )
+            packet = {
+                "action": "voice",
+                "protocol": PROTOCOL_SERVER,
+                "payload": {
+                    "server_id": server_id,
+                    "sub": "screen",
+                    "op": OP_DENIED,
+                    "nid": target,
+                    "target": target,
+                    "reason": reason,
+                },
+            }
+            await peer.send(self._room_packet(peer, server_id, packet))
         except Exception as exc:
             logger.debug("Watch deny failed: %s", exc)
 
