@@ -187,6 +187,7 @@ class Account:
     minimize_to_tray: bool = True
     turn_servers: List[str] = field(default_factory=list)
     custom_theme: Optional[Dict[str, Any]] = None
+    custom_themes: List[Dict[str, Any]] = field(default_factory=list)
     voice_note_key: str = "V"
     emoji_pack: str = ""
     show_media_history: bool = True
@@ -262,6 +263,7 @@ class Account:
         filtered.setdefault("devices", [])
         filtered.setdefault("turn_servers", [])
         filtered.setdefault("custom_theme", None)
+        filtered.setdefault("custom_themes", [])
         filtered.setdefault("voice_note_key", "V")
         filtered.setdefault("emoji_pack", "")
         filtered.setdefault("show_media_history", True)
@@ -748,6 +750,7 @@ def update_mutable_profile(
     minimize_to_tray: Optional[bool] = None,
     turn_servers: Optional[List[str]] = None,
     custom_theme: Any = _UNSET,
+    custom_themes: Optional[List[Dict[str, Any]]] = None,
     voice_note_key: Optional[str] = None,
     emoji_pack: Optional[str] = None,
     show_media_history: Optional[bool] = None,
@@ -845,6 +848,15 @@ def update_mutable_profile(
         account.turn_servers = [str(s).strip() for s in turn_servers if str(s).strip()]
     if custom_theme is not _UNSET:
         account.custom_theme = dict(custom_theme) if isinstance(custom_theme, dict) else None
+    if custom_themes is not None:
+        rows = (
+            custom_themes
+            if isinstance(custom_themes, (list, tuple))
+            else []
+        )
+        account.custom_themes = [
+            dict(entry) for entry in rows[:50] if isinstance(entry, dict)
+        ]
     if voice_note_key is not None:
         cleaned_key = str(voice_note_key or "V").strip().upper()[:12] or "V"
         account.voice_note_key = cleaned_key

@@ -555,6 +555,99 @@ def build_custom_theme_qss(spec: object) -> str:
         QFrame#HubHeader {{ background-color: {header}; border-bottom: 1px solid {border}; }}
     """
 
+
+CUSTOM_THEME_NAME_MAX = 40
+
+
+def clean_custom_theme_name(name: object, fallback: str = "") -> str:
+    """Trim a theme name to what the picker and the account file can carry."""
+    text = "".join(ch for ch in str(name or "") if ch.isprintable())
+    text = " ".join(text.split())[:CUSTOM_THEME_NAME_MAX].strip()
+    if text:
+        return text
+    fallback = " ".join(str(fallback or "").split())[:CUSTOM_THEME_NAME_MAX].strip()
+    return fallback
+
+
+def clean_custom_theme_library(entries: object) -> list[dict]:
+    """Validate saved named themes and drop duplicate or malformed rows."""
+    if not isinstance(entries, (list, tuple)):
+        return []
+    cleaned: list[dict] = []
+    seen: set[str] = set()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        name = clean_custom_theme_name(entry.get("name"))
+        key = name.casefold()
+        if not name or key in seen:
+            continue
+        seen.add(key)
+        cleaned.append({"name": name, **clean_custom_theme(entry)})
+    return cleaned
+
+
+def find_custom_theme(entries: object, name: object) -> dict | None:
+    """Return one saved theme (name plus palette) by case-insensitive name."""
+    wanted = clean_custom_theme_name(name).casefold()
+    if not wanted:
+        return None
+    for entry in clean_custom_theme_library(entries):
+        if entry["name"].casefold() == wanted:
+            return dict(entry)
+    return None
+
+
+def upsert_custom_theme(entries: object, name: object, spec: object) -> list[dict]:
+    """Add a named theme or update the existing one without changing its slot."""
+    clean_name = clean_custom_theme_name(name)
+    if not clean_name:
+        return clean_custom_theme_library(entries)
+    entry = {"name": clean_name, **clean_custom_theme(spec)}
+    result: list[dict] = []
+    replaced = False
+    for saved in clean_custom_theme_library(entries):
+        if saved["name"].casefold() == clean_name.casefold():
+            if not replaced:
+                result.append(entry)
+                replaced = True
+            continue
+        result.append(saved)
+    if not replaced:
+        result.append(entry)
+    return result
+
+
+def remove_custom_theme(entries: object, name: object) -> list[dict]:
+    """Drop one saved theme by name, keeping every other palette intact."""
+    wanted = clean_custom_theme_name(name).casefold()
+    if not wanted:
+        return clean_custom_theme_library(entries)
+    return [
+        entry
+        for entry in clean_custom_theme_library(entries)
+        if entry["name"].casefold() != wanted
+    ]
+
+
+def account_custom_theme(account) -> dict | None:
+    """The active custom palette for an account, if one should be applied.
+
+    Named palettes live in ``account.custom_themes`` and the active name is
+    kept in ``account.theme``.  ``account.custom_theme`` remains the palette of
+    the last applied theme for older accounts and as a fast fallback.
+    """
+    if account is None:
+        return None
+    name = str(getattr(account, "theme", "") or "")
+    saved = find_custom_theme(getattr(account, "custom_themes", []), name)
+    if saved is not None:
+        return clean_custom_theme(saved)
+    active = getattr(account, "custom_theme", None)
+    if isinstance(active, dict) and active:
+        return clean_custom_theme(active)
+    return None
+
 ACCENT_JOIN = "#6bc1f7"
 ACCENT_CREATE = "#4CAF50"
 ACCENT_NICK_DEFAULT = "#00FF41"
@@ -564,19 +657,30 @@ STATUS_DND = "#FF9800"
 STATUS_BUSY = "#F44336"
 
 
+_THEME_ALIASES = {
+    "Dark": "Darkness",
+    "Dark Blue": "Side Black",
+    "qTox": "Side Black",
+    "Classic": "GrayClassic",
+    "Brutalist": "Toxic Green",
+    "Modern": "Modern-like",
+    "ModernLike": "Modern-like",
+    "Dark10": DARK10_THEME,
+    "Dark10s": DARK10_THEME,
+}
+_BUILTIN_THEME_KEYS = frozenset(
+    name.casefold() for name in (*THEMES, *_THEME_ALIASES)
+)
+
+
+def is_builtin_theme_name(name: str) -> bool:
+    """Whether a custom theme may not reuse this name."""
+    cleaned = clean_custom_theme_name(name).casefold()
+    return bool(cleaned) and cleaned in _BUILTIN_THEME_KEYS
+
+
 def normalize_theme(name: str) -> str:
-    aliases = {
-        "Dark": "Darkness",
-        "Dark Blue": "Side Black",
-        "qTox": "Side Black",
-        "Classic": "GrayClassic",
-        "Brutalist": "Toxic Green",
-        "Modern": "Modern-like",
-        "ModernLike": "Modern-like",
-        "Dark10": DARK10_THEME,
-        "Dark10s": DARK10_THEME,
-    }
-    name = aliases.get(name, name)
+    name = _THEME_ALIASES.get(name, name)
     return name if name in THEMES and THEMES[name] else DEFAULT_THEME
 
 

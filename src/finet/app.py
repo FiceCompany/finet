@@ -17,7 +17,7 @@ from PyQt6.QtGui import QIcon
 from finet.core.config import DATA_ROOT, DATA_ROOT_IS_FALLBACK, ICONS_DIR, SOUNDS_DIR, ensure_runtime_dirs
 from finet.ui.auth import AuthUI
 from finet.ui.hub import MainHub
-from finet.ui.themes import apply_interface_font, apply_theme
+from finet.ui.themes import account_custom_theme, apply_interface_font, apply_theme
 
 #: Where unhandled errors and native crash dumps are written.
 CRASH_LOG = DATA_ROOT / "finet-crash.log"
@@ -181,7 +181,7 @@ def main() -> int:
                         app,
                         account.theme,
                         getattr(account, "interface_font", ""),
-                        custom_theme=getattr(account, "custom_theme", None),
+                        custom_theme=account_custom_theme(account),
                         compacted=bool(getattr(account, "compacted_mode", False)),
                     )
                     from finet.ui.app_icon import apply_app_icon

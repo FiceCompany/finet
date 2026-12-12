@@ -1041,17 +1041,123 @@ def test_four_new_140_features() -> None:
     st.deleteLater()
 
     custom_dlg = CustomThemeDialog(acc, "pw")
+    second_dlg = None
+    delete_dlg = None
+    named_tab = None
     try:
+        custom_dlg.name_edit.setText("Graphite")
         custom_dlg.spin_radius.setValue(10)
         custom_dlg._apply_and_save()
         reloaded = account_mod.login_account(account_mod.account_path("feat2_user"), "pw")
+        names = [
+            row.get("name") for row in reloaded.custom_themes
+            if isinstance(row, dict)
+        ]
         check(
-            isinstance(reloaded.custom_theme, dict) and reloaded.custom_theme.get("radius") == 10,
-            "CustomThemeDialog persists custom theme palette inside encrypted account",
+            isinstance(reloaded.custom_theme, dict)
+            and reloaded.custom_theme.get("radius") == 10
+            and reloaded.theme == "Graphite"
+            and names == ["Graphite"],
+            "CustomThemeDialog persists a named palette inside the encrypted account",
+            f"{reloaded.theme} / {names}",
         )
+        from PyQt6.QtWidgets import QMessageBox as _QMB
+        from finet.ui.themes import DEFAULT_THEME, THEME_NAMES
+
+        named_tab = SettingsTab(reloaded, "pw")
+        offered = [
+            named_tab.theme.itemText(i) for i in range(named_tab.theme.count())
+        ]
+        check(
+            offered[: len(THEME_NAMES)] == list(THEME_NAMES)
+            and "Graphite" in offered,
+            "the theme picker lists saved custom themes next to the built-ins",
+            str(offered),
+        )
+
+        second_dlg = CustomThemeDialog(reloaded, "pw")
+        second_dlg._new_theme()
+        second_dlg.name_edit.setText("Midnight")
+        second_dlg.spin_radius.setValue(4)
+        second_dlg._apply_and_save()
+        again = account_mod.login_account(account_mod.account_path("feat2_user"), "pw")
+        names = [
+            row.get("name") for row in again.custom_themes
+            if isinstance(row, dict)
+        ]
+        check(
+            names == ["Graphite", "Midnight"]
+            and again.theme == "Midnight"
+            and isinstance(again.custom_theme, dict)
+            and again.custom_theme.get("radius") == 4,
+            "a second named theme is appended and becomes the active palette",
+            f"{again.theme} / {names}",
+        )
+
+        delete_dlg = CustomThemeDialog(again, "pw")
+        original_question = _QMB.question
+        _QMB.question = staticmethod(lambda *a, **k: _QMB.StandardButton.Yes)
+        try:
+            delete_dlg._delete_selected()
+        finally:
+            _QMB.question = original_question
+        after_delete = account_mod.login_account(
+            account_mod.account_path("feat2_user"), "pw"
+        )
+        remaining = [
+            row.get("name") for row in after_delete.custom_themes
+            if isinstance(row, dict)
+        ]
+        check(
+            after_delete.theme == DEFAULT_THEME
+            and after_delete.custom_theme is None
+            and remaining == ["Graphite"],
+            "deleting the active saved theme falls back to the default look",
+            f"{after_delete.theme} / {remaining}",
+        )
+
+        pick_tab = SettingsTab(after_delete, "pw")
+        try:
+            pick_tab.theme.setCurrentText("Graphite")
+            original_info = _QMB.information
+            _QMB.information = staticmethod(lambda *a, **k: None)
+            try:
+                pick_tab._save()
+            finally:
+                _QMB.information = original_info
+            qt_app().processEvents()
+            check(
+                pick_tab.account.theme == "Graphite"
+                and isinstance(pick_tab.account.custom_theme, dict)
+                and pick_tab.account.custom_theme.get("radius") == 10,
+                "selecting a saved theme in Settings re-applies its own palette",
+                f"{pick_tab.account.theme} / {pick_tab.account.custom_theme}",
+            )
+
+            pick_tab.theme.setCurrentText("Modern-like")
+            _QMB.information = staticmethod(lambda *a, **k: None)
+            try:
+                pick_tab._save()
+            finally:
+                _QMB.information = original_info
+            qt_app().processEvents()
+            check(
+                pick_tab.account.theme == "Modern-like"
+                and pick_tab.account.custom_theme is None,
+                "switching back to a built-in theme clears the saved palette",
+                f"{pick_tab.account.theme} / {pick_tab.account.custom_theme}",
+            )
+        finally:
+            pick_tab.deleteLater()
     finally:
         apply_theme(qt_app(), "Modern-like", "", custom_theme=None)
         custom_dlg.deleteLater()
+        if second_dlg is not None:
+            second_dlg.deleteLater()
+        if delete_dlg is not None:
+            delete_dlg.deleteLater()
+        if named_tab is not None:
+            named_tab.deleteLater()
 
 
 def test_eleven_140_wave_features() -> None:

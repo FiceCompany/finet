@@ -104,7 +104,17 @@ from finet.ui.profile_media import (
 )
 from finet.ui.servers import ServersView
 from finet.ui.t2t import T2TView
-from finet.ui.themes import THEME_NAMES, apply_interface_font, apply_theme, normalize_theme
+from finet.ui.themes import (
+    THEME_NAMES,
+    account_custom_theme,
+    apply_interface_font,
+    apply_theme,
+    clean_custom_theme,
+    clean_custom_theme_library,
+    clean_custom_theme_name,
+    find_custom_theme,
+    normalize_theme,
+)
 from finet.ui import emoji_pack
 from finet.ui import icons as finet_icons
 from finet.ui.games import FavoriteGamesEditor
@@ -146,8 +156,7 @@ class SettingsTab(QWidget):
         self._label_keys = []
 
         self.theme = QComboBox()
-        self.theme.addItems(list(THEME_NAMES))
-        self.theme.setCurrentText(normalize_theme(account.theme))
+        self._reload_theme_choices(select=str(getattr(account, "theme", "") or ""))
         self.btn_custom_theme = QPushButton(T("custom_theme_btn"))
         self.btn_custom_theme.clicked.connect(self._open_custom_theme)
         theme_row = self._row_with_button(self.theme, self.btn_custom_theme)
@@ -259,7 +268,7 @@ class SettingsTab(QWidget):
             self.downloads_dir, self.emoji_pack, self.device_input, self.device_output,
             self.device_camera,
         )
-        self._applied_theme = normalize_theme(account.theme)
+        self._applied_theme = self._theme_token(account.theme)
         self._applied_font = str(getattr(account, "interface_font", "") or "")
         self._applied_compacted = bool(getattr(account, "compacted_mode", False))
         self._applied_icon = (
@@ -627,6 +636,46 @@ class SettingsTab(QWidget):
         layout.addWidget(button)
         return row
 
+    def _custom_theme_library(self) -> list[dict]:
+        return clean_custom_theme_library(
+            getattr(self.account, "custom_themes", [])
+        )
+
+    def _theme_token(self, name: str) -> str:
+        """A stable identity for a named palette or a built-in theme."""
+        cleaned = clean_custom_theme_name(name)
+        for entry in self._custom_theme_library():
+            if entry["name"].casefold() == cleaned.casefold():
+                return entry["name"]
+        return normalize_theme(cleaned)
+
+    def _saved_theme_spec(self, name: str) -> dict | None:
+        entry = find_custom_theme(self._custom_theme_library(), name)
+        return clean_custom_theme(entry) if entry is not None else None
+
+    def _reload_theme_choices(self, select: str = "") -> None:
+        """Offer the built-ins plus every named palette from the account."""
+        target = clean_custom_theme_name(select) or self.theme.currentText()
+        builtins = list(THEME_NAMES)
+        custom = [entry["name"] for entry in self._custom_theme_library()]
+        self.theme.blockSignals(True)
+        try:
+            self.theme.clear()
+            self.theme.addItems(builtins)
+            if custom:
+                self.theme.addItems(custom)
+            if target in builtins or target in custom:
+                self.theme.setCurrentText(target)
+            else:
+                resolved = self._theme_token(target)
+                self.theme.setCurrentText(
+                    resolved
+                    if resolved in builtins or resolved in custom
+                    else normalize_theme(resolved)
+                )
+        finally:
+            self.theme.blockSignals(False)
+
     def retranslate(self) -> None:
         for key, label, fallback in self._label_keys:
             value = T(key)
@@ -638,8 +687,6 @@ class SettingsTab(QWidget):
         self.btn_notify_add.setText(T("sound_add"))
         self.btn_call_add.setText(T("sound_add"))
         self.btn_important.setText(T("important_info"))
-        self.btn_media_history.setText(T("media_history_btn"))
-        self.btn_about.setText(T("about_us"))
         self.connections_tab.setText(T("connections_tab_toggle"))
         self.connections_tab.setToolTip(T("connections_tab_hint"))
         self.chk_minimize_to_tray.setText(T("minimize_to_tray_toggle"))
@@ -814,21 +861,24 @@ class SettingsTab(QWidget):
         return chosen
 
     def _save(self) -> bool:
-        theme = self.theme.currentText()
+        theme = self.theme.currentText().strip()
+        custom_spec = self._saved_theme_spec(theme)
+        if theme not in THEME_NAMES and custom_spec is None:
+            theme = normalize_theme(theme)
+        theme_token = self._theme_token(theme)
+        theme_changed = theme_token != self._applied_theme
         font = self._chosen_interface_font()
         icon_token = str(self.app_icon.currentData() or "") or DEFAULT_ICON_TOKEN
         previous_lang = str(getattr(self.account, "lang", "") or "")
         restyle = (
-            normalize_theme(theme) != self._applied_theme
+            theme_changed
             or font != self._applied_font
             or self.chk_compacted_mode.isChecked() != self._applied_compacted
         )
         icon_changed = icon_token != self._applied_icon
         try:
             extra_theme = (
-                {"custom_theme": None}
-                if normalize_theme(theme) != self._applied_theme
-                else {}
+                {"custom_theme": custom_spec} if theme_changed else {}
             )
             update_mutable_profile(
                 self.account,
@@ -877,7 +927,7 @@ class SettingsTab(QWidget):
                 self._applied_icon = icon_token
                 if not apply_app_icon(app, self.account).isNull():
                     self.icon_changed.emit()
-            self._applied_theme = normalize_theme(self.account.theme)
+            self._applied_theme = self._theme_token(self.account.theme)
             self._applied_font = str(getattr(self.account, "interface_font", "") or "")
             self._applied_compacted = bool(getattr(self.account, "compacted_mode", False))
             self.settings_saved.emit()
@@ -892,10 +942,17 @@ class SettingsTab(QWidget):
     def _open_custom_theme(self) -> None:
         from finet.ui.custom_theme import CustomThemeDialog
 
+        def after_custom_theme() -> None:
+            self._reload_theme_choices(
+                select=str(getattr(self.account, "theme", "") or "")
+            )
+            self._applied_theme = self._theme_token(self.account.theme)
+            self.look_changed.emit()
+
         dlg = CustomThemeDialog(
             self.account,
             self.password,
-            on_applied=self.look_changed.emit,
+            on_applied=after_custom_theme,
             parent=self,
         )
         dlg.exec()
@@ -911,7 +968,7 @@ class SettingsTab(QWidget):
                 app,
                 self.account.theme,
                 self.account.interface_font,
-                custom_theme=getattr(self.account, "custom_theme", None),
+                custom_theme=account_custom_theme(self.account),
                 compacted=bool(getattr(self.account, "compacted_mode", False)),
             )
         except Exception:  # noqa: BLE001 - a failed restyle must not close the app

@@ -29,8 +29,8 @@ from finet.ui.themes import (
     ACCENT_NICK_DEFAULT,
     DEFAULT_THEME,
     THEME_NAMES,
+    account_custom_theme,
     apply_theme,
-    normalize_theme,
 )
 
 
@@ -256,7 +256,11 @@ class AuthUI(QWidget):
             QMessageBox.critical(self, T("msg_err"), str(exc))
             return
         set_lang(account.lang)
-        apply_theme(QApplication.instance(), normalize_theme(account.theme))
+        apply_theme(
+            QApplication.instance(),
+            account.theme,
+            custom_theme=account_custom_theme(account),
+        )
         self._password_for_session = password
         self.license_edit.clear()
         self.authenticated.emit(account, password)
@@ -269,7 +273,11 @@ class AuthUI(QWidget):
             set_lang(account.lang)
             from PyQt6.QtWidgets import QApplication
 
-            apply_theme(QApplication.instance(), normalize_theme(account.theme))
+            apply_theme(
+                QApplication.instance(),
+                account.theme,
+                custom_theme=account_custom_theme(account),
+            )
             self._password_for_session = self.log_pw.text()
             self.authenticated.emit(account, self._password_for_session)
         except PermissionError:
@@ -296,7 +304,11 @@ class AuthUI(QWidget):
             )
             from PyQt6.QtWidgets import QApplication
 
-            apply_theme(QApplication.instance(), normalize_theme(account.theme))
+            apply_theme(
+                QApplication.instance(),
+                account.theme,
+                custom_theme=account_custom_theme(account),
+            )
             self._password_for_session = pw
             self.authenticated.emit(account, pw)
         except FileExistsError:
