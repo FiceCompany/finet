@@ -1160,6 +1160,100 @@ def test_four_new_140_features() -> None:
             named_tab.deleteLater()
 
 
+def test_dark10_qt_style_icons() -> None:
+    print("\n-- 1.4.0: Dark10's qTox-style solid navigation icons --")
+    from PyQt6.QtWidgets import QTabWidget, QWidget
+
+    from finet.ui import icons
+    from finet.ui.hub import MainHub
+
+    keys = list(icons.TAB_ICON_BY_KEY)
+    check(
+        set(keys) <= set(icons.DARK10_TAB_ICON_BY_KEY)
+        and all(
+            icons.DARK10_TAB_ICON_BY_KEY[key] in icons.SOLID_ICONS for key in keys
+        ),
+        "every tab has a dedicated Dark10's solid glyph",
+    )
+
+    painted = 0
+    for name in icons.SOLID_ICONS:
+        pix = icons.solid_pixmap(name, "#FFFFFF", 24)
+        image = pix.toImage()
+        visible = sum(
+            1
+            for y in range(image.height())
+            for x in range(image.width())
+            if image.pixelColor(x, y).alpha() > 0
+        )
+        if not pix.isNull() and visible >= 40:
+            painted += 1
+    check(
+        painted == len(icons.SOLID_ICONS),
+        "every solid glyph renders as a visible silhouette",
+        f"{painted}/{len(icons.SOLID_ICONS)}",
+    )
+
+    gear = icons.solid_pixmap("settings", "#FFFFFF", 24).toImage()
+    check(
+        gear.pixelColor(12, 12).alpha() == 0
+        and gear.pixelColor(12, 9).alpha() > 0
+        and gear.pixelColor(0, 0).alpha() == 0,
+        "the gear is a filled ring with a real hole, like qTox's settings icon",
+    )
+
+    tabs = QTabWidget()
+    stub = SimpleNamespace(account=SimpleNamespace(theme="Dark10's"), tabs=tabs)
+    pairs = []
+    for index, key in enumerate(keys):
+        page = QWidget()
+        tabs.addTab(page, key)
+        pairs.append((page, key))
+    stub._tab_pairs = lambda: tuple(pairs)
+
+    def coverage(icon) -> int:
+        image = icon.pixmap(18, 18).toImage()
+        return sum(
+            1
+            for y in range(image.height())
+            for x in range(image.width())
+            if image.pixelColor(x, y).alpha() > 0
+        )
+
+    try:
+        MainHub._apply_tab_icons(stub)
+        dark_icons = [tabs.tabIcon(i) for i in range(tabs.count())]
+        check(
+            all(not icon.isNull() for icon in dark_icons),
+            "Dark10's paints a solid icon on every navigation tab",
+        )
+        check(
+            coverage(dark_icons[0]) > coverage(
+                icons.icon(icons.TAB_ICON_BY_KEY[keys[0]], "#FFFFFF", 18)
+            ),
+            "the Dark10's tab glyph is a filled silhouette, not the Modern-like outline",
+            f"{coverage(dark_icons[0])} vs "
+            f"{coverage(icons.icon(icons.TAB_ICON_BY_KEY[keys[0]], '#FFFFFF', 18))}",
+        )
+
+        stub.account.theme = "Modern-like"
+        MainHub._apply_tab_icons(stub)
+        check(
+            all(not tabs.tabIcon(i).isNull() for i in range(tabs.count()))
+            and coverage(tabs.tabIcon(0)) < coverage(dark_icons[0]),
+            "Modern-like keeps the thinner stroked family",
+        )
+
+        stub.account.theme = "Darkness"
+        MainHub._apply_tab_icons(stub)
+        check(
+            all(tabs.tabIcon(i).isNull() for i in range(tabs.count())),
+            "other themes still leave navigation to the platform icons",
+        )
+    finally:
+        tabs.deleteLater()
+
+
 def test_eleven_140_wave_features() -> None:
     print("\n-- 1.4.0: Voice notes, pins, media/drop history, audio, tabs, local mute, admin parity, detached chat, compacted --")
     from finet.network.protocols import server as srv_proto
@@ -1339,6 +1433,7 @@ def main() -> int:
     test_call_detach_outbox_sort_and_no_comparisons()
     test_six_approved_140_features()
     test_four_new_140_features()
+    test_dark10_qt_style_icons()
     test_eleven_140_wave_features()
     print(f"\n{checks - failed}/{checks} checks passed")
     print("RESULT: " + ("FAIL" if failed else "PASS"))

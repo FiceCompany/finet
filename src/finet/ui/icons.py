@@ -5,6 +5,10 @@ glyph here is a small stroke drawing on a 24x24 grid with rounded caps, so the
 whole navigation reads as one family — a mesh of nodes, an open square, a
 broadcast wave — rather than a grab-bag of emoji or platform symbols.
 
+Dark10's asks for the heavier qTox look instead: solid white silhouettes with
+no outline at all.  ``SOLID_ICONS`` is that second family, drawn on the same
+grid so both sets line up in a tab bar, but filled rather than stroked.
+
 Icons are colour-parameterised: the shell paints them in a neutral that reads
 on the dark surfaces, and any view can ask for the same glyph in an accent.
 """
@@ -158,11 +162,99 @@ TAB_ICON_BY_KEY = {
     "tab_profile_settings": "profile",
 }
 
+#: Dark10's navigation glyphs.  Each one is a filled silhouette in the spirit
+#: of qTox's white sidebar icons: a contact bust, a group, file-transfer
+#: arrows, a gear, and so on.  The cut-outs (server slots, document lines,
+#: a profile card) are real holes in the shape, not a second ink colour.
+_SOLID_TEMPLATE = (
+    "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='{c}' "
+    "stroke='none'>{body}</svg>"
+)
 
-def pixmap(name: str, color: str = NEUTRAL, size: int = 20, stroke: float = 1.7) -> QPixmap:
-    """Render one glyph to a transparent pixmap at ``size``."""
-    body = ICONS.get(name) or ICONS["network"]
-    svg = _TEMPLATE.format(c=color, w=stroke, body=body.format(c=color))
+SOLID_ICONS = {
+    "contact": (
+        "<circle cx='12' cy='7.1' r='4.3'/>"
+        "<path d='M12 11.2c-5.3 0-9.1 3.8-9.1 8.3 0 .7.6 1.2 1.2 1.2h15.8"
+        "c.7 0 1.2-.5 1.2-1.2 0-4.5-3.8-8.3-9.1-8.3z'/>"
+    ),
+    "group": (
+        "<circle cx='4.9' cy='10.1' r='2.5'/>"
+        "<circle cx='19.1' cy='10.1' r='2.5'/>"
+        "<path d='M4.9 12.4c-2.9 0-4.9 2.3-4.9 5.2 0 .6.5 1.1 1.1 1.1h5.7"
+        "c-.3-.7-.4-1.5-.4-2.3 0-1.5.5-2.8 1.3-3.9-.9-.1-1.8-.1-2.8-.1z'/>"
+        "<path d='M19.1 12.4c2.9 0 4.9 2.3 4.9 5.2 0 .6-.5 1.1-1.1 1.1h-5.7"
+        "c.3-.7.4-1.5.4-2.3 0-1.5-.5-2.8-1.3-3.9.9-.1 1.8-.1 2.8-.1z'/>"
+        "<circle cx='12' cy='8.9' r='3.7'/>"
+        "<path d='M12 12.4c-4.6 0-7.8 3.3-7.8 7.1 0 .7.5 1.2 1.2 1.2h13.2"
+        "c.7 0 1.2-.5 1.2-1.2 0-3.8-3.2-7.1-7.8-7.1z'/>"
+    ),
+    "servers": (
+        "<path fill-rule='evenodd' d='M5.2 3.2h13.6a2.6 2.6 0 0 1 2.6 2.6v2.4"
+        "a2.6 2.6 0 0 1-2.6 2.6H5.2a2.6 2.6 0 0 1-2.6-2.6V5.8a2.6 2.6 0 0 1 "
+        "2.6-2.6zm1.7 2.2a1.15 1.15 0 1 0 0 2.3 1.15 1.15 0 0 0 0-2.3z'/>"
+        "<path fill-rule='evenodd' d='M5.2 13.2h13.6a2.6 2.6 0 0 1 2.6 2.6v2.4"
+        "a2.6 2.6 0 0 1-2.6 2.6H5.2a2.6 2.6 0 0 1-2.6-2.6v-2.4a2.6 2.6 0 0 1 "
+        "2.6-2.6zm1.7 2.2a1.15 1.15 0 1 0 0 2.3 1.15 1.15 0 0 0 0-2.3z'/>"
+    ),
+    "fields": (
+        "<rect x='9' y='1.4' width='6' height='3.6' rx='1.6'/>"
+        "<path fill-rule='evenodd' d='M6.3 3.1h11.4A2.3 2.3 0 0 1 20 5.4v14.2"
+        "a2.3 2.3 0 0 1-2.3 2.3H6.3A2.3 2.3 0 0 1 4 19.6V5.4a2.3 2.3 0 0 1 "
+        "2.3-2.3zm1.5 5.1v1.9h8.4V8.2zm0 4v1.9h8.4v-1.9zm0 4v1.9h5.7v-1.9z'/>"
+    ),
+    "transfer": (
+        "<path d='M8.2 2.9 12.5 7.8h-2.3v8.1H6.1V7.8H3.9z'/>"
+        "<path d='M15.8 21.1 11.5 16.2h2.3V8.1h4.1v8.1h2.2z'/>"
+    ),
+    "plug": (
+        "<rect x='7.8' y='2' width='2.8' height='5.6' rx='1.2'/>"
+        "<rect x='13.4' y='2' width='2.8' height='5.6' rx='1.2'/>"
+        "<path d='M7.2 7.4h9.6a2.4 2.4 0 0 1 2.4 2.4v1.3a5.2 5.2 0 0 1-3.8 5V21"
+        "h-6.8v-4.9a5.2 5.2 0 0 1-3.8-5V9.8a2.4 2.4 0 0 1 2.4-2.4z'/>"
+    ),
+    "wifi": (
+        "<path d='M1 9l2 2c4.97-4.97 13.03-4.97 18 0l2-2C16.93 2.93 7.08 2.93 "
+        "1 9zm8 8l3 3 3-3a4.237 4.237 0 0 0-6 0zm-4-4l2 2a7.074 7.074 0 0 1 "
+        "10 0l2-2C15.14 9.14 8.87 9.14 5 13z'/>"
+    ),
+    "settings": (
+        "<path fill-rule='evenodd' d='M12 4.6a7.4 7.4 0 1 0 0 14.8 7.4 7.4 0 0 "
+        "0 0-14.8zm0 4.6a2.8 2.8 0 1 1 0 5.6 2.8 2.8 0 0 1 0-5.6z'/>"
+        "<rect x='10.8' y='1.5' width='2.4' height='4.5' rx='1.1'/>"
+        "<rect x='10.8' y='18' width='2.4' height='4.5' rx='1.1'/>"
+        "<rect x='1.5' y='10.8' width='4.5' height='2.4' rx='1.1'/>"
+        "<rect x='18' y='10.8' width='4.5' height='2.4' rx='1.1'/>"
+        "<rect x='3.9' y='4.6' width='2.4' height='4.5' rx='1.1' "
+        "transform='rotate(-45 5.1 6.85)'/>"
+        "<rect x='17.7' y='4.6' width='2.4' height='4.5' rx='1.1' "
+        "transform='rotate(45 18.9 6.85)'/>"
+        "<rect x='3.9' y='14.9' width='2.4' height='4.5' rx='1.1' "
+        "transform='rotate(45 5.1 17.15)'/>"
+        "<rect x='17.7' y='14.9' width='2.4' height='4.5' rx='1.1' "
+        "transform='rotate(-45 18.9 17.15)'/>"
+    ),
+    "profile": (
+        "<path fill-rule='evenodd' d='M5 3h14a2.5 2.5 0 0 1 2.5 2.5v13A2.5 2.5 "
+        "0 0 1 19 21H5a2.5 2.5 0 0 1-2.5-2.5v-13A2.5 2.5 0 0 1 5 3zm7 3.3"
+        "a2.9 2.9 0 1 0 0 5.8 2.9 2.9 0 0 0 0-5.8zm0 7c-3.1 0-5.3 1.6-5.3 "
+        "3.6 0 .5.4.9.9.9h8.8c.5 0 .9-.4.9-.9 0-2-2.2-3.6-5.3-3.6z'/>"
+    ),
+}
+
+DARK10_TAB_ICON_BY_KEY = {
+    "tab_t2t": "contact",
+    "tab_bay": "group",
+    "tab_servers": "servers",
+    "tab_fields": "fields",
+    "tab_drop": "transfer",
+    "tab_connections": "plug",
+    "tab_network": "wifi",
+    "tab_settings": "settings",
+    "tab_profile_settings": "profile",
+}
+
+
+def _render(svg: str, size: int) -> QPixmap:
     renderer = QSvgRenderer(QByteArray(svg.encode("utf-8")))
     image = QImage(size, size, QImage.Format.Format_ARGB32)
     image.fill(Qt.GlobalColor.transparent)
@@ -174,5 +266,22 @@ def pixmap(name: str, color: str = NEUTRAL, size: int = 20, stroke: float = 1.7)
     return QPixmap.fromImage(image)
 
 
+def pixmap(name: str, color: str = NEUTRAL, size: int = 20, stroke: float = 1.7) -> QPixmap:
+    """Render one stroke glyph to a transparent pixmap at ``size``."""
+    body = ICONS.get(name) or ICONS["network"]
+    svg = _TEMPLATE.format(c=color, w=stroke, body=body.format(c=color))
+    return _render(svg, size)
+
+
 def icon(name: str, color: str = NEUTRAL, size: int = 20) -> QIcon:
     return QIcon(pixmap(name, color, size))
+
+
+def solid_pixmap(name: str, color: str = NEUTRAL, size: int = 20) -> QPixmap:
+    """Render one filled qTox-style silhouette at ``size``."""
+    body = SOLID_ICONS.get(name) or SOLID_ICONS["contact"]
+    return _render(_SOLID_TEMPLATE.format(c=color, body=body), size)
+
+
+def solid_icon(name: str, color: str = NEUTRAL, size: int = 20) -> QIcon:
+    return QIcon(solid_pixmap(name, color, size))

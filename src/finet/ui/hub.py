@@ -2030,10 +2030,12 @@ class MainHub(QWidget):
     def _apply_tab_icons(self) -> None:
         """Give the navigation its own glyphs in the themes that ask for them.
 
-        Modern-like and Dark10's draw a monochrome glyph set; the other themes
-        keep the platform look they were designed around.  The selected tab is
-        painted in the theme's accent so the eye lands on it; the rest stay in
-        the muted ink that reads on every surface step.
+        Modern-like draws the thin stroked family; Dark10's switches to the
+        solid qTox-style silhouettes, where the whole icon is one filled shape
+        instead of an outline.  The other themes keep the platform look they
+        were designed around.  The selected tab is painted in the theme's
+        accent so the eye lands on it; the rest stay in the muted ink that
+        reads on every surface step.
         """
         theme = normalize_theme(self.account.theme)
         modern = theme == "Modern-like"
@@ -2046,11 +2048,13 @@ class MainHub(QWidget):
             if not modern and not dark10:
                 self.tabs.setTabIcon(index, QIcon())
                 continue
-            glyph = finet_icons.TAB_ICON_BY_KEY.get(key, "network")
             if dark10:
-                color = "#6BC260" if index == current else "#9E9E9E"
-            else:
-                color = finet_icons.ACCENT if index == current else finet_icons.NEUTRAL
+                glyph = finet_icons.DARK10_TAB_ICON_BY_KEY.get(key, "contact")
+                color = "#6BC260" if index == current else "#BDBDB7"
+                self.tabs.setTabIcon(index, finet_icons.solid_icon(glyph, color, 18))
+                continue
+            glyph = finet_icons.TAB_ICON_BY_KEY.get(key, "network")
+            color = finet_icons.ACCENT if index == current else finet_icons.NEUTRAL
             self.tabs.setTabIcon(index, finet_icons.icon(glyph, color, 18))
 
     def _open_connections_tab(self) -> None:
