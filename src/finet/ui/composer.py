@@ -61,12 +61,16 @@ class RoundActionButton(QToolButton):
     ``QToolButton`` in ``IconOnly`` mode paints the icon and keeps ``text()``
     intact, which is exactly what the language switch needs: the window calls
     ``setText(T("photo"))`` and the tooltip follows automatically.
+
+    Three presentations exist: ``icon`` is the thin Modern-like glyph inside
+    the glass field, ``solid`` is the filled Dark10's silhouette, and ``text``
+    is the classic word-button the older themes were designed around.
     """
 
     def __init__(self, name: str, glyph: str, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.action_name = name
-        self._compact = True
+        self._mode = "icon"
         self.setObjectName("composerAction")
         self.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -84,6 +88,21 @@ class RoundActionButton(QToolButton):
             self.setToolTip(text)
             self.setAccessibleName(text)
 
+    def set_mode(self, mode: str) -> None:
+        """Switch between the three action-button presentations."""
+        self._mode = mode if mode in ("icon", "solid") else "text"
+        if self._mode == "text":
+            self.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+            self.setIcon(QIcon())
+            self.setMinimumSize(0, 0)
+            self.setMaximumSize(16_777_215, 16_777_215)
+            self.setFixedHeight(CLASSIC_PX)
+            return
+        self.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        self.setFixedSize(ACTION_PX, ACTION_PX)
+        self.setMinimumSize(ACTION_PX, ACTION_PX)
+        self.retint(colors().glyph)
+
     def set_compact(self, compact: bool) -> None:
         """Glyph-only inside the glass field, a word-button in the old themes.
 
@@ -91,27 +110,23 @@ class RoundActionButton(QToolButton):
         ``ФОТО`` / ``ВИДЕО`` / ``GIF``: an icon there is a silent redesign of a
         surface someone chose for its familiarity, so it is not done.
         """
-        self._compact = bool(compact)
-        if compact:
-            self.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
-            self.setFixedSize(ACTION_PX, ACTION_PX)
-            self.setMinimumSize(ACTION_PX, ACTION_PX)
-            self.retint(colors().glyph)
-            return
-        self.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
-        self.setIcon(QIcon())
-        self.setMinimumSize(0, 0)
-        self.setMaximumSize(16_777_215, 16_777_215)
-        self.setFixedHeight(CLASSIC_PX)
+        self.set_mode("icon" if compact else "text")
 
     @property
     def compact(self) -> bool:
-        return bool(getattr(self, "_compact", True))
+        return bool(getattr(self, "_mode", "icon") != "text")
+
+    @property
+    def solid(self) -> bool:
+        return bool(getattr(self, "_mode", "icon") == "solid")
 
     def retint(self, colour: str) -> None:
         if not self.compact:
             return
         glyph, _key = ACTION_SPECS.get(self.action_name, ("chat", "chat"))
+        if self.solid:
+            self.setIcon(icons.solid_icon(glyph, colour, GLYPH_PX))
+            return
         self.setIcon(icons.icon(glyph, colour, GLYPH_PX))
 
 
@@ -170,8 +185,9 @@ QToolButton#composerSend:disabled {
 
 COMPOSER_FLAT_QSS = COMPOSER_CLASSIC_QSS
 
-# Dark10's keeps the classic row of word buttons, but the canvas under them is
-# graphite: muted labels, a hairline hover and a solid green send button.
+# Dark10's replaces the word buttons with solid attachment silhouettes, but
+# keeps the graphite canvas, a hairline hover tile and the green word send
+# button so the row still matches the rest of that theme.
 COMPOSER_DARK10_QSS = """
 QFrame#composer {
     background: transparent;
@@ -182,9 +198,7 @@ QToolButton#composerAction {
     border: 1px solid transparent;
     border-radius: 4px;
     color: #9E9E9E;
-    font-size: 12px;
-    font-weight: 600;
-    padding: 2px 8px;
+    padding: 0;
 }
 QToolButton#composerAction:hover {
     background: #32312F;
@@ -331,6 +345,7 @@ class Composer(QFrame):
         super().__init__(parent)
         self.setObjectName("composer")
         self._actions: Dict[str, RoundActionButton] = {}
+        self._mode: Optional[str] = None
         self._sheet = ""
         self._glow = 0.0
         self._glow_anim = QVariantAnimation(self)
@@ -362,15 +377,17 @@ class Composer(QFrame):
         self.btn_send = SendButton(self)
         self.btn_send.clicked.connect(self.send_requested.emit)
         row.addWidget(self.btn_send)
-        self._modern = None
-        self._apply_mode(themes.is_modern_theme())
+        self._mode = None
+        self._apply_mode()
+        self.retint(self._icon_colour())
 
     # -- actions -------------------------------------------------------------
     def add_action(self, name: str) -> RoundActionButton:
         """Add one action button, already dressed for the current theme."""
         glyph, _key = ACTION_SPECS.get(name, ("chat", "chat"))
         button = RoundActionButton(name, glyph, self)
-        button.set_compact(self._modern if self._modern is not None else themes.is_modern_theme())
+        button.set_mode(self._mode or self._presentation_mode())
+        button.retint(self._icon_colour())
         self._actions[name] = button
         return button
 
@@ -408,8 +425,9 @@ class Composer(QFrame):
         row.addSpacing(2)
         row.addWidget(self.input, 1)
         row.addWidget(self.btn_send)
-        self._modern = None
-        self._apply_mode(themes.is_modern_theme())
+        self._mode = None
+        self._apply_mode()
+        self.retint(self._icon_colour())
 
     def set_action_visible(self, name: str, visible: bool) -> None:
         """Show or hide one action without rebuilding the row.
@@ -498,10 +516,10 @@ class Composer(QFrame):
     def sync_theme(self) -> None:
         """Follow the application theme, including a switch made after build.
 
-        Only Modern-like is the glass composer: a pill with round glyphs inside
-        it.  The classic themes keep the field and the word buttons they have
-        always had — see :meth:`_apply_mode`.  Dark10's uses the same words on
-        its own graphite sheet.
+        Modern-like is the glass composer: a pill with round glyphs inside it.
+        Dark10's keeps its classic graphite row but swaps the attachment words
+        for solid silhouettes.  The other themes keep the field and the word
+        buttons they have always had — see :meth:`_apply_mode`.
         """
         modern = themes.is_modern_theme()
         if modern:
@@ -513,30 +531,45 @@ class Composer(QFrame):
         if sheet != self._sheet:
             self._sheet = sheet
             self.setStyleSheet(sheet)
-        self._apply_mode(modern)
-        glyph = colors.glyph if themes.is_dark_theme() else "#4a4a4a"
-        for button in self._actions.values():
-            button.retint(glyph)
+        self._apply_mode()
+        self.retint(self._icon_colour())
 
-    def _apply_mode(self, modern: bool) -> None:
+    def _presentation_mode(self) -> str:
+        if themes.is_modern_theme():
+            return "icon"
+        if themes.is_dark10_theme():
+            return "solid"
+        return "text"
+
+    def _icon_colour(self) -> str:
+        if themes.is_dark10_theme():
+            return "#BDBDB7"
+        if themes.is_dark_theme():
+            return colors.glyph
+        return "#4a4a4a"
+
+    def _apply_mode(self, mode: Optional[str] = None) -> None:
         """Lay the row out for the current theme.
 
         Modern-like: ``[glyphs] [field] (send arrow)`` inside one rounded pill.
+        Dark10's: ``[solid glyphs] [field] [Отправить]`` on the graphite row.
         Everything else: ``[field] [ФОТО] [ВИДЕО] … [Отправить]``, the way the
         composer looked before the round buttons existed.
         """
-        if getattr(self, "_modern", None) == modern:
+        if mode is None:
+            mode = self._presentation_mode()
+        if getattr(self, "_mode", None) == mode:
             return
-        self._modern = bool(modern)
+        self._mode = mode
         row = getattr(self, "_row", None)
         for button in self._actions.values():
-            button.set_compact(modern)
+            button.set_mode(mode)
         send = getattr(self, "btn_send", None)
         if send is not None:
-            send.set_compact(modern)
+            send.set_compact(mode == "icon")
         if row is None:
             return
-        if modern:
+        if mode in ("icon", "solid"):
             index = 0
         else:
             index = row.indexOf(self.input) + 1
@@ -546,7 +579,7 @@ class Composer(QFrame):
             row.removeWidget(button)
         for offset, button in enumerate(self._actions.values()):
             row.insertWidget(index + offset, button)
-        self.setProperty("mode", "field" if modern else "row")
+        self.setProperty("mode", "field" if mode == "icon" else mode)
         style = self.style()
         if style is not None:
             style.unpolish(self)

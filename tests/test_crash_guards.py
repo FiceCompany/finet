@@ -238,10 +238,12 @@ def test_composer_follows_the_theme() -> None:
         popular.sync_theme()
         check(popular.styleSheet() == COMPOSER_DARK10_QSS,
               "Dark10's uses its graphite classic sheet", popular.styleSheet()[:40])
+        photo = popular.action("photo")
         check(
-            popular.action("photo").toolButtonStyle()
-            == Qt.ToolButtonStyle.ToolButtonTextOnly,
-            "and keeps the word buttons on the dark canvas",
+            photo.toolButtonStyle() == Qt.ToolButtonStyle.ToolButtonIconOnly
+            and photo.solid
+            and not photo.icon().isNull(),
+            "and paints solid attachment silhouettes instead of words",
         )
         themes.apply_theme(app, "Modern-like")
         popular.sync_theme()

@@ -1162,10 +1162,15 @@ def test_four_new_140_features() -> None:
 
 def test_dark10_qt_style_icons() -> None:
     print("\n-- 1.4.0: Dark10's qTox-style solid navigation icons --")
-    from PyQt6.QtWidgets import QTabWidget, QWidget
+    import math
 
-    from finet.ui import icons
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtWidgets import QLineEdit, QTabWidget, QWidget
+
+    from finet.ui import icons, themes
+    from finet.ui.composer import ACTION_SPECS, Composer
     from finet.ui.hub import MainHub
+    from finet.ui.i18n import T
 
     keys = list(icons.TAB_ICON_BY_KEY)
     check(
@@ -1174,6 +1179,10 @@ def test_dark10_qt_style_icons() -> None:
             icons.DARK10_TAB_ICON_BY_KEY[key] in icons.SOLID_ICONS for key in keys
         ),
         "every tab has a dedicated Dark10's solid glyph",
+    )
+    check(
+        all(glyph in icons.SOLID_ICONS for glyph, _key in ACTION_SPECS.values()),
+        "every composer action has a solid Dark10's silhouette",
     )
 
     painted = 0
@@ -1200,6 +1209,20 @@ def test_dark10_qt_style_icons() -> None:
         and gear.pixelColor(12, 9).alpha() > 0
         and gear.pixelColor(0, 0).alpha() == 0,
         "the gear is a filled ring with a real hole, like qTox's settings icon",
+    )
+
+    big_gear = icons.solid_pixmap("settings", "#FFFFFF", 96).toImage()
+    ring = []
+    for step in range(1440):
+        angle = 6.283185307179586 * step / 1440
+        x = round(48 + 40 * math.cos(angle))
+        y = round(48 + 40 * math.sin(angle))
+        ring.append(big_gear.pixelColor(x, y).alpha() > 0)
+    teeth = sum(1 for step, on in enumerate(ring) if on and not ring[step - 1])
+    check(
+        teeth == 8,
+        "the reworked gear has eight clean teeth instead of loose spokes",
+        str(teeth),
     )
 
     tabs = QTabWidget()
@@ -1252,6 +1275,88 @@ def test_dark10_qt_style_icons() -> None:
         )
     finally:
         tabs.deleteLater()
+
+    app = qt_app()
+    previous_theme = themes.current_theme() or themes.DEFAULT_THEME
+    composer = None
+    try:
+        themes.apply_theme(app, "Dark10's", "", custom_theme=None)
+        composer = Composer(
+            QLineEdit(),
+            actions=("attach", "photo", "video", "gif", "emoji", "voice", "call"),
+        )
+        for name, key in (
+            ("attach", "attach"),
+            ("photo", "photo"),
+            ("video", "video"),
+            ("gif", "gif"),
+            ("emoji", "emoji"),
+            ("voice", "voice"),
+            ("call", "call"),
+        ):
+            composer.action(name).setText(T(key))
+
+        buttons = list(composer.actions.values())
+        check(
+            all(
+                button.toolButtonStyle() == Qt.ToolButtonStyle.ToolButtonIconOnly
+                and button.solid
+                and not button.icon().isNull()
+                for button in buttons
+            ),
+            "Dark10's paints every attachment as a solid icon-only button",
+        )
+        check(
+            all(button.text() and button.toolTip() == button.text() for button in buttons),
+            "the hidden words still drive tooltips and the language switch",
+        )
+        row = composer.layout()
+        check(
+            row is not None
+            and row.indexOf(composer.action("attach")) < row.indexOf(composer.input),
+            "the solid attachments sit in front of the field, like Modern-like",
+        )
+        check(
+            composer.btn_send.toolButtonStyle() == Qt.ToolButtonStyle.ToolButtonTextOnly,
+            "Dark10's keeps the localised word send button",
+        )
+
+        def coverage(icon) -> int:
+            image = icon.pixmap(16, 16).toImage()
+            return sum(
+                1
+                for y in range(image.height())
+                for x in range(image.width())
+                if image.pixelColor(x, y).alpha() > 0
+            )
+
+        check(
+            coverage(icons.solid_icon("paperclip", "#FFFFFF", 16))
+            > coverage(icons.icon("paperclip", "#FFFFFF", 16)),
+            "the attachment glyph is the heavier solid style, not the thin outline",
+        )
+
+        themes.apply_theme(app, "Modern-like", "", custom_theme=None)
+        composer.sync_theme()
+        check(
+            composer.action("photo").toolButtonStyle()
+            == Qt.ToolButtonStyle.ToolButtonIconOnly
+            and not composer.action("photo").solid,
+            "Modern-like returns to its thin icon-only attachments",
+        )
+
+        themes.apply_theme(app, "Darkness", "", custom_theme=None)
+        composer.sync_theme()
+        check(
+            composer.action("photo").toolButtonStyle()
+            == Qt.ToolButtonStyle.ToolButtonTextOnly
+            and composer.action("photo").icon().isNull(),
+            "the classic themes keep their word buttons",
+        )
+    finally:
+        if composer is not None:
+            composer.deleteLater()
+        themes.apply_theme(app, previous_theme, "", custom_theme=None)
 
 
 def test_eleven_140_wave_features() -> None:

@@ -218,26 +218,67 @@ SOLID_ICONS = {
         "10 0l2-2C15.14 9.14 8.87 9.14 5 13z'/>"
     ),
     "settings": (
-        "<path fill-rule='evenodd' d='M12 4.6a7.4 7.4 0 1 0 0 14.8 7.4 7.4 0 0 "
-        "0 0-14.8zm0 4.6a2.8 2.8 0 1 1 0 5.6 2.8 2.8 0 0 1 0-5.6z'/>"
-        "<rect x='10.8' y='1.5' width='2.4' height='4.5' rx='1.1'/>"
-        "<rect x='10.8' y='18' width='2.4' height='4.5' rx='1.1'/>"
-        "<rect x='1.5' y='10.8' width='4.5' height='2.4' rx='1.1'/>"
-        "<rect x='18' y='10.8' width='4.5' height='2.4' rx='1.1'/>"
-        "<rect x='3.9' y='4.6' width='2.4' height='4.5' rx='1.1' "
-        "transform='rotate(-45 5.1 6.85)'/>"
-        "<rect x='17.7' y='4.6' width='2.4' height='4.5' rx='1.1' "
-        "transform='rotate(45 18.9 6.85)'/>"
-        "<rect x='3.9' y='14.9' width='2.4' height='4.5' rx='1.1' "
-        "transform='rotate(45 5.1 17.15)'/>"
-        "<rect x='17.7' y='14.9' width='2.4' height='4.5' rx='1.1' "
-        "transform='rotate(-45 18.9 17.15)'/>"
+        "<path fill-rule='evenodd' stroke='{c}' stroke-width='1.1' "
+        "stroke-linejoin='round' d='"
+        "M18.63 10.47L22.99 10.46A11.1 11.1 0 0 1 22.99 13.54L18.63 13.53"
+        "A6.8 6.8 0 0 1 17.77 15.60L20.86 18.68A11.1 11.1 0 0 1 18.68 20.86"
+        "L15.60 17.77A6.8 6.8 0 0 1 13.53 18.63L13.54 22.99"
+        "A11.1 11.1 0 0 1 10.46 22.99L10.47 18.63A6.8 6.8 0 0 1 8.40 17.77"
+        "L5.32 20.86A11.1 11.1 0 0 1 3.14 18.68L6.23 15.60"
+        "A6.8 6.8 0 0 1 5.37 13.53L1.01 13.54A11.1 11.1 0 0 1 1.01 10.46"
+        "L5.37 10.47A6.8 6.8 0 0 1 6.23 8.40L3.14 5.32"
+        "A11.1 11.1 0 0 1 5.32 3.14L8.40 6.23A6.8 6.8 0 0 1 10.47 5.37"
+        "L10.46 1.01A11.1 11.1 0 0 1 13.54 1.01L13.53 5.37"
+        "A6.8 6.8 0 0 1 15.60 6.23L18.68 3.14A11.1 11.1 0 0 1 20.86 5.32"
+        "L17.77 8.40A6.8 6.8 0 0 1 18.63 10.47Z"
+        "M14.80 12A2.8 2.8 0 1 0 9.20 12A2.8 2.8 0 1 0 14.80 12Z'/>"
     ),
     "profile": (
         "<path fill-rule='evenodd' d='M5 3h14a2.5 2.5 0 0 1 2.5 2.5v13A2.5 2.5 "
         "0 0 1 19 21H5a2.5 2.5 0 0 1-2.5-2.5v-13A2.5 2.5 0 0 1 5 3zm7 3.3"
         "a2.9 2.9 0 1 0 0 5.8 2.9 2.9 0 0 0 0-5.8zm0 7c-3.1 0-5.3 1.6-5.3 "
         "3.6 0 .5.4.9.9.9h8.8c.5 0 .9-.4.9-.9 0-2-2.2-3.6-5.3-3.6z'/>"
+    ),
+    # Attachment actions get their own solid silhouettes so the Dark10's
+    # composer reads as one family with the sidebar, not a borrowed glyph set.
+    "paperclip": (
+        "<path fill='none' stroke='{c}' stroke-width='2.5' stroke-linecap='round' "
+        "stroke-linejoin='round' d='M19.6 11.4l-7.8 7.8a4.7 4.7 0 0 1-6.6-6.7"
+        "l8.4-8.4a3.1 3.1 0 1 1 4.4 4.4l-8.3 8.3a1.6 1.6 0 0 1-2.3-2.3"
+        "l7.4-7.4'/>"
+    ),
+    "image": (
+        "<path fill-rule='evenodd' d='M5.5 3.5h13A2.5 2.5 0 0 1 21 6v12"
+        "a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 18V6a2.5 2.5 0 0 1 "
+        "2.5-2.5zm3.6 3.7a1.8 1.8 0 1 0 0 3.6 1.8 1.8 0 0 0 0-3.6z"
+        "M4.2 17.3l4.4-4.4 3.4 3.4 2.9-2.9 4.9 4.9v.2c0 .5-.4.9-.9.9H5.1"
+        "a.9.9 0 0 1-.9-.9z'/>"
+    ),
+    "video": (
+        "<rect x='2.6' y='6.1' width='13.3' height='11.8' rx='2.6'/>"
+        "<path d='M16.7 10.7l4.7-2.7v8l-4.7-2.7z'/>"
+    ),
+    "gif": (
+        "<path fill-rule='evenodd' d='M5.4 4.2h13.2A2.4 2.4 0 0 1 21 6.6v10.8"
+        "a2.4 2.4 0 0 1-2.4 2.4H5.4A2.4 2.4 0 0 1 3 17.4V6.6a2.4 2.4 0 0 1 "
+        "2.4-2.4zm5.5 4.5v6.6l5.5-3.3z'/>"
+    ),
+    "smile": (
+        "<path fill-rule='evenodd' d='M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z"
+        "M8.6 8.6a1.15 1.15 0 1 0 0 2.3 1.15 1.15 0 0 0 0-2.3z"
+        "M15.4 8.6a1.15 1.15 0 1 0 0 2.3 1.15 1.15 0 0 0 0-2.3z"
+        "M7.7 13.9c.4 2.1 2.1 3.6 4.3 3.6s3.9-1.5 4.3-3.6c-1.2.9-2.7 1.4"
+        "-4.3 1.4s-3.1-.5-4.3-1.4z'/>"
+    ),
+    "mic": (
+        "<rect x='8.4' y='2.3' width='7.2' height='11.3' rx='3.6'/>"
+        "<path fill='none' stroke='{c}' stroke-width='2.2' stroke-linecap='round' "
+        "d='M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3M8.5 21h7'/>"
+    ),
+    "phone": (
+        "<path stroke='{c}' stroke-width='.9' stroke-linejoin='round' d='"
+        "M7.5 4.5 10 8l-1.7 2.2a8.5 8.5 0 0 0 5.5 5.5L16 14l3.5 2.5"
+        "-1.4 2.4a2 2 0 0 1-2 .9A14.5 14.5 0 0 1 4.2 7.9a2 2 0 0 1 .9-2z'/>"
     ),
 }
 
@@ -280,7 +321,7 @@ def icon(name: str, color: str = NEUTRAL, size: int = 20) -> QIcon:
 def solid_pixmap(name: str, color: str = NEUTRAL, size: int = 20) -> QPixmap:
     """Render one filled qTox-style silhouette at ``size``."""
     body = SOLID_ICONS.get(name) or SOLID_ICONS["contact"]
-    return _render(_SOLID_TEMPLATE.format(c=color, body=body), size)
+    return _render(_SOLID_TEMPLATE.format(c=color, body=body.format(c=color)), size)
 
 
 def solid_icon(name: str, color: str = NEUTRAL, size: int = 20) -> QIcon:
