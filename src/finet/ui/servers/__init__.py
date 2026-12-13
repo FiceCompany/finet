@@ -1408,7 +1408,22 @@ class ServerWindow(QDialog):
         self.screen_state_ready.connect(self._apply_screen_state)
         self.screen_pump_closed.connect(self._apply_pump_closed)
 
-        self.resize(1000, 700)
+        # A room is a chat window, not a second desktop: open it at a size that
+        # fits a laptop screen and let the user drag it smaller.  QDialog does
+        # not show a maximise button by default, and a word-wrapped top bar can
+        # otherwise make the window feel fixed at its first, oversized layout.
+        self.setWindowFlags(
+            self.windowFlags() | Qt.WindowType.WindowMinMaxButtonsHint
+        )
+        self.setSizeGripEnabled(True)
+        preferred_w, preferred_h = 880, 600
+        screen = self.screen()
+        if screen is not None:
+            area = screen.availableGeometry()
+            preferred_w = min(preferred_w, max(420, int(area.width() * 0.9)))
+            preferred_h = min(preferred_h, max(380, int(area.height() * 0.9)))
+        self.setMinimumSize(420, 380)
+        self.resize(preferred_w, preferred_h)
         layout = QVBoxLayout(self)
 
         top = QHBoxLayout()
@@ -4567,9 +4582,14 @@ class ServersView(QWidget):
             net = network_badge(self.account, rec.get("network"))
             if net:
                 label += f"  ·  {net}"
+            locked = bool(rec.get("invite_required")) and not str(rec.get("join_code") or "").strip()
+            if locked:
+                label += f"  ·  {T('invite_badge')}"
             item = QListWidgetItem(label)
             item.setData(Qt.ItemDataRole.UserRole, rec)
             item.setIcon(finet_icons.icon("hash", dsstyle.DS_MUTED, 18))
+            if locked:
+                item.setToolTip(T("server_invite_required"))
             self.public_servers.addItem(item)
         self.btn_refresh_public.setEnabled(True)
         self.public_status.setText(T("public_servers_found", count=len(servers or [])))
@@ -4579,12 +4599,28 @@ class ServersView(QWidget):
         if not item:
             return
         rec = item.data(Qt.ItemDataRole.UserRole) or {}
-        code = rec.get("join_code", "")
+        code = str(rec.get("join_code") or "").strip()
         if not code:
-            QMessageBox.information(self, T("servers_title"), T("server_invite_required"))
-            return
+            name = str(rec.get("name") or str(rec.get("server_id") or "")[:8])
+            code, accepted = QInputDialog.getText(
+                self,
+                T("servers_title"),
+                T("server_invite_prompt", name=name),
+                QLineEdit.EchoMode.Normal,
+                self.join_code.text().strip(),
+            )
+            if not accepted:
+                return
+            code = str(code or "").strip()
+            if not code:
+                return
+        host = str(rec.get("host") or "").strip()
         try:
-            self.svc.join_server(code)
+            port = int(rec.get("port") or 0)
+        except (TypeError, ValueError):
+            port = 0
+        try:
+            server = self.svc.join_server(code, host=host, port=port)
         except DuplicateServerError as exc:
             sid = str(exc.value or "")
             window = self._ensure_window(sid) if sid else None
@@ -4598,7 +4634,13 @@ class ServersView(QWidget):
         except Exception as e:
             QMessageBox.warning(self, T("msg_err"), str(e))
             return
+        self.join_code.clear()
         self._refresh_list()
+        window = self._ensure_window(str((server or {}).get("id") or ""))
+        if window is not None:
+            window.show()
+            window.raise_()
+            window.activateWindow()
 
     def _server_text(self, sid: str, server: dict, unread_by_sid: dict) -> str:
         title = server.get("name") or sid

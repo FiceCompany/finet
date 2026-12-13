@@ -291,6 +291,60 @@ def test_public_refresh_button() -> None:
        all(not o.get("force") for o in periodic), str(periodic))
 
     set_lang("RU")
+
+    # A public listing no longer carries the room key.  Clicking it must ask
+    # for the invite code, otherwise the button is a dead end that looks like a
+    # bug to the person using it.
+    from unittest.mock import patch
+    from PyQt6.QtWidgets import QInputDialog
+
+    view._on_public_servers([{
+        "server_id": "c" * 32,
+        "name": "Locked",
+        "invite_required": True,
+        "host": "198.51.100.9",
+        "port": 2345,
+    }])
+    view.public_servers.setCurrentRow(0)
+    item = view.public_servers.item(0)
+    ok("a locked public server is marked as needing a code",
+       T("invite_badge") in item.text(), item.text())
+
+    joined: list = []
+
+    def fake_join(code, host="", port=0):
+        joined.append((code, host, port))
+        return {"id": "c" * 32}
+
+    with patch.object(QInputDialog, "getText", return_value=("FMS-INVITE", True)), \
+            patch.object(view.svc, "join_server", side_effect=fake_join):
+        view._join_public_selected()
+    ok("clicking asks for the invite code and joins with it",
+       joined == [("FMS-INVITE", "198.51.100.9", 2345)], str(joined))
+
+    joined.clear()
+    with patch.object(QInputDialog, "getText", return_value=("", False)), \
+            patch.object(view.svc, "join_server", side_effect=fake_join):
+        view._join_public_selected()
+    ok("cancelling the invite prompt does nothing", joined == [], str(joined))
+
+    view.close()
+
+
+def test_room_window_sizing() -> None:
+    print("\n-- room windows open compact and can shrink --")
+    app()
+    view, window = _room("Sized")
+    ok("the room does not start at a fixed desktop-sized 1000x700",
+       window.width() <= 900 and window.height() <= 700,
+       f"{window.width()}x{window.height()}")
+    ok("the room has a resize grip", window.isSizeGripEnabled())
+    window.resize(600, 500)
+    app().processEvents()
+    ok("the room can actually be made smaller",
+       window.width() <= 620 and window.height() <= 620,
+       f"{window.width()}x{window.height()}")
+    window.close()
     view.close()
 
 
@@ -453,6 +507,7 @@ def main() -> int:
     test_room_info_line()
     test_admin_panel_switch()
     test_public_refresh_button()
+    test_room_window_sizing()
     test_node_refresh_round()
     test_fms_is_a_share_link_not_a_secret()
     test_state_word()
