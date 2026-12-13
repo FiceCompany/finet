@@ -9,6 +9,11 @@ Dark10's asks for the heavier qTox look instead: solid white silhouettes with
 no outline at all.  ``SOLID_ICONS`` is that second family, drawn on the same
 grid so both sets line up in a tab bar, but filled rather than stroked.
 
+Chinatown asks for a third hand: a lacquer-and-paper line family.  The strokes
+are a touch lighter than the Modern-like ones, the curves are wider, and every
+junction is a filled amber dew-drop or a closed bud, so the navigation reads as
+lacquerwork rather than as a generic outline set.
+
 Icons are colour-parameterised: the shell paints them in a neutral that reads
 on the dark surfaces, and any view can ask for the same glyph in an accent.
 """
@@ -295,6 +300,177 @@ DARK10_TAB_ICON_BY_KEY = {
 }
 
 
+#: Chinatown's navigation glyphs: thin, wide-curved line drawings whose nodes
+#: are solid dew-drops and whose joints are closed buds.  The family shares the
+#: 24x24 grid with the other two, but its silhouette is deliberately softer:
+#: lanterns, folding screens, bowls and plum branches instead of abstract
+#: rectangles and arrows.
+_CHINATOWN_TEMPLATE = (
+    "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' "
+    "stroke='{c}' stroke-width='1.45' stroke-linecap='round' stroke-linejoin='round'>"
+    "{body}</svg>"
+)
+
+CHINATOWN_ICONS = {
+    "chat": (
+        "<path d='M5.1 6.4c0-1.2 1-2.2 2.2-2.2h9.4c1.2 0 2.2 1 2.2 2.2v7"
+        "c0 1.2-1 2.2-2.2 2.2H10l-4.6 3.3.7-3.5c-.6-.4-1-1-1-1.8z'/>"
+        "<path d='M8.5 8.7c1.3-1 2.9-1 4.2-.1M8.5 11.7c2.7-1.2 5.4-.8 7.4.5'/>"
+        "<path d='M16.1 8.3c.5.8 1 1.5 1 2.1a1 1 0 0 1-2 0c0-.6.5-1.3 1-2.1z'"
+        " fill='{c}' stroke='none'/>"
+    ),
+    "bay": (
+        "<path d='M9.4 3.1h5.2M10.1 5h3.8'/>"
+        "<path d='M8.5 5.3c2.3-1.2 4.7-1.2 7 0 1.1.6 1.7 2.5 1.7 4.5"
+        "s-.6 4-1.7 4.7c-2.3 1.2-4.7 1.2-7 0-1.1-.7-1.7-2.7-1.7-4.7"
+        "s.6-3.9 1.7-4.5z'/>"
+        "<path d='M9.1 8.4c1.9 1.1 3.9 1.1 5.8 0M9.1 12.2c1.9 1.1 3.9 1.1 5.8 0'/>"
+        "<path d='M12 16.3v3.2M10.5 20.9h3'/>"
+        "<path d='M12 7.6c.6.9 1.1 1.7 1.1 2.3a1.1 1.1 0 0 1-2.2 0"
+        "c0-.6.5-1.4 1.1-2.3z' fill='{c}' stroke='none'/>"
+    ),
+    "servers": (
+        "<path d='M4.7 4.9h14.6c1 0 1.7.8 1.7 1.7v2c0 1-.8 1.7-1.7 1.7H4.7"
+        "c-1 0-1.7-.8-1.7-1.7v-2c0-1 .8-1.7 1.7-1.7z'/>"
+        "<path d='M4.7 13.7h14.6c1 0 1.7.8 1.7 1.7v2c0 1-.8 1.7-1.7 1.7H4.7"
+        "c-1 0-1.7-.8-1.7-1.7v-2c0-1 .8-1.7 1.7-1.7z'/>"
+        "<circle cx='17.5' cy='9' r='.8' fill='{c}' stroke='none'/>"
+        "<circle cx='17.5' cy='17.8' r='.8' fill='{c}' stroke='none'/>"
+        "<path d='M7 9h6.5M7 17.8h6.5'/>"
+    ),
+    "fields": (
+        "<path d='M3.8 6.4c0-1 .8-1.8 1.8-1.8h2.8v15.7H5.6c-1 0-1.8-.8-1.8-1.8z'/>"
+        "<path d='M9.4 4.2h5.2c1 0 1.8.8 1.8 1.8v12.5c0 1-.8 1.8-1.8 1.8"
+        "H9.4c-1 0-1.8-.8-1.8-1.8V6c0-1 .8-1.8 1.8-1.8z'/>"
+        "<path d='M16.8 6.4c0-1 .8-1.8 1.8-1.8h2.8v15.7h-2.8"
+        "c-1 0-1.8-.8-1.8-1.8z'/>"
+        "<circle cx='12' cy='9.4' r='.72' fill='{c}' stroke='none'/>"
+        "<circle cx='12' cy='12' r='.72' fill='{c}' stroke='none'/>"
+        "<circle cx='12' cy='14.7' r='.72' fill='{c}' stroke='none'/>"
+        "<path d='M5.2 8.2c.9-.6 1.8-.6 2.7 0M5.2 15.6c.9.6 1.8.6 2.7 0'/>"
+        "<path d='M18.2 8.2c-.9-.6-1.8-.6-2.7 0M18.2 15.6c-.9.6-1.8.6-2.7 0'/>"
+    ),
+    "drop": (
+        "<path d='M12 3.3c1.3 1.9 2.4 3.5 2.4 5a2.4 2.4 0 0 1-4.8 0"
+        "c0-1.5 1.1-3.1 2.4-5z'/>"
+        "<path d='M4.3 13.1h15.4c-.2 3.9-3.6 6.9-7.7 6.9s-7.5-3-7.7-6.9z'/>"
+        "<path d='M9.3 20.4h5.4'/>"
+        "<circle cx='12' cy='15.5' r='.9' fill='{c}' stroke='none'/>"
+    ),
+    "connections": (
+        "<path d='M10.3 7.3 8.2 9.4a3.5 3.5 0 0 0 4.9 5l2.1-2.1'/>"
+        "<path d='M13.7 16.7l2.1-2.1a3.5 3.5 0 0 0-4.9-5l-2.1 2.1'/>"
+        "<path d='M10.3 7.3c-1.4-1.6-3.2-2.2-4.6-1.9M13.7 16.7"
+        "c1.4 1.6 3.2 2.2 4.6 1.9'/>"
+        "<circle cx='12' cy='12' r='1.05' fill='{c}' stroke='none'/>"
+    ),
+    "network": (
+        "<path d='M12 10.1c-1.6-.5-3-1.4-4.2-2.6M12 10.1c1.6-.5 3-1.4 4.2-2.6"
+        "M12 10.1c-1.8.7-3.1 2-3.9 3.9M12 10.1c1.8.7 3.1 2 3.9 3.9"
+        "M12 10.1v4.2'/>"
+        "<circle cx='7.1' cy='6.9' r='.85' fill='{c}' stroke='none'/>"
+        "<circle cx='16.9' cy='6.9' r='.85' fill='{c}' stroke='none'/>"
+        "<circle cx='7.5' cy='14.6' r='.85' fill='{c}' stroke='none'/>"
+        "<circle cx='16.5' cy='14.6' r='.85' fill='{c}' stroke='none'/>"
+        "<path d='M12 8.7c.7 1 1.3 1.9 1.3 2.6a1.3 1.3 0 0 1-2.6 0"
+        "c0-.7.6-1.6 1.3-2.6z' fill='{c}' stroke='none'/>"
+        "<path d='M12 14.3v2.2'/>"
+        "<circle cx='12' cy='17.4' r='.7' fill='{c}' stroke='none'/>"
+    ),
+    "settings": (
+        "<circle cx='12' cy='12' r='6.2'/>"
+        "<path d='M12 2.9v2.1M12 19v2.1M2.9 12h2.1M19 12h2.1"
+        "M5.6 5.6l1.5 1.5M16.9 16.9l1.5 1.5M5.6 18.4l1.5-1.5M16.9 7.1l1.5-1.5'/>"
+        "<circle cx='12' cy='3.1' r='.6' fill='{c}' stroke='none'/>"
+        "<circle cx='12' cy='20.9' r='.6' fill='{c}' stroke='none'/>"
+        "<circle cx='3.1' cy='12' r='.6' fill='{c}' stroke='none'/>"
+        "<circle cx='20.9' cy='12' r='.6' fill='{c}' stroke='none'/>"
+        "<circle cx='5.6' cy='5.6' r='.6' fill='{c}' stroke='none'/>"
+        "<circle cx='18.4' cy='18.4' r='.6' fill='{c}' stroke='none'/>"
+        "<circle cx='5.6' cy='18.4' r='.6' fill='{c}' stroke='none'/>"
+        "<circle cx='18.4' cy='5.6' r='.6' fill='{c}' stroke='none'/>"
+        "<path d='M12 9.7c.75 1.05 1.4 2 1.4 2.7a1.4 1.4 0 0 1-2.8 0"
+        "c0-.7.65-1.65 1.4-2.7z' fill='{c}' stroke='none'/>"
+    ),
+    "profile": (
+        "<circle cx='12' cy='8.4' r='3.4'/>"
+        "<path d='M5.1 20.1c.4-4 3.2-6.6 6.9-6.6s6.5 2.6 6.9 6.6'/>"
+        "<path d='M16.9 11.2c.8-.5 1.6-.5 2.4 0'/>"
+        "<path d='M17.9 9.8c.5.7.9 1.3.9 1.8a.9.9 0 0 1-1.8 0c0-.5.4-1.1.9-1.8z'"
+        " fill='{c}' stroke='none'/>"
+    ),
+    "send": (
+        "<path d='M4.6 17.4c3.3-4.9 7.8-8 13.6-9.4'/>"
+        "<path d='M13.8 6 19.1 7.3l-1.3 5.3'/>"
+        "<path d='M4.6 17.4c.3-1.4 1-2.5 2.2-3.3'/>"
+    ),
+    # Composer actions: the same dew-drop and bud vocabulary as the tabs.
+    "paperclip": (
+        "<path d='M18.5 8.8c0-2-1.6-3.6-3.6-3.6-1 0-1.9.4-2.6 1.1L5.4 13.2"
+        "a4.4 4.4 0 0 0 6.2 6.2l6.5-6.5c1.2-1.2 1.2-3.2 0-4.4s-3.2-1.2-4.4 0"
+        "l-6.2 6.2a1.6 1.6 0 0 0 2.3 2.3l5.6-5.6'/>"
+        "<circle cx='18.8' cy='15.2' r='.85' fill='{c}' stroke='none'/>"
+    ),
+    "image": (
+        "<rect x='3.4' y='4.8' width='17.2' height='14.4' rx='3.2'/>"
+        "<path d='M4.8 17.2c2.7-2.9 5.2-4.4 7.5-4.4 1.9 0 3.6 1 5.2 2.9"
+        "M13.8 17.2c1.7-1.8 3.1-2.7 4.4-2.7.9 0 1.7.4 2.4 1.1'/>"
+        "<path d='M8.6 9.5c.6-.9 1.4-1.4 2.3-1.4s1.7.5 2.3 1.4"
+        "c-.6.9-1.4 1.4-2.3 1.4s-1.7-.5-2.3-1.4z'/>"
+        "<circle cx='10.9' cy='9.5' r='.7' fill='{c}' stroke='none'/>"
+    ),
+    "video": (
+        "<rect x='2.9' y='6.2' width='13' height='11.6' rx='3'/>"
+        "<path d='M15.9 10.8l4.3-2.5v7.4l-4.3-2.5z'/>"
+        "<path d='M6.8 9.6c1.3-.7 2.6-.7 3.9 0'/>"
+        "<circle cx='14.4' cy='6.1' r='.85' fill='{c}' stroke='none'/>"
+    ),
+    "gif": (
+        "<rect x='2.9' y='5.2' width='18.2' height='13.6' rx='3'/>"
+        "<path d='M8.5 9.7a2.5 2.5 0 1 0 0 4.8c1.3 0 2.2-.8 2.2-2.1H8.3'/>"
+        "<path d='M12.9 9.7v4.8'/>"
+        "<path d='M17.5 9.7h-2.6v4.8M14.9 12.1h2.2'/>"
+        "<circle cx='5.2' cy='7.1' r='.55' fill='{c}' stroke='none'/>"
+        "<circle cx='18.8' cy='7.1' r='.55' fill='{c}' stroke='none'/>"
+    ),
+    "smile": (
+        "<circle cx='12' cy='12' r='8.2'/>"
+        "<path d='M8.4 9.6c.6-.5 1.2-.5 1.8 0M13.8 9.6c.6-.5 1.2-.5 1.8 0'/>"
+        "<path d='M8.5 14c.9 1.9 2.1 2.9 3.5 2.9s2.6-1 3.5-2.9'/>"
+        "<circle cx='18.6' cy='8.2' r='.8' fill='{c}' stroke='none'/>"
+    ),
+    "mic": (
+        "<rect x='9.2' y='3.4' width='5.6' height='10.4' rx='2.8'/>"
+        "<path d='M6.4 11.6a5.6 5.6 0 0 0 11.2 0M12 17.2v3.2M9.2 20.4h5.6'/>"
+        "<path d='M12 6.1v4.6'/>"
+        "<circle cx='12' cy='5.2' r='.55' fill='{c}' stroke='none'/>"
+    ),
+    "phone": (
+        "<path d='M7.6 4.6 9.9 7.9l-1.6 2.1a8.6 8.6 0 0 0 5.7 5.7l2.1-1.6"
+        " 3.3 2.3-1.4 2.3a2.1 2.1 0 0 1-2.1.9A14.8 14.8 0 0 1 3.6 8.3"
+        "a2.1 2.1 0 0 1 .9-2.1z'/>"
+        "<circle cx='17.5' cy='4.8' r='.8' fill='{c}' stroke='none'/>"
+    ),
+    "voice": (
+        "<path d='M4 10.2v3.6h3.2l4 3.6V6.6l-4 3.6z'/>"
+        "<path d='M14.6 9.4a3.6 3.6 0 0 1 0 5.2M17 7a7 7 0 0 1 0 10'/>"
+        "<circle cx='12' cy='12' r='.75' fill='{c}' stroke='none'/>"
+    ),
+}
+
+CHINATOWN_TAB_ICON_BY_KEY = {
+    "tab_t2t": "chat",
+    "tab_bay": "bay",
+    "tab_servers": "servers",
+    "tab_fields": "fields",
+    "tab_drop": "drop",
+    "tab_connections": "connections",
+    "tab_network": "network",
+    "tab_settings": "settings",
+    "tab_profile_settings": "profile",
+}
+
+
 def _render(svg: str, size: int) -> QPixmap:
     renderer = QSvgRenderer(QByteArray(svg.encode("utf-8")))
     image = QImage(size, size, QImage.Format.Format_ARGB32)
@@ -326,3 +502,14 @@ def solid_pixmap(name: str, color: str = NEUTRAL, size: int = 20) -> QPixmap:
 
 def solid_icon(name: str, color: str = NEUTRAL, size: int = 20) -> QIcon:
     return QIcon(solid_pixmap(name, color, size))
+
+
+def chinatown_pixmap(name: str, color: str = NEUTRAL, size: int = 20) -> QPixmap:
+    """Render one lacquer line-art glyph with its solid dew-drop nodes."""
+    body = CHINATOWN_ICONS.get(name) or CHINATOWN_ICONS["network"]
+    svg = _CHINATOWN_TEMPLATE.format(c=color, body=body.format(c=color))
+    return _render(svg, size)
+
+
+def chinatown_icon(name: str, color: str = NEUTRAL, size: int = 20) -> QIcon:
+    return QIcon(chinatown_pixmap(name, color, size))

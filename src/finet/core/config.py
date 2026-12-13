@@ -185,7 +185,7 @@ AVAILABLE_FONTS = [
     "Microsoft YaHei",
 ]
 
-THEMES = ("GrayClassic", "Toxic Green", "Darkness", "Sunshine", "Side Black", "Modern-like", "Dark10's")
+THEMES = ("GrayClassic", "Toxic Green", "Darkness", "Sunshine", "Side Black", "Modern-like", "Dark10's", "Chinatown")
 LANGUAGES = ("RU", "EN")
 
 DEFAULT_TCP_PORT = 9400

@@ -70,6 +70,11 @@ MOTION_THEMES = ("Modern-like",)
 ACCENT = "#22d3ee"
 ONLINE = "#4ade80"
 OFFLINE = "#5c6178"
+# Chinatown keeps a steady bead even though its theme does not install the
+# web-motion layer: amber while searching, warm jade once the link is up.
+CHINATOWN_PENDING = "#E89B3C"
+CHINATOWN_ONLINE = "#52B788"
+CHINATOWN_OFFLINE = "#7A6257"
 _ACCENT_RGB = (34, 211, 238)
 
 _FADE_MS = 170
@@ -93,6 +98,19 @@ _manager: "MotionManager | None" = None
 
 def motion_enabled() -> bool:
     return _manager is not None and _manager.active
+
+
+def _chinatown_theme() -> bool:
+    """Whether the lacquered sheet is active, without importing it at module load.
+
+    ``themes`` imports this module, so the lookup stays inside the call.
+    """
+    try:
+        from finet.ui import themes
+
+        return themes.is_chinatown_theme()
+    except Exception:  # noqa: BLE001 - a missing theme must not break painting
+        return False
 
 
 def set_theme(app: QApplication, theme_name: str) -> None:
@@ -457,7 +475,8 @@ class PulseDot(QWidget):
         return self._anim.state() == QAbstractAnimation.State.Running
 
     def sync_theme(self) -> None:
-        on = motion_enabled()
+        china = _chinatown_theme()
+        on = motion_enabled() or china
         self.setVisible(on)
         if on:
             self.setFixedSize(12, 12)
@@ -478,7 +497,8 @@ class PulseDot(QWidget):
         self.update()
 
     def paintEvent(self, event) -> None:  # noqa: N802 - Qt name
-        if not motion_enabled():
+        china = _chinatown_theme()
+        if not motion_enabled() and not china:
             return
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
@@ -486,14 +506,19 @@ class PulseDot(QWidget):
         centre = QPointF(self.width() / 2.0, self.height() / 2.0)
         radius = 4.0
         if self._state == "pending":
+            base = QColor(CHINATOWN_PENDING) if china else QColor(*_ACCENT_RGB)
             halo = radius + 1.5 + 1.5 * self._phase
-            painter.setBrush(QColor(*_ACCENT_RGB, int(30 + 50 * self._phase)))
+            halo_colour = QColor(base)
+            halo_colour.setAlpha(int(30 + 50 * self._phase))
+            painter.setBrush(halo_colour)
             painter.drawEllipse(centre, halo, halo)
-            painter.setBrush(QColor(*_ACCENT_RGB, 165 + int(90 * self._phase)))
+            bead = QColor(base)
+            bead.setAlpha(165 + int(90 * self._phase))
+            painter.setBrush(bead)
         elif self._state == "online":
-            painter.setBrush(QColor(ONLINE))
+            painter.setBrush(QColor(CHINATOWN_ONLINE if china else ONLINE))
         else:
-            painter.setBrush(QColor(OFFLINE))
+            painter.setBrush(QColor(CHINATOWN_OFFLINE if china else OFFLINE))
         painter.drawEllipse(centre, radius, radius)
 
 

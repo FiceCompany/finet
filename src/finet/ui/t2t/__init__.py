@@ -1604,10 +1604,11 @@ class T2TView(QWidget):
         self._apply_pin_markers()
 
     def _contact_icon(self, profile: dict) -> QIcon:
-        """The sidebar row's avatar — Modern-like only, picture first.
+        """The sidebar row's avatar — the icon-led themes draw a picture tile.
 
-        The classic themes show no tiles at all; the profile card behind a
-        click keeps its picture in every theme.
+        Modern-like uses a circle, Dark10's a square and Chinatown a lacquer
+        plaque; the classic themes show no tiles at all.  The profile card
+        behind a click keeps its picture in every theme.
         """
         return dsstyle.member_icon(
             profile.get("avatar", ""),

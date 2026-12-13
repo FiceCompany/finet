@@ -126,6 +126,13 @@ def member_icon(data_b64: str, name: str = "", size: int = 24) -> QIcon:
 
     if not themes.avatars_enabled():
         return QIcon()
+    if themes.is_chinatown_theme():
+        # A lacquer plaque: a square with a softly carved corner, warm ink on
+        # smoked chestnut when the account has no picture.
+        return QIcon(ds_avatar(
+            data_b64, name, size, shape="plaque",
+            fill="#2B1B1D", ink="#F5EBE1",
+        ))
     # Dark10's asks for a square tile with a softened corner, not a circle.
     shape = "tile" if themes.is_dark10_theme() else "circle"
     return QIcon(ds_avatar(data_b64, name, size, shape=shape))
@@ -137,11 +144,14 @@ def ds_avatar(
     size: int = 32,
     circle: bool = True,
     shape: str = "",
+    fill: str = DS_ROW,
+    ink: str = DS_TEXT,
 ) -> QPixmap:
     """A shaped avatar: the uploaded picture, or an initial-letter tile.
 
-    ``shape`` wins over ``circle`` when set: ``"circle"``, ``"squircle"`` or
-    ``"tile"`` (the 3-4 px square used by Dark10's).
+    ``shape`` wins over ``circle`` when set: ``"circle"``, ``"squircle"``,
+    ``"plaque"`` (Chinatown's softly carved square) or ``"tile"`` (the 3-4 px
+    square used by Dark10's).
     """
     raw = b""
     try:
@@ -160,10 +170,10 @@ def ds_avatar(
         pixmap = QPixmap.fromImage(image.copy(x, y, size, size))
     else:
         pixmap = QPixmap(size, size)
-        pixmap.fill(QColor(DS_ROW))
+        pixmap.fill(QColor(fill))
         painter = QPainter(pixmap)
         try:
-            painter.setPen(QColor(DS_TEXT))
+            painter.setPen(QColor(ink))
             font = QFont()
             font.setPixelSize(max(11, int(size * 0.42)))
             font.setBold(True)
@@ -174,6 +184,8 @@ def ds_avatar(
             painter.end()
     if shape == "tile":
         return _shape(pixmap, 0.09)
+    if shape == "plaque":
+        return _shape(pixmap, 0.22)
     if shape == "squircle":
         return ds_squircle(pixmap)
     if shape == "circle":
@@ -228,6 +240,61 @@ QLabel#dsCategory {
 }
 """
 
+# Chinatown's sidebar: the same furniture as the Discord column but carved from
+# smoked chestnut.  The selected row is a warm amber wash with a solid bead on
+# its left edge; quiet rows use the sand-bronze ink, and the category headings
+# borrow the sakura accent so the column has two lights rather than one.
+CHINATOWN_LIST_QSS = """
+QListWidget#dsList {
+    background-color: #231618;
+    border: 1px solid #4A332D;
+    border-radius: 10px;
+    outline: 0;
+    padding: 4px;
+}
+QListWidget#dsList::item {
+    background: transparent;
+    border: none;
+    border-left: 3px solid transparent;
+    border-radius: 7px;
+    color: #A68E80;
+    padding: 6px 8px;
+    margin: 1px 2px;
+}
+QListWidget#dsList::item:hover {
+    background: #2B1B1D;
+    color: #F5EBE1;
+}
+QListWidget#dsList::item:selected {
+    background: rgba(232, 155, 60, 0.16);
+    border-left: 3px solid #E89B3C;
+    color: #FFF7EE;
+}
+QListWidget#dsList::item:selected:!active {
+    background: rgba(242, 166, 179, 0.10);
+    color: #E8D4C2;
+}
+QListWidget#dsList::item:disabled {
+    background: transparent;
+    border-left: 3px solid transparent;
+    color: #6F5A4F;
+}
+QListWidget#dsList QScrollBar:vertical { background: transparent; width: 10px; border: none; }
+QListWidget#dsList QScrollBar::handle:vertical {
+    background: #5A3B31; border-radius: 5px; min-height: 24px; margin: 1px;
+}
+QListWidget#dsList QScrollBar::handle:vertical:hover { background: #A66B3E; }
+QListWidget#dsList QScrollBar::add-line, QListWidget#dsList QScrollBar::sub-line { height: 0; }
+QLabel#dsCategory {
+    color: #D98F9B;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 1px;
+    padding: 8px 10px 2px 10px;
+    background: transparent;
+}
+"""
+
 
 def list_qss() -> str:
     """The list sheet for the theme that is on screen right now."""
@@ -238,6 +305,8 @@ def list_qss() -> str:
         # (``QListWidget#dsList``), so the widget keeps no sheet of its own and
         # the application rules show through.
         return ""
+    if themes.is_chinatown_theme():
+        return CHINATOWN_LIST_QSS
     return FROSTED_LIST_QSS if themes.is_modern_theme() else DS_LIST_QSS
 
 

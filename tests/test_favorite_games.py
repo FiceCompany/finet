@@ -137,7 +137,7 @@ def test_account_persistence() -> None:
 
 def test_themes() -> None:
     print("\n-- themes --")
-    check("the UI offers exactly the seven documented themes",
+    check("the UI offers exactly the eight documented themes",
           tuple(CONFIG_THEMES) == THEME_NAMES, str(CONFIG_THEMES))
     check("Brutalist was renamed", normalize_theme("Brutalist") == "Toxic Green")
     check("Classic was renamed", normalize_theme("Classic") == "GrayClassic")
@@ -151,11 +151,19 @@ def test_themes() -> None:
           "#1B1A19" in dark10 and "#232220" in dark10 and "#6BC260" in dark10)
     check("Dark10's keeps square 3-4 px corners",
           "border-radius: 4px" in dark10 and "border-radius: 10px" not in dark10)
-    from finet.ui.themes import is_dark10_theme, is_dark_theme
+    from finet.ui.themes import is_chinatown_theme, is_dark10_theme, is_dark_theme
 
     check("Dark10's is a dark theme with its own helper",
           is_dark10_theme("Dark10's") and not is_dark10_theme("Modern-like")
           and is_dark_theme("Dark10's"))
+    china = THEMES["Chinatown"]
+    check("Chinatown has the lacquered burgundy palette",
+          "#140D0E" in china and "#231618" in china and "#E89B3C" in china)
+    check("Chinatown keeps the sakura accent and warm jade online state",
+          "#F2A6B3" in china and "#52B788" in china)
+    check("Chinatown is a dark theme with its own helper",
+          is_chinatown_theme("Chinatown") and not is_chinatown_theme("Dark10's")
+          and is_dark_theme("Chinatown"))
     check("unknown names fall back safely", normalize_theme("Nope") == DEFAULT_THEME)
     modern = THEMES["Modern-like"]
     check("Modern-like has a real stylesheet", len(modern.strip()) > 200, str(len(modern)))

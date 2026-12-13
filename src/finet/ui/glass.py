@@ -27,7 +27,7 @@ from typing import Any, Set
 
 from PyQt6 import sip
 from PyQt6.QtCore import QEvent, QObject, QPointF, Qt
-from PyQt6.QtGui import QColor, QPainter, QRadialGradient
+from PyQt6.QtGui import QColor, QPainter, QPen, QRadialGradient
 from PyQt6.QtWidgets import QWidget
 
 logger = logging.getLogger("finet.ui.glass")
@@ -192,6 +192,14 @@ AURORA = (
     (0.72, -0.16, 0.55, "#ffffff", 7),
 )
 
+# Chinatown paints its own light: one amber lantern in the upper-left, a faint
+# sakura reflection in the lower-right, a 4 % vignette and four short corner
+# brackets.  The colours match the sheet's palette so the glow never fights it.
+CHINATOWN_GLOW = (
+    (0.18, -0.02, 0.95, "#E89B3C", 46),
+    (0.96, 1.02, 0.68, "#F2A6B3", 16),
+)
+
 
 class Backdrop(QWidget):
     """The coloured light the frosted panels are supposed to be seen through.
@@ -201,7 +209,7 @@ class Backdrop(QWidget):
     backdrop supplies that; everywhere else — and on every Windows 10 machine —
     this widget does, with three very wide, very soft gradients.  It follows the
     window's size, never takes the mouse, and paints nothing outside
-    Modern-like, so the five classic themes are untouched.
+    Modern-like and Chinatown, so the classic themes are untouched.
     """
 
     def __init__(self, window: QWidget) -> None:
@@ -227,10 +235,18 @@ class Backdrop(QWidget):
     def paintEvent(self, event) -> None:  # noqa: N802 - Qt name
         from finet.ui import themes
 
-        if not themes.is_modern_theme():
-            return
         width, height = self.width(), self.height()
         if width <= 0 or height <= 0:
+            return
+        if themes.is_chinatown_theme():
+            painter = QPainter(self)
+            try:
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                self._paint_chinatown(painter, width, height)
+            finally:
+                painter.end()
+            return
+        if not themes.is_modern_theme():
             return
         painter = QPainter(self)
         try:
@@ -249,6 +265,53 @@ class Backdrop(QWidget):
                 painter.drawRect(self.rect())
         finally:
             painter.end()
+
+    def _paint_chinatown(self, painter: QPainter, width: int, height: int) -> None:
+        """Amber lantern light, a sakura reflection, grain and corner brackets."""
+        span = float(max(width, height))
+        painter.setPen(Qt.PenStyle.NoPen)
+        for fx, fy, radius, colour, alpha in CHINATOWN_GLOW:
+            tint = QColor(colour)
+            gradient = QRadialGradient(
+                QPointF(fx * width, fy * height), max(80.0, radius * span * 0.62)
+            )
+            gradient.setColorAt(0.0, QColor(tint.red(), tint.green(), tint.blue(), alpha))
+            gradient.setColorAt(0.48, QColor(tint.red(), tint.green(), tint.blue(), int(alpha * 0.30)))
+            gradient.setColorAt(1.0, QColor(tint.red(), tint.green(), tint.blue(), 0))
+            painter.setBrush(gradient)
+            painter.drawRect(self.rect())
+
+        # A 4-5 % vignette, not a black frame: the canvas stays inside the
+        # #140D0E..#1A1011 range and only the far corners cool down.
+        vignette = QRadialGradient(
+            QPointF(width * 0.5, height * 0.44), max(64.0, span * 0.72)
+        )
+        vignette.setColorAt(0.0, QColor(10, 4, 5, 0))
+        vignette.setColorAt(0.74, QColor(10, 4, 5, 3))
+        vignette.setColorAt(1.0, QColor(10, 4, 5, 12))
+        painter.setBrush(vignette)
+        painter.drawRect(self.rect())
+
+        # A barely visible diagonal grain reads as lacquer rather than a flat
+        # fill, and costs one pen and a handful of lines.
+        grain = QPen(QColor(245, 235, 225, 8))
+        grain.setWidth(1)
+        painter.setPen(grain)
+        for x in range(-height, width, 92):
+            painter.drawLine(x, 0, x + height, height)
+
+        bracket = QPen(QColor(245, 176, 65, 70))
+        bracket.setWidthF(1.2)
+        painter.setPen(bracket)
+        inset, length = 9.0, 22.0
+        for x, y, dx, dy in (
+            (inset, inset, 1, 1),
+            (width - inset, inset, -1, 1),
+            (inset, height - inset, 1, -1),
+            (width - inset, height - inset, -1, -1),
+        ):
+            painter.drawLine(QPointF(x, y), QPointF(x + dx * length, y))
+            painter.drawLine(QPointF(x, y), QPointF(x, y + dy * length))
 
 
 def install_backdrop(window: QWidget) -> "Backdrop | None":

@@ -63,8 +63,9 @@ class RoundActionButton(QToolButton):
     ``setText(T("photo"))`` and the tooltip follows automatically.
 
     Three presentations exist: ``icon`` is the thin Modern-like glyph inside
-    the glass field, ``solid`` is the filled Dark10's silhouette, and ``text``
-    is the classic word-button the older themes were designed around.
+    the glass field, ``solid`` is the filled Dark10's silhouette, ``china`` is
+    Chinatown's lacquer line family, and ``text`` is the classic word-button the
+    older themes were designed around.
     """
 
     def __init__(self, name: str, glyph: str, parent: Optional[QWidget] = None) -> None:
@@ -89,8 +90,8 @@ class RoundActionButton(QToolButton):
             self.setAccessibleName(text)
 
     def set_mode(self, mode: str) -> None:
-        """Switch between the three action-button presentations."""
-        self._mode = mode if mode in ("icon", "solid") else "text"
+        """Switch between the four action-button presentations."""
+        self._mode = mode if mode in ("icon", "solid", "china") else "text"
         if self._mode == "text":
             self.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
             self.setIcon(QIcon())
@@ -120,12 +121,19 @@ class RoundActionButton(QToolButton):
     def solid(self) -> bool:
         return bool(getattr(self, "_mode", "icon") == "solid")
 
+    @property
+    def china(self) -> bool:
+        return bool(getattr(self, "_mode", "icon") == "china")
+
     def retint(self, colour: str) -> None:
         if not self.compact:
             return
         glyph, _key = ACTION_SPECS.get(self.action_name, ("chat", "chat"))
         if self.solid:
             self.setIcon(icons.solid_icon(glyph, colour, GLYPH_PX))
+            return
+        if self.china:
+            self.setIcon(icons.chinatown_icon(glyph, colour, GLYPH_PX))
             return
         self.setIcon(icons.icon(glyph, colour, GLYPH_PX))
 
@@ -230,6 +238,67 @@ QToolButton#composerSend:disabled {
 }
 """
 
+# Chinatown keeps the rounded field of Modern-like but paints it as a lacquered
+# tray: smoked chestnut under a bronze hairline, an amber send bead, and the
+# dew-drop glyphs of its own icon family on the left.  The amber halo around a
+# focused field is drawn by ``ComposerField.paintEvent``.
+CHINATOWN_ACCENT = "#E89B3C"
+CHINATOWN_ACCENT_PRESS = "#D68A2F"
+CHINATOWN_GLYPH = "#D8B99A"
+
+COMPOSER_CHINATOWN_QSS = f"""
+QFrame#composer {{
+    background: qlineargradient(x1: 0, y1: 0, x2: 0, y2: 1,
+        stop: 0 #2E1D1F, stop: 1 #231618);
+    border: 1px solid rgba(245, 176, 65, 0.28);
+    border-radius: 18px;
+}}
+QFrame#composer[focused="true"] {{
+    background: #2B1B1D;
+    border: 1px solid {CHINATOWN_ACCENT};
+}}
+QFrame#composer QLineEdit {{
+    background: transparent;
+    border: none;
+    padding: 6px 2px;
+    color: #F5EBE1;
+    selection-background-color: {CHINATOWN_ACCENT};
+    selection-color: #1A1011;
+    font-size: 14px;
+}}
+QToolButton#composerAction {{
+    background: transparent;
+    border: none;
+    border-radius: 15px;
+    padding: 0;
+}}
+QToolButton#composerAction:hover {{
+    background: rgba(245, 176, 65, 0.10);
+}}
+QToolButton#composerAction:pressed {{
+    background: rgba(245, 176, 65, 0.18);
+}}
+QToolButton#composerAction:disabled {{
+    background: transparent;
+}}
+QToolButton#composerSend {{
+    background: qlineargradient(x1: 0, y1: 0, x2: 0, y2: 1,
+        stop: 0 #F5B041, stop: 1 {CHINATOWN_ACCENT});
+    border: none;
+    border-radius: 16px;
+    padding: 0;
+}}
+QToolButton#composerSend:hover {{
+    background: #F7BE63;
+}}
+QToolButton#composerSend:pressed {{
+    background: {CHINATOWN_ACCENT_PRESS};
+}}
+QToolButton#composerSend:disabled {{
+    background: #3A2825;
+}}
+"""
+
 COMPOSER_QSS = f"""
 QFrame#composer {{
     background: {colors.surface};
@@ -289,14 +358,21 @@ class SendButton(QToolButton):
         super().__init__(parent)
         self.setObjectName("composerSend")
         self._compact = True
+        self._glyph_style = "modern"
         self.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setAutoRaise(True)
         self.setFixedSize(SEND_PX, SEND_PX)
         self.setIconSize(QSize(18, 18))
-        self.setIcon(icons.icon("send", "#0b0d10", 18))
+        self._paint_glyph()
         self.setText("")
+
+    def _paint_glyph(self) -> None:
+        if self._glyph_style == "chinatown":
+            self.setIcon(icons.chinatown_icon("send", "#1A1011", 18))
+            return
+        self.setIcon(icons.icon("send", "#0b0d10", 18))
 
     def setText(self, text: str) -> None:  # noqa: N802 - Qt name
         super().setText(text)
@@ -304,12 +380,13 @@ class SendButton(QToolButton):
             self.setToolTip(text)
             self.setAccessibleName(text)
 
-    def set_compact(self, compact: bool) -> None:
+    def set_compact(self, compact: bool, glyph_style: str = "modern") -> None:
         """A round arrow in the glass field, the word "Отправить" in the rest."""
         self._compact = bool(compact)
+        self._glyph_style = "chinatown" if glyph_style == "chinatown" else "modern"
         if compact:
             self.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
-            self.setIcon(icons.icon("send", "#0b0d10", 18))
+            self._paint_glyph()
             self.setFixedSize(SEND_PX, SEND_PX)
             self.setMinimumSize(SEND_PX, SEND_PX)
             return
@@ -489,7 +566,13 @@ class Composer(QFrame):
     def paintEvent(self, event) -> None:  # noqa: N802 - Qt name
         """Draw the soft accent halo that makes the field read as lit glass."""
         super().paintEvent(event)
-        if self._glow <= 0.01 or not themes.is_modern_theme():
+        if self._glow <= 0.01:
+            return
+        if themes.is_modern_theme():
+            accent = QColor(colors.accent)
+        elif themes.is_chinatown_theme():
+            accent = QColor(CHINATOWN_ACCENT)
+        else:
             return
         painter = QPainter(self)
         try:
@@ -503,7 +586,7 @@ class Composer(QFrame):
                 rect = QRectF(self.rect()).adjusted(inset, inset, -inset, -inset)
                 if rect.width() <= 0 or rect.height() <= 0:
                     continue
-                colour = QColor(colors.accent)
+                colour = QColor(accent)
                 colour.setAlpha(int(alpha * self._glow))
                 pen = QPen(colour)
                 pen.setWidthF(width)
@@ -518,14 +601,17 @@ class Composer(QFrame):
 
         Modern-like is the glass composer: a pill with round glyphs inside it.
         Dark10's keeps its classic graphite row but swaps the attachment words
-        for solid silhouettes.  The other themes keep the field and the word
-        buttons they have always had — see :meth:`_apply_mode`.
+        for solid silhouettes.  Chinatown keeps the pill, lacquers it in warm
+        chestnut and uses its own dew-drop line glyphs.  The other themes keep
+        the field and the word buttons they have always had.
         """
         modern = themes.is_modern_theme()
         if modern:
             sheet = COMPOSER_QSS
         elif themes.is_dark10_theme():
             sheet = COMPOSER_DARK10_QSS
+        elif themes.is_chinatown_theme():
+            sheet = COMPOSER_CHINATOWN_QSS
         else:
             sheet = COMPOSER_CLASSIC_QSS
         if sheet != self._sheet:
@@ -539,9 +625,13 @@ class Composer(QFrame):
             return "icon"
         if themes.is_dark10_theme():
             return "solid"
+        if themes.is_chinatown_theme():
+            return "china"
         return "text"
 
     def _icon_colour(self) -> str:
+        if themes.is_chinatown_theme():
+            return CHINATOWN_GLYPH
         if themes.is_dark10_theme():
             return "#BDBDB7"
         if themes.is_dark_theme():
@@ -553,6 +643,7 @@ class Composer(QFrame):
 
         Modern-like: ``[glyphs] [field] (send arrow)`` inside one rounded pill.
         Dark10's: ``[solid glyphs] [field] [Отправить]`` on the graphite row.
+        Chinatown: ``[dew-drop glyphs] [lacquered field] (amber send bead)``.
         Everything else: ``[field] [ФОТО] [ВИДЕО] … [Отправить]``, the way the
         composer looked before the round buttons existed.
         """
@@ -566,10 +657,13 @@ class Composer(QFrame):
             button.set_mode(mode)
         send = getattr(self, "btn_send", None)
         if send is not None:
-            send.set_compact(mode == "icon")
+            send.set_compact(
+                mode in ("icon", "china"),
+                "chinatown" if mode == "china" else "modern",
+            )
         if row is None:
             return
-        if mode in ("icon", "solid"):
+        if mode in ("icon", "solid", "china"):
             index = 0
         else:
             index = row.indexOf(self.input) + 1

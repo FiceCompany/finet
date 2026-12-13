@@ -451,6 +451,224 @@ THEMES: dict[str, str] = {
         QSplitter::handle { background-color: #3A3937; width: 1px; height: 1px; }
         QSplitter::handle:hover { background-color: #6BC260; }
     """,
+    "Chinatown": """
+        /* Chinatown: a lacquered tea-house after dark.
+           The shell is a warm near-black burgundy (#140D0E..#1A1011) with a
+           soft redwood glow in the upper-left corner; every surface above it
+           is smoked chestnut (#231618..#2B1B1D) behind a 1 px bronze hairline.
+           Amber (#E89B3C..#F5B041) is the action light, sakura (#F2A6B3) is
+           reserved for badges, checked states and links, and the only green
+           in the sheet is the warm jade of a live connection (#52B788). */
+        QWidget { background: transparent; color: #F5EBE1; font-family: 'Segoe UI', 'Arial', sans-serif; font-weight: normal; }
+        QMainWindow, QDialog, QMessageBox, #FiShell {
+            background: qradialgradient(cx: 0.20, cy: -0.05, radius: 1.25, fx: 0.20, fy: -0.05,
+                stop: 0 #1A1011, stop: 0.38 #180F10, stop: 0.72 #160E0F, stop: 1 #140D0E);
+            color: #F5EBE1; font-family: 'Segoe UI', 'Arial', sans-serif; font-weight: normal;
+        }
+        QTextBrowser, QTextEdit, QPlainTextEdit, QLineEdit {
+            background-color: rgba(43, 27, 29, 0.82); border: 1px solid #4A332D;
+            border-radius: 10px; color: #F5EBE1; padding: 7px 10px;
+            selection-background-color: rgba(232, 155, 60, 0.35); selection-color: #FFF7EE;
+        }
+        QTextBrowser { padding: 6px; }
+        QTextBrowser:hover, QTextEdit:hover, QPlainTextEdit:hover, QLineEdit:hover { border-color: rgba(245, 176, 65, 0.42); }
+        QTextBrowser:focus, QTextEdit:focus, QPlainTextEdit:focus, QLineEdit:focus {
+            border: 1px solid #E89B3C; background-color: rgba(43, 27, 29, 0.94);
+        }
+        QTextBrowser:disabled, QTextEdit:disabled, QPlainTextEdit:disabled, QLineEdit:disabled {
+            color: #7A6257; border-color: #3A2825; background-color: rgba(26, 16, 17, 0.72);
+        }
+
+        QPushButton {
+            background: qlineargradient(x1: 0, y1: 0, x2: 0, y2: 1,
+                stop: 0 #2E1D1F, stop: 1 #231618);
+            border: 1px solid rgba(245, 176, 65, 0.24); border-radius: 9px;
+            color: #F5EBE1; padding: 7px 16px; min-height: 20px; font-weight: normal;
+        }
+        QPushButton:hover { background: qlineargradient(x1: 0, y1: 0, x2: 0, y2: 1, stop: 0 #3A2427, stop: 1 #2B1B1D); border-color: rgba(245, 176, 65, 0.46); }
+        QPushButton:pressed { background: #3E2629; border-color: rgba(242, 166, 179, 0.48); }
+        QPushButton:checked { background-color: rgba(242, 166, 179, 0.13); border-color: rgba(242, 166, 179, 0.52); color: #FFF3F5; }
+        QPushButton:default {
+            background: qlineargradient(x1: 0, y1: 0, x2: 0, y2: 1, stop: 0 #F5B041, stop: 1 #E89B3C);
+            border: none; color: #1A1011; font-weight: 600;
+        }
+        QPushButton:default:hover { background: #F7BE63; }
+        QPushButton:default:pressed { background: #D68A2F; }
+        QPushButton:disabled { background-color: rgba(26, 16, 17, 0.66); border-color: #3A2825; color: #7A6257; }
+        QPushButton:flat { background: transparent; border: none; color: #D8B99A; }
+        QPushButton:flat:hover { background-color: rgba(245, 176, 65, 0.08); color: #F5EBE1; }
+        QToolButton { background: transparent; border: none; border-radius: 7px; padding: 4px; color: #D8B99A; }
+        QToolButton:hover { background-color: rgba(232, 155, 60, 0.12); color: #F5EBE1; }
+        QToolButton:pressed { background-color: rgba(232, 155, 60, 0.20); }
+
+        QGroupBox {
+            background-color: rgba(35, 22, 24, 0.72); border: 1px solid #4A332D;
+            border-radius: 10px; margin-top: 16px; padding: 14px 12px 10px 12px; color: #A68E80;
+        }
+        QGroupBox::title {
+            subcontrol-origin: margin; subcontrol-position: top left;
+            left: 12px; padding: 0 6px; color: #C9A88C; background-color: #1A1011;
+        }
+
+        QComboBox, QSpinBox, QDoubleSpinBox, QDateEdit, QTimeEdit, QDateTimeEdit {
+            background-color: rgba(43, 27, 29, 0.82); border: 1px solid #4A332D;
+            border-radius: 10px; color: #F5EBE1; padding: 5px 10px; min-height: 20px;
+            selection-background-color: rgba(232, 155, 60, 0.35); selection-color: #FFF7EE;
+        }
+        QComboBox:hover, QSpinBox:hover, QDoubleSpinBox:hover,
+        QDateEdit:hover, QTimeEdit:hover, QDateTimeEdit:hover { border-color: rgba(245, 176, 65, 0.42); }
+        QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus,
+        QDateEdit:focus, QTimeEdit:focus, QDateTimeEdit:focus { border-color: #E89B3C; }
+        QComboBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled,
+        QDateEdit:disabled, QTimeEdit:disabled, QDateTimeEdit:disabled {
+            color: #7A6257; border-color: #3A2825; background-color: rgba(26, 16, 17, 0.72);
+        }
+        QComboBox::drop-down { border: none; width: 24px; }
+        QComboBox QAbstractItemView, QComboBox QListView {
+            background-color: #231618; color: #F5EBE1; border: 1px solid #4A332D;
+            border-radius: 9px; selection-background-color: rgba(232, 155, 60, 0.18);
+            selection-color: #FFF7EE; outline: 0; padding: 4px;
+        }
+        QSpinBox::up-button, QSpinBox::down-button,
+        QDoubleSpinBox::up-button, QDoubleSpinBox::down-button { width: 0px; border: none; }
+
+        QListWidget, QListView, QTreeWidget, QTableWidget, QTableView {
+            background-color: rgba(35, 22, 24, 0.74); border: 1px solid #4A332D;
+            border-radius: 11px; color: #F5EBE1; outline: 0; padding: 4px;
+        }
+        QListWidget::item, QListView::item, QTreeWidget::item { padding: 8px 10px; border-radius: 7px; margin: 1px 2px; }
+        QListWidget::item:hover, QListView::item:hover, QTreeWidget::item:hover { background-color: #2B1B1D; color: #FFF7EE; }
+        QListWidget::item:selected, QListView::item:selected, QTreeWidget::item:selected {
+            background-color: rgba(232, 155, 60, 0.17); color: #FFFFFF;
+        }
+        QListWidget::item:selected:!active, QListView::item:selected:!active, QTreeWidget::item:selected:!active {
+            background-color: rgba(242, 166, 179, 0.10); color: #E8D4C2;
+        }
+        QListWidget::item:pressed, QListView::item:pressed, QTreeWidget::item:pressed { background-color: rgba(232, 155, 60, 0.24); }
+        QTableWidget::item, QTableView::item { padding: 6px; border: none; }
+        QTableWidget::item:selected, QTableView::item:selected { background-color: rgba(232, 155, 60, 0.20); color: #FFFFFF; }
+        QTableWidget, QTableView { gridline-color: #3A2825; alternate-background-color: rgba(26, 16, 17, 0.55); }
+        QHeaderView::section {
+            background-color: rgba(26, 16, 17, 0.72); color: #C9A88C; border: none;
+            border-bottom: 1px solid #4A332D; border-right: 1px solid #3A2825; padding: 7px 10px;
+        }
+        QHeaderView::section:hover { background-color: #2B1B1D; color: #F5EBE1; }
+        QTableCornerButton::section { background-color: #231618; border: none; }
+
+        QTabWidget::pane { border: none; background: transparent; margin-top: 4px; }
+        QTabBar::tab {
+            background: transparent; border: none; border-bottom: 2px solid transparent;
+            border-radius: 7px; color: #A68E80; padding: 8px 13px; margin-right: 3px;
+        }
+        QTabBar::tab:hover { background: rgba(245, 176, 65, 0.07); color: #F5EBE1; }
+        QTabBar::tab:selected { background: rgba(232, 155, 60, 0.10); border-bottom: 2px solid #E89B3C; color: #FFF7EE; }
+        QTabBar::tab:disabled { color: #6F5A4F; }
+        QTabBar QToolButton { background-color: #2B1B1D; border: 1px solid #4A332D; border-radius: 6px; color: #C9A88C; }
+        QTabBar QToolButton:hover { background-color: #3A2427; color: #FFF7EE; }
+
+        QLabel { background: transparent; color: #F5EBE1; }
+        QLabel#NetStatus {
+            background-color: rgba(43, 27, 29, 0.72); border: 1px solid #4A332D;
+            border-radius: 9px; padding: 4px 12px; color: #A68E80;
+        }
+        QLabel#NetStatus[state="online"] {
+            background-color: rgba(82, 183, 136, 0.12); border-color: rgba(82, 183, 136, 0.46); color: #8FD6B4;
+        }
+        QLabel#NetStatus[state="pending"] {
+            background-color: rgba(232, 155, 60, 0.13); border-color: rgba(232, 155, 60, 0.48); color: #F5B041;
+        }
+        QLabel#NetStatus[state="offline"] {
+            background-color: rgba(43, 27, 29, 0.72); border-color: #4A332D; color: #A68E80;
+        }
+        QCheckBox, QRadioButton { color: #F5EBE1; spacing: 8px; background: transparent; }
+        QCheckBox::indicator, QRadioButton::indicator {
+            width: 16px; height: 16px; border: 1px solid #6B4A3C;
+            border-radius: 4px; background-color: #1A1011;
+        }
+        QRadioButton::indicator { border-radius: 8px; }
+        QCheckBox::indicator:hover, QRadioButton::indicator:hover { border-color: #F5B041; }
+        QCheckBox::indicator:checked, QRadioButton::indicator:checked {
+            background-color: #E89B3C; border-color: #F5B041;
+        }
+        QCheckBox::indicator:disabled, QRadioButton::indicator:disabled {
+            background-color: #231618; border-color: #3A2825;
+        }
+
+        QProgressBar {
+            background-color: #3A2825; border: none; border-radius: 3px;
+            text-align: center; color: #F5EBE1; min-height: 8px;
+        }
+        QProgressBar::chunk {
+            background: qlineargradient(x1: 0, y1: 0, x2: 1, y2: 0, stop: 0 #E89B3C, stop: 1 #F5B041);
+            border-radius: 3px;
+        }
+
+        QSlider::groove:horizontal { height: 4px; background: #3A2825; border-radius: 2px; }
+        QSlider::sub-page:horizontal { background: #E89B3C; border-radius: 2px; }
+        QSlider::handle:horizontal {
+            background: #F5EBE1; border: 1px solid #E89B3C;
+            width: 14px; margin: -6px 0; border-radius: 7px;
+        }
+        QSlider::handle:horizontal:hover { background: #FFF7EE; border-color: #F5B041; }
+
+        QScrollArea { border: none; background: transparent; }
+        QScrollBar:vertical { background: transparent; width: 10px; margin: 2px; }
+        QScrollBar::handle:vertical { background: #5A3B31; border-radius: 5px; min-height: 28px; }
+        QScrollBar::handle:vertical:hover { background: #A66B3E; }
+        QScrollBar:horizontal { background: transparent; height: 10px; margin: 2px; }
+        QScrollBar::handle:horizontal { background: #5A3B31; border-radius: 5px; min-width: 28px; }
+        QScrollBar::handle:horizontal:hover { background: #A66B3E; }
+        QScrollBar::add-line, QScrollBar::sub-line { width: 0px; height: 0px; }
+        QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }
+
+        QMenu {
+            background-color: #231618; border: 1px solid #4A332D; border-radius: 10px;
+            color: #F5EBE1; padding: 6px;
+        }
+        QMenu::item { background: transparent; border-radius: 7px; padding: 7px 18px; }
+        QMenu::item:selected { background-color: rgba(232, 155, 60, 0.15); color: #FFF7EE; }
+        QMenu::item:disabled { color: #6F5A4F; }
+        QMenu::separator { height: 1px; background: #4A332D; margin: 4px 8px; }
+        QMenu::indicator {
+            width: 14px; height: 14px; margin-left: 4px; border: 1px solid #6B4A3C;
+            border-radius: 4px; background-color: #1A1011;
+        }
+        QMenu::indicator:exclusive { border-radius: 7px; }
+        QMenu::indicator:checked { background-color: #E89B3C; border-color: #F5B041; }
+        QMenu::indicator:disabled { background-color: #231618; border-color: #3A2825; }
+        QToolTip {
+            background-color: #2B1B1D; border: 1px solid rgba(242, 166, 179, 0.30);
+            border-radius: 7px; color: #F5EBE1; padding: 5px 9px;
+        }
+
+        QFrame.HubSessionCard {
+            background: qlineargradient(x1: 0, y1: 0, x2: 0, y2: 1, stop: 0 #2B1B1D, stop: 1 #231618);
+            border: 1px solid #4A332D; border-top: 1px solid rgba(245, 176, 65, 0.34);
+            border-radius: 11px; margin-bottom: 10px;
+        }
+        QFrame.HubSessionCard:hover { border-color: rgba(245, 176, 65, 0.52); }
+        QFrame#HubHeader, QFrame#HubAppBar {
+            background-color: rgba(26, 16, 17, 0.92);
+            border-bottom: 1px solid #4A332D;
+        }
+        QFrame#HubHeader QLabel, QFrame#HubAppBar QLabel { background: transparent; color: #F5EBE1; }
+        QPushButton#AppAbout {
+            background-color: transparent; border: 1px solid #4A332D; border-radius: 9px;
+            color: #C9A88C; padding: 6px 14px;
+        }
+        QPushButton#AppAbout:hover { background-color: rgba(245, 176, 65, 0.08); border-color: rgba(245, 176, 65, 0.42); color: #F5EBE1; }
+        QPushButton#AppAbout:pressed { background-color: rgba(245, 176, 65, 0.14); }
+
+        QDialogButtonBox QPushButton { min-width: 88px; }
+        QStatusBar { background-color: rgba(26, 16, 17, 0.72); color: #A68E80; border-top: 1px solid #3A2825; }
+        QStatusBar::item { border: none; }
+        QToolBar { background-color: transparent; border: none; border-bottom: 1px solid #3A2825; spacing: 6px; padding: 4px; }
+        QAbstractScrollArea::corner { background: transparent; }
+        QSizeGrip { background: transparent; width: 12px; height: 12px; }
+        QTextBrowser a { color: #F2A6B3; text-decoration: none; }
+        QSplitter::handle { background-color: #3A2825; width: 2px; }
+        QSplitter::handle:hover { background-color: #E89B3C; }
+    """,
     "Dark": "",
     "Dark Blue": "",
 }
@@ -466,8 +684,10 @@ THEME_NAMES = (
     "Side Black",
     "Modern-like",
     "Dark10's",
+    "Chinatown",
 )
 DARK10_THEME = "Dark10's"
+CHINATOWN_THEME = "Chinatown"
 DEFAULT_THEME = "Modern-like"
 
 DEFAULT_CUSTOM_THEME: dict = {
@@ -667,6 +887,8 @@ _THEME_ALIASES = {
     "ModernLike": "Modern-like",
     "Dark10": DARK10_THEME,
     "Dark10s": DARK10_THEME,
+    "China Town": CHINATOWN_THEME,
+    "China": CHINATOWN_THEME,
 }
 _BUILTIN_THEME_KEYS = frozenset(
     name.casefold() for name in (*THEMES, *_THEME_ALIASES)
@@ -704,8 +926,9 @@ def _with_font(stylesheet: str, family: str) -> str:
 
 # Dark10's is a graphite theme end to end: the navigation, the canvas and the
 # working panels all use dark surfaces, so it belongs to the dark set too.
+# Chinatown is dark burgundy with warm light, not a light theme either.
 DARK_THEMES = frozenset(
-    {"Modern-like", "Darkness", "Side Black", "Toxic Green", DARK10_THEME}
+    {"Modern-like", "Darkness", "Side Black", "Toxic Green", DARK10_THEME, CHINATOWN_THEME}
 )
 
 _current_theme = DEFAULT_THEME
@@ -725,14 +948,15 @@ MODERN_THEMES = frozenset({"Modern-like"})
 
 
 def avatars_enabled() -> bool:
-    """Avatar tiles belong to Modern-like and Dark10's; the classics show none.
+    """Avatar tiles belong to the three icon-led themes; the classics show none.
 
     The old themes were chosen for their colours, and a column of tiles next to
     every nickname is not part of their look — the picture stays available on
     the profile card, where it is always shown.  Dark10's asks for square
-    avatars with barely rounded corners, which ``dsstyle.member_icon`` draws.
+    avatars with barely rounded corners, which ``dsstyle.member_icon`` draws;
+    Chinatown softens the tile into a lacquer plaque.
     """
-    return is_modern_theme() or is_dark10_theme()
+    return is_modern_theme() or is_dark10_theme() or is_chinatown_theme()
 
 
 def is_modern_theme(name: str = "") -> bool:
@@ -746,6 +970,13 @@ def is_dark10_theme(name: str = "") -> bool:
     if not name and _active_custom_theme is not None:
         return False
     return normalize_theme(name or _current_theme) == DARK10_THEME
+
+
+def is_chinatown_theme(name: str = "") -> bool:
+    """The lacquered burgundy sheet with its own amber line-art icon family."""
+    if not name and _active_custom_theme is not None:
+        return False
+    return normalize_theme(name or _current_theme) == CHINATOWN_THEME
 
 
 _last_stylesheet = ""

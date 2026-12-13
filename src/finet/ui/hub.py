@@ -2020,21 +2020,28 @@ class MainHub(QWidget):
 
         Modern-like draws the thin stroked family; Dark10's switches to the
         solid qTox-style silhouettes, where the whole icon is one filled shape
-        instead of an outline.  The other themes keep the platform look they
-        were designed around.  The selected tab is painted in the theme's
-        accent so the eye lands on it; the rest stay in the muted ink that
-        reads on every surface step.
+        instead of an outline; Chinatown draws its lacquer line family, whose
+        junctions are solid amber dew-drops.  The other themes keep the platform
+        look they were designed around.  The selected tab is painted in the
+        theme's accent so the eye lands on it; the rest stay in the muted ink
+        that reads on every surface step.
         """
         theme = normalize_theme(self.account.theme)
         modern = theme == "Modern-like"
         dark10 = theme == "Dark10's"
+        chinatown = theme == "Chinatown"
         current = self.tabs.currentIndex()
         for widget, key in self._tab_pairs():
             index = self.tabs.indexOf(widget)
             if index < 0:
                 continue
-            if not modern and not dark10:
+            if not modern and not dark10 and not chinatown:
                 self.tabs.setTabIcon(index, QIcon())
+                continue
+            if chinatown:
+                glyph = finet_icons.CHINATOWN_TAB_ICON_BY_KEY.get(key, "network")
+                color = "#F5B041" if index == current else "#A68E80"
+                self.tabs.setTabIcon(index, finet_icons.chinatown_icon(glyph, color, 18))
                 continue
             if dark10:
                 glyph = finet_icons.DARK10_TAB_ICON_BY_KEY.get(key, "contact")
@@ -2044,6 +2051,27 @@ class MainHub(QWidget):
             glyph = finet_icons.TAB_ICON_BY_KEY.get(key, "network")
             color = finet_icons.ACCENT if index == current else finet_icons.NEUTRAL
             self.tabs.setTabIcon(index, finet_icons.icon(glyph, color, 18))
+        pulse = getattr(self, "net_pulse", None)
+        if pulse is not None:
+            pulse.sync_theme()
+        if chinatown:
+            install = getattr(self, "_install_lacquer_backdrop", None)
+            if install is not None:
+                install()
+
+    def _install_lacquer_backdrop(self) -> None:
+        """Give the lacquered shell its glow layer, including at first show."""
+        try:
+            from finet.ui import glass
+
+            glass.install_backdrop(self)
+        except Exception:  # noqa: BLE001 - a missing glow must not break the hub
+            logger.debug("Chinatown backdrop failed", exc_info=True)
+
+    def showEvent(self, event) -> None:  # noqa: N802 - Qt override
+        super().showEvent(event)
+        if normalize_theme(self.account.theme) == "Chinatown":
+            self._install_lacquer_backdrop()
 
     def _open_connections_tab(self) -> None:
         """Open Fi.Connections from the Network settings page."""
