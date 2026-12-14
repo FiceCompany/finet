@@ -345,12 +345,144 @@ def test_offline_mailbox_e2ee() -> None:
     asyncio.run(_run())
 
 
+def test_offline_large_files_and_audit_fixes() -> None:
+    print("-- Offline large files & audit regression fixes --", flush=True)
+    _app()
+    from unittest.mock import patch
+    from PyQt6.QtWidgets import QMessageBox
+    from finet.network.node import FinetNode
+    from finet.network.thread import NetworkThread
+    from finet.services.server_service import _HOST_AUTHORITATIVE
+
+    # 1. Remote poll vote option 0 and _HOST_AUTHORITATIVE
+    check("poll_create & poll_vote in _HOST_AUTHORITATIVE", {"poll_create", "poll_vote"} <= _HOST_AUTHORITATIVE)
+    acc_h, _ = make_account("PollHost")
+    acc_m, _ = make_account("PollMem")
+    svc_h = ServerService(acc_h, lambda _c: None)
+    srv = svc_h.create_server("Opt0Room")
+    sid = srv["id"]
+    pmsg = svc_h.send_poll("First option?", ["Zero", "One"], server_id=sid)
+    pid = pmsg["poll_id"]
+    svc_m = ServerService(acc_m, lambda _c: None)
+    svc_m.active[sid] = {
+        "id": sid, "name": "Opt0Room", "is_host": False, "host_peer": "host-p",
+        "config": dict(srv["config"]), "history": [], "polls": {pid: dict(pmsg["poll"], votes={"0": [], "1": []})},
+    }
+    svc_m.handle_packet("host-p", {"action": "poll_vote", "protocol": "/finet/server/1.0.0", "payload": {"server_id": sid, "poll_id": pid, "option_index": 0, "voter_nid": "voter-x"}})
+    check("remote poll_vote for option 0 is recorded", "voter-x" in svc_m.active[sid]["polls"][pid]["votes"]["0"])
+
+    # 2. _packet_id distinguishes file_cancel vs file_chunk & delivered vs read receipts
+    dummy_node = SimpleNamespace(_pkt_seen=set())
+    p_chunk0 = {"protocol": "/finet/t2t/1.0.0", "action": "file_chunk", "payload": {"file_id": "fid1", "offset": 0}}
+    p_cancel = {"protocol": "/finet/t2t/1.0.0", "action": "file_cancel", "payload": {"file_id": "fid1"}}
+    id_chunk0 = FinetNode._packet_id(dummy_node, p_chunk0)
+    id_cancel = FinetNode._packet_id(dummy_node, p_cancel)
+    check("file_cancel packet id differs from file_chunk offset 0", bool(id_chunk0) and bool(id_cancel) and id_chunk0 != id_cancel)
+
+    p_rec1 = {"protocol": "/finet/t2t/1.0.0", "action": "receipt", "payload": {"id": "m99", "e2ee": {"nonce": "n1"}}}
+    p_rec2 = {"protocol": "/finet/t2t/1.0.0", "action": "receipt", "payload": {"id": "m99", "e2ee": {"nonce": "n2"}}}
+    check("delivered & read receipts have distinct packet ids", FinetNode._packet_id(dummy_node, p_rec1) != FinetNode._packet_id(dummy_node, p_rec2))
+
+    # 3. _assemble_file / file_cancel rejects non-owner abort
+    acc_o, priv_o = make_account("FileOwner")
+    acc_x, priv_x = make_account("Attacker")
+    svc_rx = T2TService(acc_o, lambda _c: None, None, private_material=priv_o)
+    svc_rx.remember_profile(acc_o.public_profile())
+    svc_rx.remember_profile(acc_x.public_profile())
+    svc_rx._incoming_files["f99"] = {
+        "name": "big.bin", "total": 100, "expected": 0,
+        "part_path": Path(tempfile.gettempdir()) / "nonexistent_f99.part",
+        "owner": (acc_o.nid, acc_o.linklocal), "transport": "enet", "updated": time.monotonic(),
+    }
+    svc_x = T2TService(acc_x, lambda _c: None, None, private_material=priv_x)
+    svc_x.remember_profile(acc_o.public_profile())
+    bad_cancel = svc_x.protect_packet(t2t_proto.make_file_cancel("f99", acc_x.public_profile()), "enet", acc_o.nid)
+    svc_rx.handle_packet("atk", bad_cancel)
+    check("file_cancel from non-matching owner keeps incoming transfer alive", "f99" in svc_rx._incoming_files)
+    svc_rx._incoming_files.pop("f99", None)
+
+    # 4. Offline large file queued instead of black-holed + single done + DB scoping
+    async def _run_file_and_db() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tpath = Path(tmp) / "huge_test.bin"
+            tpath.write_bytes(b"ABCD" * 512)
+            db = Database(path=Path(tmp) / "file_q.db")
+            await db.open()
+            await db.add_message("shared-id", "enet:c1", "in", "orig c1", kind="text", ts=100.0)
+            await db.add_message("shared-id", "enet:c2", "out", "orig c2", kind="text", ts=200.0)
+            ok_wrong = await db.update_message_body("shared-id", "hacked", contact_id="enet:c1", direction="out")
+            check("scoped update_message_body refuses wrong direction/chat", not ok_wrong)
+            ok_right = await db.update_message_body("shared-id", "edited c1", contact_id="enet:c1", direction="in")
+            rows_c1 = await db.get_messages("enet:c1", limit=10)
+            check("scoped update_message_body updates only target chat/direction", ok_right and rows_c1[0]["body"] == "edited c1")
+
+            # Thread _stream_t2t_file: offline returns queued + single done when online
+            acc_s, _ = make_account("SenderFile")
+            nt = NetworkThread(acc_s)
+            nt.db = db
+            states: list[str] = []
+            nt.t2t_file_progress.connect(lambda ev: states.append(str(ev.get("state"))))
+            nt.node = SimpleNamespace(
+                send_to_nid=lambda _n, _p: asyncio.sleep(0, result=False),
+                send_to_linklocal=lambda _l, _p: asyncio.sleep(0, result=False),
+            )
+            await nt._stream_t2t_file({
+                "path": str(tpath), "name": tpath.name, "size": tpath.stat().st_size,
+                "contact_id": "enet:bob", "file_id": "fid-off", "mode": "enet", "target": "bob-nid",
+                "outbox": {"contact_id": "enet:bob", "mode": "enet", "target": "bob-nid", "body": tpath.name, "kind": "file", "meta": {"local_path": str(tpath)}},
+                "packet_factory": lambda _off, _part: {"action": "file_chunk"},
+            })
+            rows = await db.outbox_list()
+            check("offline stream_t2t_file queues file in outbox & emits queued", "queued" in states and any(r["id"] == "fid-off" for r in rows))
+
+            states.clear()
+            nt.node = SimpleNamespace(
+                send_to_nid=lambda _n, _p: asyncio.sleep(0, result=True),
+                send_to_linklocal=lambda _l, _p: asyncio.sleep(0, result=True),
+            )
+            await nt._stream_t2t_file({
+                "path": str(tpath), "name": tpath.name, "size": tpath.stat().st_size,
+                "contact_id": "enet:bob", "file_id": "fid-off", "mode": "enet", "target": "bob-nid",
+                "outbox": {"contact_id": "enet:bob", "mode": "enet", "target": "bob-nid", "body": tpath.name, "kind": "file", "meta": {"local_path": str(tpath)}},
+                "packet_factory": lambda _off, _part: {"action": "file_chunk"},
+            })
+            rows_after = await db.outbox_list()
+            check("completed stream_t2t_file emits done exactly once & clears outbox", states.count("done") == 1 and not any(r["id"] == "fid-off" for r in rows_after))
+            await db.close()
+
+    asyncio.run(_run_file_and_db())
+
+    # 5. Delete archived contact removes it from _contacts["enet"] and archived_chats; _rerender_chat resets _last_date_key
+    wire = Wire()
+    v, _a, _p = make_view(wire, "ArchTester")
+    v._add_contact_ui("enet", {"nid": "arch-nid", "name": "ArchUser"}, "", persist=False)
+    v._toggle_archive_contact("enet:arch-nid")
+    check("archived item moves to list_archived", v.list_archived.count() == 1 and "enet:arch-nid" in v.account.archived_chats)
+    with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+        v._delete_contact(v.list_archived, v.list_archived.item(0), "enet:arch-nid")
+    check("deleting archived contact cleans enet dict & archived_chats", "enet:arch-nid" not in v._contacts["enet"] and "enet:arch-nid" not in v.account.archived_chats)
+
+    # ServerWindow._rerender_chat resets _last_date_key
+    from finet.services.board_service import BoardService
+    acc_sw, _ = make_account("SwTester")
+    net_sw = SimpleNamespace(_loop=None, submit=lambda _op: None, node=None)
+    svc_sw = ServerService(acc_sw, net_sw.submit)
+    board_sw = BoardService(acc_sw, net_sw.submit, svc_sw)
+    srv_sw = svc_sw.create_server("DateResetRoom")
+    win = ServerWindow(srv_sw, acc_sw, net_sw, svc_sw, board_sw)
+    win._last_date_key = "2026-12-15"
+    win._rerender_chat()
+    check("ServerWindow._rerender_chat resets _last_date_key", win._last_date_key == "")
+    win.close()
+
+
 def main() -> int:
     test_video_player_path_and_attachments()
     test_t2t_edit_folders_archive_snippets_and_safety()
     test_polls_and_permissions()
     test_formatting_spoilers_ghost_and_mute()
     test_offline_mailbox_e2ee()
+    test_offline_large_files_and_audit_fixes()
     failed = [name for name, ok in checks if not ok]
     print(f"\n{len(checks) - len(failed)}/{len(checks)} checks passed", flush=True)
     if failed:

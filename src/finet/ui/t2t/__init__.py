@@ -45,7 +45,15 @@ from finet.core.account import (
 )
 from finet.core.e2ee import public_key_b64
 from finet.core.audio import DEFAULT_CALL_SOUND, DEFAULT_NOTIFY_SOUND
-from finet.core.config import DATA_DIR, SOUNDS_DIR, TEMP_DIR
+from finet.core.config import (
+    DATA_DIR,
+    SOUNDS_DIR,
+    TEMP_DIR,
+    T2T_ENET_MAX_FILE,
+    T2T_ENET_MAX_PHOTO,
+    T2T_LOCAL_MAX_FILE,
+    T2T_LOCAL_MAX_PHOTO,
+)
 from finet.core.games import clean_games
 from finet.network.protocols import t2t as t2t_proto
 from finet.storage.db import account_storage_dir
@@ -2539,7 +2547,7 @@ class T2TView(QWidget):
             self._last_date_by_chat[cid] = key
         sep_html = date_separator_html(format_date_separator(stamp))
         self.chat.append(sep_html)
-        if cid in self._detached_chats:
+        if cid in self._detached_chats and not getattr(self, "_loading_all", False):
             self._detached_chats[cid].append_html(sep_html)
 
     def _append_chat_line(self, cid: str, line_html: str, ts: object = None) -> None:
@@ -2868,7 +2876,7 @@ class T2TView(QWidget):
                 logger.debug("send_edit_msg failed", exc_info=True)
         if self.network._loop:
             self.network.submit(
-                {"op": "edit_t2t_msg", "contact_id": cid, "msg_id": str(mid), "text": cleaned}
+                {"op": "edit_t2t_msg", "contact_id": cid, "msg_id": str(mid), "text": cleaned, "direction": "out"}
             )
         self._reload_current_chat()
 
@@ -2888,7 +2896,9 @@ class T2TView(QWidget):
         if cid in self._rendered_ids:
             self._rendered_ids[cid].discard(str(mid))
         if self.network._loop:
-            self.network.submit({"op": "delete_t2t_msg", "contact_id": cid, "msg_id": str(mid)})
+            self.network.submit(
+                {"op": "delete_t2t_msg", "contact_id": cid, "msg_id": str(mid), "direction": "out"}
+            )
         if self.current_mode in ("enet", "locals") and self.current_target:
             try:
                 self.svc.send_delete_msg(self.current_mode, self.current_target, str(mid))
@@ -3151,6 +3161,7 @@ class T2TView(QWidget):
             on_closed=lambda closed_cid: self._detached_chats.pop(closed_cid, None),
             parent=None,
         )
+        win.chat.anchorClicked.connect(self._handle_chat_link)
         if cid == self.current_contact_id:
             win.chat.setHtml(self.chat.toHtml())
         elif self._chat_cache.get(cid):
@@ -3159,28 +3170,47 @@ class T2TView(QWidget):
         win.show()
 
     def _send_from_detached(self, cid: str, mode: str, text: str) -> None:
+        if bool(getattr(self.account, "ghost_mode", False)):
+            win = self._detached_chats.get(cid)
+            if win is not None:
+                win.append_html(system_html(T("ghost_send_blocked")))
+            return
         prof = dict(self._contacts.get(mode, {}).get(cid) or {})
         target = str(prof.get("nid") if mode == "enet" else prof.get("linklocal") or "")
         if not target or not self.svc.has_key(mode, target):
             return
-        pkt = self.svc.send_text(mode, target, text)
+        expanded = self._expand_snippets(str(text or "").strip())
+        if not expanded:
+            return
+        pkt = self.svc.send_text(mode, target, expanded)
         payload = pkt["payload"]
+        msg_id = str(payload.get("id") or "")
+        self._mark_rendered(cid, msg_id)
+        self._note_line(
+            msg_id,
+            str(self.account.name or T("label_you")),
+            expanded,
+            direction="out",
+            kind="text",
+        )
+        rendered = self._format_text(expanded, msg_id)
         line_html = (
-            f'<a name="{html.escape(str(payload.get("id") or ""), quote=True)}"></a>'
-            f"<b>{html.escape(str(self.account.name or T('label_you')))}:</b> {emoji_pack.render_for(self.account, text)}"
+            f'<a name="{html.escape(msg_id, quote=True)}"></a>'
+            f"<b>{html.escape(str(self.account.name or T('label_you')))}:</b> {rendered}"
         )
         if cid == self.current_contact_id:
-            self.chat.append(line_html)
-        if cid in self._detached_chats:
+            self._append_chat_line(cid, line_html, payload.get("ts"))
+        elif cid in self._detached_chats:
             self._detached_chats[cid].append_html(line_html)
+            self._chat_cache.pop(cid, None)
         if self.network._loop:
             self.network.submit(
                 {
                     "op": "save_t2t_msg",
-                    "msg_id": payload["id"],
+                    "msg_id": msg_id,
                     "contact_id": cid,
                     "direction": "out",
-                    "body": text,
+                    "body": expanded,
                     "kind": "text",
                     "meta": {},
                     "ts": payload.get("ts"),
@@ -3194,7 +3224,7 @@ class T2TView(QWidget):
         they really want gone.  The history is deleted with it, so the answer is
         asked for rather than assumed.
         """
-        mode = "enet" if lw is self.list_enet else "locals"
+        mode = "enet" if lw in (self.list_enet, self.list_archived) else "locals"
         name = str((self._contacts[mode].get(cid) or {}).get("name") or cid)
         answer = QMessageBox.question(
             self,
@@ -3210,6 +3240,20 @@ class T2TView(QWidget):
             table.pop(cid, None)
         self._pins.discard(cid)
         self._save_pins()
+        if cid in (getattr(self.account, "archived_chats", None) or []):
+            self.account.archived_chats = [x for x in self.account.archived_chats if x != cid]
+        folders = dict(getattr(self.account, "t2t_folders", None) or {})
+        if any(cid in (members or []) for members in folders.values()):
+            self.account.t2t_folders = {
+                k: [m for m in (v or []) if m != cid] for k, v in folders.items()
+            }
+        self._save_account_quietly()
+        detached = self._detached_chats.pop(cid, None)
+        if detached is not None:
+            try:
+                detached.close()
+            except Exception:
+                pass
         row = lw.row(item)
         if row >= 0:
             lw.takeItem(row)
@@ -3323,16 +3367,62 @@ class T2TView(QWidget):
         audio_title: str = "",
         duration: float = 0.0,
         is_voice: bool = False,
+        file_id: str = "",
     ) -> None:
-        try:
-            file_id = self.svc.send_file(
-                mode, target, src, is_photo, is_video=is_video,
-                is_audio=is_audio, audio_title=audio_title,
-                duration=duration, is_voice=is_voice,
+        cid = self.svc.contact_id(
+            mode,
+            target if mode != "locals" else "",
+            target if mode == "locals" else "",
+        )
+        kind_name = "photo" if is_photo else ("video" if is_video else ("audio" if is_audio else "file"))
+        offline_queued = bool(
+            self.network._loop
+            and getattr(self.network, "node", None) is not None
+            and mode != "saved"
+            and not self._peer_is_online(mode, target)
+        )
+        if offline_queued:
+            max_photo = T2T_LOCAL_MAX_PHOTO if mode == "locals" else T2T_ENET_MAX_PHOTO
+            max_file = T2T_LOCAL_MAX_FILE if mode == "locals" else T2T_ENET_MAX_FILE
+            if (is_photo and size > max_photo) or (not is_photo and size > max_file):
+                QMessageBox.warning(self, T("msg_err"), T("attach_limit"))
+                return
+            file_id = str(file_id or uuid.uuid4())
+            self.network.submit(
+                {
+                    "op": "outbox_enqueue",
+                    "msg_id": file_id,
+                    "contact_id": cid,
+                    "mode": mode,
+                    "target": target,
+                    "body": src.name,
+                    "kind": kind_name,
+                    "meta": {
+                        "name": src.name,
+                        "size": size,
+                        "local_path": str(src),
+                        "is_photo": bool(is_photo),
+                        "is_video": bool(is_video),
+                        "is_audio": bool(is_audio),
+                        "audio_title": audio_title,
+                        "duration": duration,
+                        "is_voice": bool(is_voice),
+                    },
+                    "ts": time.time(),
+                    "next_try_ts": time.time() + 5.0,
+                }
             )
-        except Exception as e:
-            QMessageBox.warning(self, T("msg_err"), T(str(e)))
-            return
+        else:
+            try:
+                file_id = self.svc.send_file(
+                    mode, target, src, is_photo, is_video=is_video,
+                    is_audio=is_audio, audio_title=audio_title,
+                    duration=duration, is_voice=is_voice,
+                    file_id=file_id or None,
+                )
+            except Exception as e:
+                QMessageBox.warning(self, T("msg_err"), T(str(e)))
+                return
         try:
             self._sent_file_paths.add(src.resolve())
         except (OSError, ValueError):
@@ -3373,9 +3463,12 @@ class T2TView(QWidget):
         if cid in self._detached_chats:
             self._detached_chats[cid].append_html(line)
         self._persist_contact(cid)
-        if file_id:
+        if file_id and not offline_queued:
             self._active_upload = {"file_id": file_id, "mode": mode, "target": target, "cid": cid}
             self.btn_cancel_upload.setVisible(True)
+        if offline_queued and cid == self.current_contact_id:
+            self.chat.append(system_html(T("t2t_file_queued_offline", name=src.name)))
+        if file_id:
             self._mark_rendered(cid, file_id)
             self._note_line(
                 file_id,
@@ -3776,12 +3869,18 @@ class T2TView(QWidget):
                         "ts": time.time(),
                     }
                 )
+        now = time.time()
         for row in self._outbox_rows or []:
             if str(row.get("status") or "") != "queued":
                 continue
             if str(row.get("contact_id") or "") != cid:
                 continue
             if str(row.get("id") or "") in sent_ids:
+                continue
+            meta = row.get("meta") if isinstance(row.get("meta"), dict) else {}
+            if float(meta.get("scheduled_at") or 0.0) > now:
+                continue
+            if str(row.get("kind") or "text") == "text" and float(row.get("next_try_ts") or 0.0) > now:
                 continue
             self._resend_outbox_row(row)
         if sent and cid == self.current_contact_id:
@@ -3851,12 +3950,17 @@ class T2TView(QWidget):
             self._resend_outbox_row(row)
 
     def _resend_outbox_row(self, row: dict) -> None:
-        """Send one queued message again, keeping its id and its quote."""
+        """Send one queued message or attachment again, keeping its id and its quote."""
         row = row or {}
         msg_id = str(row.get("id") or "")
         mode = str(row.get("mode") or "enet")
         target = str(row.get("target") or "")
+        cid = str(row.get("contact_id") or "")
         if not msg_id or not target:
+            return
+        meta = row.get("meta") if isinstance(row.get("meta"), dict) else {}
+        scheduled_at = float(meta.get("scheduled_at") or 0.0)
+        if scheduled_at > time.time():
             return
         now = time.monotonic()
         if now - self._recent_resends.get(msg_id, 0.0) < 15.0:
@@ -3868,16 +3972,82 @@ class T2TView(QWidget):
         if not self.svc.has_key(mode, target):
             self.svc.request_key(mode, target)
             return
-        meta = row.get("meta") if isinstance(row.get("meta"), dict) else {}
+        kind = str(row.get("kind") or "text")
+        if kind in ("file", "photo", "video", "audio"):
+            if not self._peer_is_online(mode, target):
+                return
+            if self._active_upload:
+                return
+            fpath = Path(str(meta.get("local_path") or ""))
+            if not fpath.is_file():
+                if self.network._loop:
+                    self.network.submit({"op": "outbox_drop", "msg_id": msg_id})
+                return
+            try:
+                fid = self.svc.send_file(
+                    mode,
+                    target,
+                    fpath,
+                    is_photo=bool(meta.get("is_photo")),
+                    is_video=bool(meta.get("is_video")),
+                    is_audio=bool(meta.get("is_audio")),
+                    audio_title=str(meta.get("audio_title") or ""),
+                    duration=float(meta.get("duration") or 0.0),
+                    is_voice=bool(meta.get("is_voice")),
+                    file_id=msg_id,
+                )
+                if fid:
+                    self._active_upload = {"file_id": fid, "mode": mode, "target": target, "cid": cid}
+                    if cid == self.current_contact_id:
+                        self.btn_cancel_upload.setVisible(True)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Outbox file resend failed for %s: %s", msg_id[:8], exc)
+            return
+        body = str(row.get("body") or "")
         try:
-            self.svc.send_text(
+            reply_to = self.svc.clean_reply(meta.get("reply_to"))
+            silent = bool(meta.get("silent"))
+            pkt = self.svc.send_text(
                 mode,
                 target,
-                str(row.get("body") or ""),
+                body,
                 msg_id=msg_id,
-                reply_to=self.svc.clean_reply(meta.get("reply_to")),
-                silent=bool(meta.get("silent")),
+                reply_to=reply_to,
+                silent=silent,
             )
+            if scheduled_at > 0 and pkt and cid:
+                ts_val = float((pkt.get("payload") or {}).get("ts") or time.time())
+                if self.network._loop:
+                    save_meta: dict = {}
+                    if reply_to:
+                        save_meta["reply_to"] = reply_to
+                    if silent:
+                        save_meta["silent"] = True
+                    self.network.submit(
+                        {
+                            "op": "save_t2t_msg",
+                            "msg_id": msg_id,
+                            "contact_id": cid,
+                            "direction": "out",
+                            "body": body,
+                            "kind": "text",
+                            "meta": save_meta,
+                            "ts": ts_val,
+                        }
+                    )
+                if cid == self.current_contact_id and msg_id not in self._rendered_ids.get(cid, set()):
+                    self._mark_rendered(cid, msg_id)
+                    self._note_line(msg_id, str(self.account.name or T("label_you")), body, direction="out", kind="text")
+                    silent_hint = f" <span style='color:#94a3b8'>{html.escape(T('t2t_silent_tag'))}</span>" if silent else ""
+                    rendered = self._format_text(body, msg_id)
+                    out_html = (
+                        f'<a name="{html.escape(msg_id, quote=True)}"></a>'
+                        + quote_html(reply_to)
+                        + f"<b>{html.escape(str(self.account.name or T('label_you')))}:</b> {rendered}{silent_hint}"
+                    )
+                    self._append_chat_line(cid, out_html, ts_val)
+                else:
+                    self._chat_cache.pop(cid, None)
         except Exception as exc:  # noqa: BLE001 - one row must not stop the rest
             logger.warning("Outbox resend failed for %s: %s", msg_id[:8], exc)
 
@@ -4170,7 +4340,9 @@ class T2TView(QWidget):
                     self._rendered_ids[cid].discard(mid)
                 self._chat_cache.pop(cid, None)
                 if self.network._loop:
-                    self.network.submit({"op": "delete_t2t_msg", "contact_id": cid, "msg_id": mid})
+                    self.network.submit(
+                        {"op": "delete_t2t_msg", "contact_id": cid, "msg_id": mid, "direction": "in"}
+                    )
                 if cid == self.current_contact_id and self.network._loop:
                     self._reaction_reload_scroll = self.chat.verticalScrollBar().value()
                     self._loading_all = True
@@ -4187,7 +4359,13 @@ class T2TView(QWidget):
                 self._chat_cache.pop(cid, None)
                 if self.network._loop:
                     self.network.submit(
-                        {"op": "edit_t2t_msg", "contact_id": cid, "msg_id": mid, "text": new_text}
+                        {
+                            "op": "edit_t2t_msg",
+                            "contact_id": cid,
+                            "msg_id": mid,
+                            "text": new_text,
+                            "direction": "in",
+                        }
                     )
                 if cid == self.current_contact_id:
                     self._reload_current_chat()
@@ -4349,8 +4527,6 @@ class T2TView(QWidget):
                     if fid:
                         self._mark_rendered(cid, fid)
                     self.chat.append(line)
-                if cid in self._detached_chats:
-                    self._detached_chats[cid].append_html(line)
             if cid and not self._reader_present(cid):
                 if self.network._loop:
                     self.network.submit({"op": "bump_unread", "chat_id": cid})
@@ -4358,7 +4534,7 @@ class T2TView(QWidget):
                     str(sender.get("name") or T("member_unknown")),
                     str(handled.get("name") or Path(path).name or T("attach_kind_file")),
                 )
-            self._play_notify()
+            self._play_notify(cid)
         elif kind == "file_error":
             sender = handled.get("sender") or {}
             if not sender:
@@ -4591,6 +4767,14 @@ class T2TView(QWidget):
             if cid == self.current_contact_id:
                 self.btn_cancel_upload.setVisible(False)
                 self.transfer_row.setVisible(False)
+                self._refresh_delivery_status()
+        elif state == "queued":
+            if self._active_upload and self._active_upload.get("file_id") == ev.get("file_id"):
+                self._active_upload = None
+            if cid == self.current_contact_id:
+                self.btn_cancel_upload.setVisible(False)
+                self.transfer_row.setVisible(False)
+                self.chat.append(system_html(T("t2t_file_queued_offline", name=name)))
                 self._refresh_delivery_status()
         elif state == "failed":
             reason = str(ev.get("error") or "failed")
@@ -4876,6 +5060,12 @@ class T2TView(QWidget):
 
     def closeEvent(self, event) -> None:
         self.flush_draft()
+        for win in list(self._detached_chats.values()):
+            try:
+                win.close()
+            except Exception:
+                pass
+        self._detached_chats.clear()
         self._hangup()
         self._ringback.stop()
         stop_all_audio()

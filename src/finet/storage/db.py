@@ -767,6 +767,7 @@ class Database:
         await self.db.execute("DELETE FROM messages WHERE contact_id=?", (contact_id,))
         await self.db.execute("DELETE FROM outbox WHERE contact_id=?", (contact_id,))
         await self.db.execute("DELETE FROM chat_state WHERE chat_id=?", (contact_id,))
+        await self.db.execute("DELETE FROM t2t_pins WHERE contact_id=?", (contact_id,))
         cur = await self.db.execute("DELETE FROM contacts WHERE id=?", (contact_id,))
         await self.db.commit()
         return cur.rowcount > 0
@@ -1078,32 +1079,95 @@ class Database:
             date_from=date_from, date_to=date_to,
         )
 
-    async def delete_message(self, msg_id: str) -> bool:
-        cur = await self.db.execute("DELETE FROM messages WHERE id=?", (msg_id,))
-        await self.db.commit()
-        return cur.rowcount > 0
+    async def _refresh_contact_preview(self, contact_id: str) -> None:
+        if not contact_id:
+            return
+        cur = await self.db.execute(
+            "SELECT body, kind, ts FROM messages WHERE contact_id=? ORDER BY ts DESC LIMIT 1",
+            (contact_id,),
+        )
+        last = await cur.fetchone()
+        if last is None:
+            await self.db.execute(
+                "UPDATE contacts SET last_message='', last_message_ts=0 WHERE id=?",
+                (contact_id,),
+            )
+            return
+        body = self._open(last["body"], _BODY_AAD)
+        kind = str(last["kind"] or "text")
+        preview = body[:80] if kind == "text" else f"[{kind}]"
+        await self.db.execute(
+            "UPDATE contacts SET last_message=?, last_message_ts=? WHERE id=?",
+            (self._seal(preview, _PREVIEW_AAD), float(last["ts"] or 0.0), contact_id),
+        )
 
-    async def update_message_body(self, msg_id: str, new_body: str, edited: bool = True) -> bool:
-        cur = await self.db.execute("SELECT meta_json FROM messages WHERE id=?", (msg_id,))
+    async def delete_message(
+        self, msg_id: str, contact_id: str = "", direction: str = ""
+    ) -> bool:
+        clauses = ["id=?"]
+        params: list[Any] = [msg_id]
+        if contact_id:
+            clauses.append("contact_id=?")
+            params.append(contact_id)
+        if direction:
+            clauses.append("direction=?")
+            params.append(direction)
+        where = " AND ".join(clauses)
+        cur = await self.db.execute(f"SELECT contact_id FROM messages WHERE {where}", tuple(params))
+        rows = await cur.fetchall()
+        if not rows:
+            return False
+        del_cur = await self.db.execute(f"DELETE FROM messages WHERE {where}", tuple(params))
+        for r in rows:
+            await self._refresh_contact_preview(str(r["contact_id"] or ""))
+        await self.db.commit()
+        return del_cur.rowcount > 0
+
+    async def update_message_body(
+        self,
+        msg_id: str,
+        new_body: str,
+        edited: bool = True,
+        contact_id: str = "",
+        direction: str = "",
+    ) -> bool:
+        clauses = ["id=?"]
+        params: list[Any] = [msg_id]
+        if contact_id:
+            clauses.append("contact_id=?")
+            params.append(contact_id)
+        if direction:
+            clauses.append("direction=?")
+            params.append(direction)
+        where = " AND ".join(clauses)
+        cur = await self.db.execute(f"SELECT contact_id, meta_json FROM messages WHERE {where}", tuple(params))
         row = await cur.fetchone()
         if row is None:
             return False
+        cid = str(row["contact_id"] or "")
         meta = _json_dict(self._open(row["meta_json"], _META_AAD))
         meta["edited"] = bool(edited)
         meta["edited_ts"] = time.time()
         await self.db.execute(
-            "UPDATE messages SET body=?, meta_json=? WHERE id=?",
+            f"UPDATE messages SET body=?, meta_json=? WHERE {where}",
             (
                 self._seal(str(new_body or ""), _BODY_AAD),
                 self._seal(json.dumps(meta, ensure_ascii=False), _META_AAD),
-                msg_id,
+                *params,
             ),
         )
+        await self.db.execute(
+            "UPDATE outbox SET body=? WHERE id=? AND contact_id=?",
+            (self._seal(str(new_body or ""), _BODY_AAD), msg_id, cid),
+        )
+        await self._refresh_contact_preview(cid)
         await self.db.commit()
         return True
 
     async def clear_messages(self, contact_id: str) -> int:
         cur = await self.db.execute("DELETE FROM messages WHERE contact_id=?", (contact_id,))
+        await self.db.execute("DELETE FROM outbox WHERE contact_id=?", (contact_id,))
+        await self.db.execute("DELETE FROM t2t_pins WHERE contact_id=?", (contact_id,))
         await self.db.execute(
             "UPDATE contacts SET last_message='', last_message_ts=0 WHERE id=?",
             (contact_id,),

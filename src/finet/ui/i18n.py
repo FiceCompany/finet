@@ -1388,6 +1388,7 @@ LANG_DICT: Dict[str, Dict[str, str]] = {
         "export_filter": "HTML (*.html);;Markdown (*.md);;Текст (*.txt)",
         "video_preview_badge": "Видео (нажмите для воспроизведения)",
         "offline_mailbox_queued": "Собеседник оффлайн — зашифрованное сообщение сохранено в оффлайн-очереди релея.",
+        "t2t_file_queued_offline": "Файл «{name}» поставлен в очередь отправки и отправится автоматически, когда собеседник появится в сети.",
     },
     "EN": {
         "app_title": "Fi.Net",
@@ -2773,6 +2774,7 @@ LANG_DICT: Dict[str, Dict[str, str]] = {
         "export_filter": "HTML (*.html);;Markdown (*.md);;Plain text (*.txt)",
         "video_preview_badge": "Video (click to play)",
         "offline_mailbox_queued": "Recipient is offline — encrypted message queued on relay mailbox.",
+        "t2t_file_queued_offline": "File «{name}» has been queued and will be sent automatically when the peer comes online.",
     },
 }
 

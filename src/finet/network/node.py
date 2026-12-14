@@ -472,14 +472,18 @@ class FinetNode:
 
     def _packet_id(self, pkt: Dict[str, Any]) -> str:
         payload = pkt.get("payload") or {}
+        action = str(pkt.get("action") or "")
         if pkt.get("id"):
             return str(pkt.get("id"))
+        e2ee = payload.get("e2ee") if isinstance(payload.get("e2ee"), dict) else None
         if payload.get("id"):
-            return f"payload:{payload.get('id')}"
+            if e2ee and e2ee.get("nonce"):
+                return f"payload:{action}:{payload.get('id')}:{e2ee.get('nonce')}"
+            return f"payload:{action}:{payload.get('id')}"
         if payload.get("file_id"):
-            return f"file:{payload.get('file_id')}:{payload.get('offset', 0)}"
+            return f"file:{action}:{payload.get('file_id')}:{payload.get('offset', 0)}"
         if payload.get("call_id"):
-            return f"call:{pkt.get('action')}:{payload.get('call_id')}:{payload.get('candidate', '')}"
+            return f"call:{action}:{payload.get('call_id')}:{payload.get('candidate', '')}"
         return ""
 
     def _is_t2t_targeted_to_me(self, payload: Dict[str, Any]) -> bool:
@@ -836,18 +840,19 @@ class FinetNode:
         except Exception as exc:
             logger.info("UDP transport unavailable: %s", exc)
 
-        self.dht.put_nid(
-            self.account.nid,
-            {
-                "peer_id": self.peer_id,
-                "addrs": self._advertised_addresses(public_ip),
-                "public_ip": public_ip,
-                "stun": self.stun_mapping,
-                "udp_addrs": self._advertised_udp_addresses(),
-                "profile": self.profile(),
-                "last_seen": time.time(),
-            },
-        )
+        if not self._is_ghost_mode():
+            self.dht.put_nid(
+                self.account.nid,
+                {
+                    "peer_id": self.peer_id,
+                    "addrs": self._advertised_addresses(public_ip),
+                    "public_ip": public_ip,
+                    "stun": self.stun_mapping,
+                    "udp_addrs": self._advertised_udp_addresses(),
+                    "profile": self.profile(),
+                    "last_seen": time.time(),
+                },
+            )
 
         await self._open_nat_mapping()
 
@@ -901,7 +906,7 @@ class FinetNode:
 
     async def stop(self) -> None:
         self._running = False
-        if self.peers and hasattr(self, "gossip"):
+        if self.peers and hasattr(self, "gossip") and not self._is_ghost_mode():
             try:
                 leave_payload = {
                     "kind": "leave",
@@ -1304,8 +1309,17 @@ class FinetNode:
         return False
 
     def _relay_candidate_conns(self) -> List[PeerConnection]:
-        """Connected peers that said they can accept inbound connections."""
-        return [p for p in list(self.peers.values()) if getattr(p, "reachable", False)]
+        """Connected peers that said they can accept inbound connections and are not on cooldown."""
+        now = time.time()
+        out = []
+        for p in list(self.peers.values()):
+            if not getattr(p, "reachable", False) or not getattr(p, "alive", False):
+                continue
+            nid = str((getattr(p, "profile", None) or {}).get("nid") or "")
+            if nid and now - self._relay_attempts.get(nid, 0.0) < 60.0:
+                continue
+            out.append(p)
+        return out
 
     async def ensure_relay(self) -> bool:
         """Make sure we have a relay, picking one if we do not.
@@ -1385,14 +1399,9 @@ class FinetNode:
         self._relay_failures = 0
         logger.info("Using %s as our relay", relay_nid[:12])
         self.announce_relay_presence()
-        try:
-            loop = asyncio.get_running_loop()
-            task = loop.create_task(
-                conn.send({"action": "relay", "protocol": PROTOCOL_RELAY, "payload": {"sub": "fetch_offline"}})
-            )
-            self._tasks.append(task)
-        except RuntimeError:
-            pass
+        self._spawn_bg(
+            conn.send({"action": "relay", "protocol": PROTOCOL_RELAY, "payload": {"sub": "fetch_offline"}})
+        )
 
     async def switch_relay(self) -> bool:
         """Disconnect from the current relay, place it on cooldown, and pick another."""
@@ -1400,9 +1409,6 @@ class FinetNode:
         old_nid = str(self.relay_nid or "")
         if old_nid:
             self._relay_attempts[old_nid] = time.time()
-        self._relay_conn = None
-        self.relay_nid = ""
-        self.relay_peer_id = ""
         if old_conn is not None:
             try:
                 await old_conn.send(
@@ -1414,10 +1420,14 @@ class FinetNode:
                 )
             except Exception:
                 pass
+            self._drop_relay_peers(old_conn)
             try:
                 old_conn.close()
             except Exception:
                 pass
+        self._relay_conn = None
+        self.relay_nid = ""
+        self.relay_peer_id = ""
         return await self.ensure_relay()
 
     async def store_offline_message(self, to_nid: str, packet: Dict[str, Any]) -> bool:
@@ -2586,7 +2596,8 @@ class FinetNode:
                 except Exception:
                     logger.debug("field announce pass failed", exc_info=True)
                 try:
-                    self.announce_bootstrap_presence()
+                    if not self._is_ghost_mode():
+                        self.announce_bootstrap_presence()
                 except Exception:
                     logger.debug("bootstrap presence pass failed", exc_info=True)
                 try:
@@ -2807,18 +2818,12 @@ class FinetNode:
                           "linklocal": profile.get("linklocal", ""),
                           "name": profile.get("name", conn.peer_id), "host": address[0],
                           "port": conn.listen_port, "mode": "enet", "profile": profile})
-        try:
-            loop = asyncio.get_running_loop()
-            self._tasks.append(
-                loop.create_task(
-                    conn.send({"action": "relay", "protocol": PROTOCOL_RELAY, "payload": {"sub": "fetch_offline"}})
-                )
-            )
-            peer_nid = str((conn.profile or {}).get("nid") or "")
-            if peer_nid:
-                self._tasks.append(loop.create_task(self.relay_service.flush_offline(peer_nid, conn)))
-        except RuntimeError:
-            pass
+        self._spawn_bg(
+            conn.send({"action": "relay", "protocol": PROTOCOL_RELAY, "payload": {"sub": "fetch_offline"}})
+        )
+        peer_nid = str((conn.profile or {}).get("nid") or "")
+        if peer_nid:
+            self._spawn_bg(self.relay_service.flush_offline(peer_nid, conn))
         return conn
 
     def _connection_from_hello(self, hello, reader, writer, outbound=False):
@@ -4914,10 +4919,48 @@ class FinetNode:
                 if not self._apply_hosted_board_packet(conn, server_id, payload):
                     return True
             if action == "poll_create":
+                if str(payload.get("sender_nid") or "") != str(profile.get("nid") or ""):
+                    return True
                 is_mod = profile.get("snpid") in (cfg.get("moderators") or {})
                 creator_nid = str(((srv.get("field") or {}).get("creator") or {}).get("nid") or "")
                 is_creator = bool(srv.get("field")) and bool(creator_nid) and creator_nid == str(profile.get("nid") or "")
                 if cfg.get("polls_admin_only", False) and not is_mod and not is_creator:
+                    return True
+                poll = payload.get("poll")
+                if not isinstance(poll, dict):
+                    return True
+                pid = str(poll.get("poll_id") or payload.get("poll_id") or "")
+                if not pid:
+                    return True
+                srv.setdefault("polls", {})[pid] = dict(poll)
+                srv_proto.append_history(srv, payload)
+            if action == "poll_vote":
+                voter_nid = str(payload.get("voter_nid") or "")
+                if not voter_nid or voter_nid != str(profile.get("nid") or ""):
+                    return True
+                pid = str(payload.get("poll_id") or "")
+                raw_idx = payload.get("option_index")
+                try:
+                    opt_idx = -1 if raw_idx is None else int(raw_idx)
+                except (TypeError, ValueError):
+                    return True
+                poll = (srv.get("polls") or {}).get(pid)
+                if not isinstance(poll, dict):
+                    for h in reversed(srv.get("history") or []):
+                        if isinstance(h, dict) and h.get("kind") == "poll" and isinstance(h.get("poll"), dict):
+                            hp = h["poll"]
+                            if str(hp.get("poll_id") or h.get("id") or "") == pid:
+                                poll = hp
+                                srv.setdefault("polls", {})[pid] = poll
+                                break
+                if isinstance(poll, dict) and 0 <= opt_idx < len(poll.get("options") or []):
+                    votes = poll.setdefault("votes", {})
+                    for k_idx in range(len(poll.get("options") or [])):
+                        bkt = votes.setdefault(str(k_idx), [])
+                        if voter_nid in bkt:
+                            bkt.remove(voter_nid)
+                    votes.setdefault(str(opt_idx), []).append(voter_nid)
+                else:
                     return True
             await self.relay_server(server_id, pkt, exclude={conn.peer_id})
             if action == "msg" and str(payload.get("kind") or "") == "system":
@@ -5870,6 +5913,23 @@ class FinetNode:
                 return True
         return False
 
+    def has_live_route(self, nid: str) -> bool:
+        """True when ``nid`` has an active TCP/UDP peer link, relay link, or published relay path."""
+        nid = str(nid or "").strip()
+        if not nid:
+            return False
+        for peer in self.peers.values():
+            if getattr(peer, "alive", False) and (peer.profile or {}).get("nid") == nid:
+                return True
+        if nid in self._relay_peers and getattr(self._relay_peers[nid], "alive", False):
+            return True
+        for session in list(self._udp_sessions.values()):
+            if session.get("nid") == nid:
+                return True
+        if relay_path_for(self.dht, nid):
+            return True
+        return False
+
     async def send_to_nid(self, nid: str, packet: Dict[str, Any]) -> bool:
         if self.transport_mode == TRANSPORT_SERVER and not self.dedicated:
             return await self._send_via_own_server(nid, packet)
@@ -5899,6 +5959,13 @@ class FinetNode:
             if session.get("nid") == nid:
                 if await self._send_udp_addr(f"udp://{uhost}:{uport}", packet):
                     return True
+        # Never blind-dump gigabyte file chunks into an unrouted relay (relays only mailbox small text msgs).
+        if (
+            packet.get("protocol") == PROTOCOL_T2T
+            and packet.get("action") == "file_chunk"
+            and not self.has_live_route(nid)
+        ):
+            return False
         # Last resort: neither of us may be dialable — a hard-NAT user on a 4G
         # link cannot accept an inbound connection at all, so without this the
         # message is simply lost.
@@ -6601,18 +6668,19 @@ class FinetNode:
         even though the network is healthy.  The Refresh button calls this.
         """
         public_ip = str(self.stun_mapping.get("address") or "")
-        self.dht.put_nid(
-            self.account.nid,
-            {
-                "peer_id": self.peer_id,
-                "addrs": self._advertised_addresses(public_ip),
-                "public_ip": public_ip,
-                "stun": self.stun_mapping,
-                "udp_addrs": self._advertised_udp_addresses(),
-                "profile": self.profile(),
-                "last_seen": time.time(),
-            },
-        )
+        if not self._is_ghost_mode():
+            self.dht.put_nid(
+                self.account.nid,
+                {
+                    "peer_id": self.peer_id,
+                    "addrs": self._advertised_addresses(public_ip),
+                    "public_ip": public_ip,
+                    "stun": self.stun_mapping,
+                    "udp_addrs": self._advertised_udp_addresses(),
+                    "profile": self.profile(),
+                    "last_seen": time.time(),
+                },
+            )
         announced = 0
         if self.networks:
             try:

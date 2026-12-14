@@ -171,6 +171,10 @@ class NetworkDiagnosticsDialog(QDialog):
         footer = QHBoxLayout()
         self.copied_label = QLabel("")
         self.copied_label.setStyleSheet("color: #4ade80;")
+        self._copy_clear_timer = QTimer(self)
+        self._copy_clear_timer.setSingleShot(True)
+        self._copy_clear_timer.setInterval(2500)
+        self._copy_clear_timer.timeout.connect(self.copied_label.clear)
         self.btn_refresh = QPushButton(T("refresh"))
         self.btn_refresh.clicked.connect(self._handle_refresh)
         self.btn_copy = QPushButton(T("net_diag_copy"))
@@ -200,7 +204,7 @@ class NetworkDiagnosticsDialog(QDialog):
         if app is not None:
             app.clipboard().setText(self.report_view.toPlainText())
         self.copied_label.setText(T("net_diag_copied"))
-        QTimer.singleShot(2500, lambda: self.copied_label.clear())
+        self._copy_clear_timer.start()
 
     def retranslate(self) -> None:
         self.setWindowTitle(T("net_diag_title"))

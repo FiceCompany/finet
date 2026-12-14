@@ -376,6 +376,8 @@ class BayEveryView(QWidget):
         pending_attach = self._pending_attach
         ok, reason = self.svc.send(text, pending_attach)
         if not ok:
+            if pending_attach:
+                self._show_pending(str(pending_attach.get("name") or ""))
             if reason.startswith("slow:"):
                 QMessageBox.information(self, T("msg_err"), T("slow_mode", sec=reason.split(":")[1]))
             elif reason == "banword":
@@ -489,7 +491,11 @@ class BayEveryView(QWidget):
             att = attachment_by_id(self._attachments, url_str[len(IMG_HREF) :])
             if att:
                 local = str(att.get("local_path") or "")
-                source = Path(local) if local and Path(local).is_file() else decode_attachment(att)
+                try:
+                    source = Path(local) if local and Path(local).is_file() else decode_attachment(att)
+                except Exception as exc:
+                    QMessageBox.warning(self, T("error_title"), T("file_save_failed", error=T(str(exc))))
+                    return
                 if source:
                     ImageLightboxDialog(source, name=str(att.get("name") or "image.png"), parent=self).exec()
             return
@@ -500,7 +506,12 @@ class BayEveryView(QWidget):
                 if local and Path(local).is_file():
                     VideoPlayerDialog(name=str(att.get("name") or "video"), path=Path(local), parent=self).exec()
                 else:
-                    VideoPlayerDialog(decode_attachment(att), name=str(att.get("name") or "video"), parent=self).exec()
+                    try:
+                        data = decode_attachment(att)
+                    except Exception as exc:
+                        QMessageBox.warning(self, T("error_title"), T("file_save_failed", error=T(str(exc))))
+                        return
+                    VideoPlayerDialog(data, name=str(att.get("name") or "video"), parent=self).exec()
             return
         drop_code = extract_drop_code(url_str)
         if drop_code is not None:

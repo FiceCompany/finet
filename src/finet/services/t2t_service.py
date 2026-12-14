@@ -720,6 +720,7 @@ class T2TService:
         audio_title: str = "",
         duration: float = 0.0,
         is_voice: bool = False,
+        file_id: Optional[str] = None,
     ) -> Optional[str]:
         if not path.is_file():
             raise ValueError("file_missing")
@@ -731,11 +732,12 @@ class T2TService:
         if not is_photo and size > max_file:
             raise ValueError("attach_limit")
         self._require_e2ee_key(mode, target)
-        file_id = str(uuid.uuid4())
+        fid = str(file_id or uuid.uuid4())
         profile = self.account.public_profile()
+
         def make_packet(offset: int, part: bytes) -> Dict[str, Any]:
             pkt = t2t_proto.make_file_chunk(
-                file_id,
+                fid,
                 path.name,
                 offset,
                 base64.b64encode(part).decode("ascii"),
@@ -751,26 +753,49 @@ class T2TService:
             pkt["payload"]["chunk_sha256"] = hashlib.sha256(part).hexdigest()
             return self.protect_packet(pkt, mode, target)
 
+        cid = self.contact_id(
+            mode,
+            target if mode != "locals" else "",
+            target if mode == "locals" else "",
+        )
+        kind_name = "photo" if is_photo else ("video" if is_video else ("audio" if is_audio else "file"))
+        outbox_entry = {
+            "msg_id": fid,
+            "contact_id": cid,
+            "mode": mode,
+            "target": target,
+            "body": path.name,
+            "kind": kind_name,
+            "meta": {
+                "name": path.name,
+                "size": size,
+                "local_path": str(path),
+                "is_photo": bool(is_photo),
+                "is_video": bool(is_video),
+                "is_audio": bool(is_audio),
+                "audio_title": audio_title,
+                "duration": float(duration or 0.0),
+                "is_voice": bool(is_voice),
+            },
+            "ts": time.time(),
+        }
         self.submit(
             {
                 "op": "stream_t2t_file",
                 "path": str(path),
                 "name": path.name,
                 "size": size,
-                "contact_id": self.contact_id(
-                    mode,
-                    target if mode != "locals" else "",
-                    target if mode == "locals" else "",
-                ),
-                "file_id": file_id,
+                "contact_id": cid,
+                "file_id": fid,
                 "chunk_size": FILE_CHUNK_SIZE,
                 "mode": mode,
                 "target": target,
+                "outbox": outbox_entry,
                 "packet_factory": make_packet,
-                "is_cancelled": lambda fid=file_id: fid in self._cancelled_uploads,
+                "is_cancelled": lambda f=fid: f in self._cancelled_uploads,
             }
         )
-        return file_id
+        return fid
 
     def send_typing(self, mode: str, target: str, active: bool = True) -> Optional[Dict[str, Any]]:
         if not target or not self.has_key(mode, target):
@@ -1053,10 +1078,17 @@ class T2TService:
             fid = str(payload.get("file_id") or "").strip()
             if not fid:
                 return None
-            entry = self._incoming_files.pop(fid, None)
-            if entry:
+            owner = (
+                str(sender.get("nid") or ""),
+                str(sender.get("linklocal") or ""),
+            )
+            existing = self._incoming_files.get(fid)
+            if existing is not None:
+                if existing.get("owner") != owner:
+                    return None
+                self._incoming_files.pop(fid, None)
                 try:
-                    entry["part_path"].unlink(missing_ok=True)
+                    existing["part_path"].unlink(missing_ok=True)
                 except OSError:
                     pass
             return {
@@ -1122,6 +1154,14 @@ class T2TService:
                 fid, reason, payload.get("sender") or {}, payload.get("transport", "enet")
             )
 
+        claimed_sender = payload.get("sender") or {}
+        owner = (
+            str(claimed_sender.get("nid") or ""),
+            str(claimed_sender.get("linklocal") or ""),
+        )
+        existing_entry = self._incoming_files.get(fid)
+        if existing_entry is not None and existing_entry.get("owner") != owner:
+            return None
         if total > self.MAX_INCOMING_BYTES:
             return fail("transfer exceeds size limit")
         local_mode = payload.get("transport", "enet") == "locals"
@@ -1131,11 +1171,6 @@ class T2TService:
             mode_limit = T2T_LOCAL_MAX_FILE if local_mode else T2T_ENET_MAX_FILE
         if total > mode_limit:
             return fail("transfer exceeds size limit")
-        claimed_sender = payload.get("sender") or {}
-        owner = (
-            str(claimed_sender.get("nid") or ""),
-            str(claimed_sender.get("linklocal") or ""),
-        )
         try:
             data = base64.b64decode(payload.get("data_b64") or "", validate=True)
         except Exception:
@@ -1175,7 +1210,15 @@ class T2TService:
         if entry["total"] != total:
             return fail("conflicting transfer metadata")
         if offset < entry["expected"]:
-            return {"kind": "file_progress", "file_id": fid, "got": entry["expected"], "total": total}
+            return {
+                "kind": "file_progress",
+                "file_id": fid,
+                "name": entry["name"],
+                "got": entry["expected"],
+                "total": total,
+                "sender": payload.get("sender") or {},
+                "transport": entry.get("transport", "enet"),
+            }
         if offset != entry["expected"]:
             return fail("missing or out-of-order chunk")
         mode = "wb" if offset == 0 else "ab"

@@ -1000,6 +1000,7 @@ class SettingsTab(QWidget):
         self.btn_notify_add.setText(T("sound_add"))
         self.btn_call_add.setText(T("sound_add"))
         self.btn_important.setText(T("important_info"))
+        self.btn_about.setText(T("about_us"))
         self.connections_tab.setText(T("connections_tab_toggle"))
         self.connections_tab.setToolTip(T("connections_tab_hint"))
         self.chk_minimize_to_tray.setText(T("minimize_to_tray_toggle"))
@@ -2739,7 +2740,7 @@ class MainHub(QWidget):
         self.btn_dnd.setIcon(finet_icons.theme_icon("dnd", theme_name, size=15))
         self.btn_lock.setIcon(finet_icons.theme_icon("lock", theme_name, size=15))
         self.btn_media_history.setIcon(finet_icons.theme_icon("history", theme_name, size=15))
-        for view in (self.t2t_view, self.bay_view):
+        for view in (self.t2t_view, self.bay_view, self.servers_view):
             refresh = getattr(view, "refresh_settings", None)
             if refresh:
                 refresh()
@@ -2899,11 +2900,13 @@ class MainHub(QWidget):
                 getattr(self.profile_settings, "unsaved", None),
                 getattr(self.network_tab, "unsaved", None),
             ):
+                self._force_quit = False
                 event.ignore()
                 return
             self._closing = True
             try:
                 self.t2t_view.flush_draft()
+                self.t2t_view.close()
             except Exception:
                 logger.debug("draft flush failed", exc_info=True)
             try:

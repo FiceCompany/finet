@@ -1109,18 +1109,22 @@ class NetworkThread(QThread):
         elif op == "delete_t2t_msg":
             mid = str(cmd.get("msg_id") or "")
             cid = str(cmd.get("contact_id") or "")
+            direction = str(cmd.get("direction") or "")
             if mid:
-                await self.db.delete_message(mid)
+                deleted = await self.db.delete_message(mid, contact_id=cid, direction=direction)
                 await self.db.outbox_remove(mid)
-                if cid:
+                if deleted and cid:
                     self.t2t_msg_deleted.emit(cid, mid)
         elif op == "edit_t2t_msg":
             mid = str(cmd.get("msg_id") or "")
             cid = str(cmd.get("contact_id") or "")
+            direction = str(cmd.get("direction") or "")
             new_text = str(cmd.get("text") or "")
             if mid and new_text:
-                await self.db.update_message_body(mid, new_text, edited=True)
-                if cid:
+                updated = await self.db.update_message_body(
+                    mid, new_text, edited=True, contact_id=cid, direction=direction
+                )
+                if updated and cid:
                     self.t2t_msg_edited.emit(cid, mid, new_text)
         elif op == "switch_relay":
             self._spawn(self.node.switch_relay, key=("relay",))
@@ -1160,6 +1164,26 @@ class NetworkThread(QThread):
                     else:
                         sent = await self.node.send_to_nid(cmd["target"], packet)
                     if not sent:
+                        outbox = cmd.get("outbox")
+                        if isinstance(outbox, dict) and fid:
+                            await self.db.outbox_enqueue(
+                                fid,
+                                str(outbox.get("contact_id") or contact_id),
+                                str(outbox.get("mode") or cmd.get("mode") or "enet"),
+                                str(outbox.get("target") or cmd.get("target") or ""),
+                                str(outbox.get("body") or name),
+                                str(outbox.get("kind") or "file"),
+                                outbox.get("meta") or {},
+                                outbox.get("ts"),
+                                "queued",
+                            )
+                            await self.db.outbox_mark_attempt(fid, 15.0)
+                            await self._outbox_snapshot()
+                            self.t2t_file_progress.emit({
+                                "file_id": fid, "contact_id": contact_id, "name": name,
+                                "got": offset, "total": total, "state": "queued",
+                            })
+                            return
                         message = f"T2T file transfer {fid} failed: peer is offline"
                         logger.warning(message)
                         self.t2t_file_progress.emit({
@@ -1173,7 +1197,7 @@ class NetworkThread(QThread):
                     self.t2t_file_progress.emit({
                         "file_id": fid, "contact_id": contact_id, "name": name,
                         "got": offset, "total": total or offset,
-                        "state": "done" if total and offset >= total else "sending",
+                        "state": "sending",
                     })
                     limit_mbps = float(getattr(self.account, "upload_limit_mbps", 0.0) or 0.0)
                     limit_interval = (len(chunk) / (limit_mbps * 1024 * 1024)) if limit_mbps > 0 else 0.0
@@ -1190,6 +1214,26 @@ class NetworkThread(QThread):
                     else:
                         sent = await self.node.send_to_nid(cmd["target"], packet)
                     if not sent:
+                        outbox = cmd.get("outbox")
+                        if isinstance(outbox, dict) and fid:
+                            await self.db.outbox_enqueue(
+                                fid,
+                                str(outbox.get("contact_id") or contact_id),
+                                str(outbox.get("mode") or cmd.get("mode") or "enet"),
+                                str(outbox.get("target") or cmd.get("target") or ""),
+                                str(outbox.get("body") or name),
+                                str(outbox.get("kind") or "file"),
+                                outbox.get("meta") or {},
+                                outbox.get("ts"),
+                                "queued",
+                            )
+                            await self.db.outbox_mark_attempt(fid, 15.0)
+                            await self._outbox_snapshot()
+                            self.t2t_file_progress.emit({
+                                "file_id": fid, "contact_id": contact_id, "name": name,
+                                "got": 0, "total": 0, "state": "queued",
+                            })
+                            return
                         message = f"T2T file transfer {fid} failed: peer is offline"
                         logger.warning(message)
                         self.t2t_file_progress.emit({
@@ -1198,6 +1242,9 @@ class NetworkThread(QThread):
                         })
                         self.error.emit(message)
                         return
+                if fid:
+                    await self.db.outbox_remove(fid)
+                    await self._outbox_snapshot()
                 self.t2t_file_progress.emit({
                     "file_id": fid, "contact_id": contact_id, "name": name,
                     "got": offset, "total": total or offset, "state": "done",

@@ -29,6 +29,7 @@ logger = logging.getLogger("finet.servers")
 _HOST_AUTHORITATIVE = frozenset(
     {
         "join_ok", "join_denied", "admin", "members", "msg",
+        "poll_create", "poll_vote",
         "board_op", "voice", "signal", "file_uploading", "field_sync_resp",
     }
 )
@@ -467,6 +468,10 @@ class ServerService:
         notice = payload.get("notice")
         if isinstance(notice, dict) and notice:
             meta["notice"] = dict(notice)
+        poll = payload.get("poll")
+        if isinstance(poll, dict) and poll:
+            meta["poll"] = dict(poll)
+            meta["poll_id"] = str(poll.get("poll_id") or payload.get("poll_id") or payload.get("id") or "")
         att = payload.get("attachment")
         if isinstance(att, dict):
             keep = {
@@ -549,6 +554,13 @@ class ServerService:
                 host_nid = host_nid or srv_proto.parse_join_code_host_nid(join_code)
             except Exception:
                 pass
+        restored_polls: Dict[str, Dict[str, Any]] = {}
+        for entry in list(history or []):
+            if isinstance(entry, dict) and entry.get("kind") == "poll" and isinstance(entry.get("poll"), dict):
+                p = dict(entry["poll"])
+                pid = str(p.get("poll_id") or entry.get("poll_id") or entry.get("id") or "")
+                if pid:
+                    restored_polls[pid] = p
         server = {
             "id": sid,
             "name": row.get("name") or "",
@@ -564,6 +576,7 @@ class ServerService:
             "history": list(history or []),
             "members": {},
             "boards": {},
+            "polls": restored_polls,
         }
         if field:
             server["is_host"] = False
@@ -1377,10 +1390,15 @@ class ServerService:
             return {"kind": "poll_create", "payload": payload}
         if action == "poll_vote":
             if sid and sid in self.active:
+                raw_idx = payload.get("option_index")
+                try:
+                    opt_idx = -1 if raw_idx is None else int(raw_idx)
+                except (TypeError, ValueError):
+                    opt_idx = -1
                 self._apply_poll_vote(
                     self.active[sid],
                     str(payload.get("poll_id") or ""),
-                    int(payload.get("option_index", -1) or -1),
+                    opt_idx,
                     str(payload.get("voter_nid") or ""),
                 )
             return {"kind": "poll_vote", "payload": payload}

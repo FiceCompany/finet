@@ -2069,6 +2069,7 @@ class ServerWindow(QDialog):
         if self._gif_handler is not None:
             self._gif_handler.clear()
         self.chat.clear()
+        self._last_date_key = ""
         self._rendered_msg_ids.clear()
         self._attachments.clear()
         for payload in self.server_data.get("history") or []:
@@ -3351,6 +3352,12 @@ class ServerWindow(QDialog):
         self.input.clear()
         self.input.setFocus()
         if not self._dispatch(text, pending_attach):
+            if pending_attach:
+                lpath = str(pending_attach.get("local_path") or "")
+                if lpath and Path(lpath).is_file():
+                    self._pending_attach = None
+                    self._reset_attach_buttons()
+                    self.attach_bar.add_paths([Path(lpath)])
             return
         self._pending_attach = None
         self._reset_attach_buttons()
@@ -3405,26 +3412,53 @@ class ServerWindow(QDialog):
 
     def _stage_path_as_pending(self, file_path: Path) -> bool:
         cfg = self.server_data.get("config", {})
-        max_bytes = int(cfg.get("max_file_bytes", 0) or 0)
-        effective_max = SERVER_CHUNK_MAX_BYTES if max_bytes <= 0 else max_bytes
-        size = self._picked_size(file_path)
-        if size is None or size > effective_max:
-            return False
         suffix = file_path.suffix.lower()
         is_gif = suffix == ".gif"
         is_photo = (not is_gif) and suffix in {".png", ".jpg", ".jpeg", ".bmp", ".webp"}
         is_video = (not is_gif) and (not is_photo) and suffix in VIDEO_SUFFIXES
+        if is_video and not cfg.get("videos_enabled", True):
+            QMessageBox.warning(self, T("msg_err"), T("video_disabled"))
+            return False
+        if is_gif and not cfg.get("gifs_enabled", True):
+            QMessageBox.warning(self, T("msg_err"), T("gif_disabled"))
+            return False
+        if is_photo and not cfg.get("photos_enabled", True):
+            QMessageBox.warning(self, T("msg_err"), T("photos_disabled"))
+            return False
+        if (not is_video and not is_photo and not is_gif) and not cfg.get("files_enabled", True):
+            QMessageBox.warning(self, T("msg_err"), T("files_disabled"))
+            return False
+        if is_video:
+            effective_max = self._video_limit_bytes()
+        else:
+            max_bytes = int(cfg.get("max_file_bytes", 0) or 0)
+            effective_max = SERVER_CHUNK_MAX_BYTES if max_bytes <= 0 else max_bytes
+        size = self._picked_size(file_path)
+        if size is None:
+            return False
+        if size > effective_max:
+            key = "video_too_large" if is_video else ("photo_too_large" if is_photo else "file_too_large")
+            QMessageBox.warning(self, T("msg_err"), T(key, mb=max(1, effective_max // (1024 ** 2))))
+            return False
+        info = None
+        if is_video:
+            info = probe_video(path=file_path)
+            if not info:
+                QMessageBox.warning(self, T("msg_err"), T("video_failed"))
+                return False
+            seconds = int(cfg.get("max_video_seconds", 0) or 0)
+            if seconds > 0 and float(info.get("duration", 0.0)) > seconds:
+                QMessageBox.warning(self, T("msg_err"), T("video_too_long", sec=seconds))
+                return False
         inline = size <= SERVER_INLINE_ATTACHMENT_BYTES
         raw = self._read_picked_file(file_path, inline)
         if inline and raw is None:
             return False
         att = {"name": file_path.name, "size": size, "is_photo": is_photo, "is_video": is_video, "local_path": str(file_path)}
-        if is_video:
-            info = probe_video(path=file_path)
-            if info:
-                att["duration"] = round(float(info.get("duration", 0.0)), 2)
-                att["width"] = int(info.get("width", 0))
-                att["height"] = int(info.get("height", 0))
+        if info:
+            att["duration"] = round(float(info.get("duration", 0.0)), 2)
+            att["width"] = int(info.get("width", 0))
+            att["height"] = int(info.get("height", 0))
         if is_gif:
             att["is_gif"] = True
         if inline:
@@ -3694,6 +3728,9 @@ class ServerWindow(QDialog):
 
     # -- GIFs --------------------------------------------------------------
     def _open_gif_picker(self) -> None:
+        if bool(getattr(self.account, "ghost_mode", False)):
+            self.chat.append(system_html(T("ghost_send_blocked")))
+            return
         if not self.server_data.get("config", {}).get("gifs_enabled", True):
             QMessageBox.warning(self, T("msg_err"), T("gif_disabled"))
             return
@@ -3767,6 +3804,9 @@ class ServerWindow(QDialog):
 
     def _send_gif(self, result) -> None:
         """Download the chosen GIF off the GUI thread, then post it."""
+        if bool(getattr(self.account, "ghost_mode", False)):
+            self.chat.append(system_html(T("ghost_send_blocked")))
+            return
         if not self.server_data.get("config", {}).get("gifs_enabled", True):
             QMessageBox.warning(self, T("msg_err"), T("gif_disabled"))
             return
@@ -4343,6 +4383,9 @@ class ServerWindow(QDialog):
                 sb.setValue(pos_val)
             return
         if url_str.startswith(POLL_HREF):
+            if bool(getattr(self.account, "ghost_mode", False)):
+                self.chat.append(system_html(T("ghost_send_blocked")))
+                return
             raw = url_str[len(POLL_HREF) :]
             if ":" in raw:
                 pid, opt_s = raw.split(":", 1)
@@ -4360,7 +4403,11 @@ class ServerWindow(QDialog):
             att = attachment_by_id(self._attachments, url_str[len(IMG_HREF) :])
             if att:
                 local = str(att.get("local_path") or "")
-                source = Path(local) if local and Path(local).is_file() else decode_attachment(att)
+                try:
+                    source = Path(local) if local and Path(local).is_file() else decode_attachment(att)
+                except Exception as exc:
+                    QMessageBox.warning(self, T("error_title"), T("file_save_failed", error=T(str(exc))))
+                    return
                 if source:
                     ImageLightboxDialog(source, name=str(att.get("name") or "image.png"), parent=self).exec()
             return
@@ -4902,6 +4949,16 @@ class ServersView(QWidget):
             retranslate_window = getattr(window, "retranslate", None)
             if retranslate_window:
                 retranslate_window()
+
+    def refresh_settings(self) -> None:
+        theme = str(getattr(self.account, "theme", "") or "")
+        show_scroll = bool(getattr(self.account, "show_scroll_down_btn", True))
+        for window in list(self._windows.values()):
+            if hasattr(window, "scroll_down_btn"):
+                window.scroll_down_btn.set_theme(theme)
+                window.scroll_down_btn.set_feature_enabled(show_scroll)
+            if hasattr(window, "attach_bar"):
+                window.attach_bar.set_theme(theme)
 
     def on_chat_states(self, rows: list) -> None:
         """Seed the room badges and drafts from the stored per-chat state."""
