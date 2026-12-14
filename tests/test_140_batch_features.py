@@ -34,6 +34,7 @@ from finet.ui import icons  # noqa: E402
 from finet.ui.attach_preview import AttachPreviewBar, has_droppable_content  # noqa: E402
 from finet.ui.chat_helpers import (  # noqa: E402
     ScrollDownButton,
+    date_separator_html,
     extract_drop_code,
     format_date_separator,
     linkify_html,
@@ -202,9 +203,22 @@ def test_ui_helpers_and_dialogs() -> None:
           linked)
     check("extract_drop_code extracts token", extract_drop_code("finet://drop/DROP_ABC") == "DROP_ABC")
 
-    # ScrollDownButton
+    # Date separator must not center subsequent messages
+    from PyQt6.QtCore import Qt
     from PyQt6.QtWidgets import QTextBrowser
 
+    align_browser = QTextBrowser()
+    align_browser.append(date_separator_html("Сегодня"))
+    align_browser.append("<b>hey:</b> привет")
+    last_block = align_browser.document().lastBlock()
+    check(
+        "message after date separator stays left-aligned",
+        not bool(last_block.blockFormat().alignment() & Qt.AlignmentFlag.AlignHCenter),
+        str(last_block.blockFormat().alignment()),
+    )
+    align_browser.close()
+
+    # ScrollDownButton
     browser = QTextBrowser()
     browser.resize(300, 120)
     browser.show()

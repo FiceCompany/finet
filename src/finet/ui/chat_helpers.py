@@ -47,11 +47,13 @@ def format_date_separator(ts: float, now: Optional[float] = None) -> str:
 def date_separator_html(label: str) -> str:
     """Render a subtle centered calendar date divider for QTextBrowser feeds."""
     safe = html.escape(str(label or ""))
+    # Full-width table cell centers the pill without leaving AlignHCenter active on the next block.
     return (
-        f"<div align='center' style='margin:8px 0 6px 0;'>"
+        f"<table width='100%' border='0' cellspacing='0' cellpadding='4'>"
+        f"<tr><td align='center'>"
         f"<span style='color:#8b8f98;font-size:11px;padding:2px 10px;"
         f"border-radius:8px;background:rgba(128,128,128,0.14);'>{safe}</span>"
-        f"</div>"
+        f"</td></tr></table>"
     )
 
 
