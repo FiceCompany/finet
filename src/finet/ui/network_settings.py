@@ -137,6 +137,16 @@ def build_network_diagnostics_report(snapshot: dict | None, account=None) -> str
         lines.append(
             f"  Own Server: state={own.get('state', '—')}, address={own.get('address') or '—'}, relay={yn(own.get('relay'))}"
         )
+    dial_failures = list(snap.get("dial_failures") or [])
+    if dial_failures:
+        lines.extend(["", f"{T('net_diag_section_dials')}:"])
+        for item in dial_failures[:8]:
+            host = item.get("host", "?")
+            port = item.get("port", "?")
+            reason = item.get("reason") or "no answer"
+            retry_in = int(item.get("retry_in") or 0)
+            suffix = f" | {T('net_diag_retry_in', sec=retry_in)}" if retry_in > 0 else ""
+            lines.append(f"  {host}:{port} — {reason}{suffix}")
     return "\n".join(lines)
 
 

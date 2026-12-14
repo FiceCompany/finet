@@ -244,6 +244,108 @@ def test_punched_udp_carries_broadcast_and_t2t() -> None:
     asyncio.run(scenario())
 
 
+def test_dial_backoff_grows_then_success_clears_it() -> None:
+    node = _make("NID_DIAL_BACKOFF", 59889)
+    key = ("203.0.113.55", 60859)
+    assert node._dial_ready(*key)
+    node._remember_dial_error(key, "timed out")
+    assert not node._dial_ready(*key)
+    first = node._dial_backoff[key] - time.monotonic()
+    node._remember_dial_error(key, "timed out")
+    second = node._dial_backoff[key] - time.monotonic()
+    assert node._dial_failures[key] == 2
+    assert first > 0 and second > first * 1.5, (first, second)
+
+    # Success clears the failure and the cooldown, so the next loop may dial.
+    node._note_dial_success(*key)
+    assert node._dial_ready(*key)
+    assert key not in node._dial_failures and key not in node._dial_error
+
+    # An inbound connection from that endpoint also clears a stale failure.
+    node._remember_dial_error(key, "timed out")
+
+    class _FakeWriter:
+        def get_extra_info(self, name, default=None):
+            return (key[0], key[1]) if name == "peername" else default
+
+        def close(self) -> None:
+            pass
+
+    node._track_read_loop = lambda _conn: None
+    conn = PeerConnection("peer-dial-ok", None, _FakeWriter(), {"nid": "N_DIAL_OK"})
+    node._adopt_connection(conn)
+    assert node._dial_ready(*key) and key not in node._dial_error
+
+
+def test_dial_targets_prefer_fresh_and_skip_backoff() -> None:
+    node = _make("NID_DIAL_TARGETS", 59890)
+    now = time.monotonic()
+    targets = [(f"198.51.100.{i}", 9000 + i) for i in range(1, 41)]
+    for index, key in enumerate(targets):
+        node._remember_punch_targets([key], now=now + index)
+
+    picked = node._recent_dial_targets(8)
+    assert picked == list(reversed(targets))[:8], picked
+    newest = targets[-1]
+    node._remember_dial_error(newest, "timed out")
+    picked = node._recent_dial_targets(8)
+    assert newest not in picked
+    assert len(picked) == 8 and picked[0] == targets[-2]
+    # A manual refresh ignores the cooldown on purpose.
+    assert node._recent_dial_targets(1, ignore_backoff=True) == [newest]
+
+    # Re-discovering an old endpoint moves it back to the front of the queue.
+    oldest = targets[0]
+    node._remember_punch_targets([oldest], now=now + 100)
+    assert node._recent_dial_targets(1)[0] == oldest
+
+
+def test_dial_target_and_error_tables_are_bounded() -> None:
+    node = _make("NID_DIAL_BOUNDS", 59891)
+    now = time.monotonic()
+    many = [(f"192.0.2.{i % 250}", 10000 + i)
+            for i in range(node.MAX_PUNCH_TARGETS + 25)]
+    node._remember_punch_targets(many, now=now)
+    assert len(node._recent_dht_peers) == node.MAX_PUNCH_TARGETS
+    assert many[0] not in node._recent_dht_peers
+    assert many[-1] in node._recent_dht_peers
+    node._prune_punch_targets(now + node.PUNCH_TARGET_TTL + 1.0)
+    assert not node._recent_dht_peers
+
+    for index in range(node.MAX_DIAL_STATE + 10):
+        key = (f"192.0.2.{index % 250}", 20000 + index)
+        node._dial_error[key] = "timed out"
+        node._dial_failures[key] = 1
+        node._dial_backoff[key] = 0.0
+    node._cap_dial_state()
+    assert len(node._dial_error) == node.MAX_DIAL_STATE
+    assert len(node._dial_failures) == node.MAX_DIAL_STATE
+    assert len(node._dial_backoff) == node.MAX_DIAL_STATE
+
+
+def test_mesh_expand_skips_known_dead_records() -> None:
+    node = _make("NID_MESH_CANDIDATES", 59892)
+    dead = ("203.0.113.70", 9400)
+    node._remember_dial_error(dead, "timed out")
+    node.dht.dump_for_gossip = lambda limit=200: [
+        {"value": {"peer_id": "dead-peer", "addrs": [f"tcp://{dead[0]}:{dead[1]}"]}},
+        {"value": {"peer_id": "live-peer", "addrs": ["tcp://198.51.100.8:9400"]}},
+        {"value": {"peer_id": "bad-host-peer", "addrs": ["tcp://0.0.0.0:9400"]}},
+    ]
+    assert node._mesh_dial_candidates(5) == [("198.51.100.8", 9400)]
+
+
+def test_status_snapshot_lists_failed_dials() -> None:
+    node = _make("NID_DIAL_SNAPSHOT", 59893)
+    key = ("203.0.113.55", 60859)
+    node._remember_dial_error(key, "not a Fi.Net peer")
+    rows = node.network_status().get("dial_failures") or []
+    assert rows and rows[0]["host"] == key[0] and rows[0]["port"] == key[1]
+    assert rows[0]["reason"] == "not a Fi.Net peer"
+    assert rows[0]["failures"] == 1
+    assert rows[0]["retry_in"] > 0
+
+
 if __name__ == "__main__":
     # The suite is real-assert based, but until now it had no entry point:
     # `python tests/test_punch_connectivity.py` executed nothing at all.
@@ -256,6 +358,11 @@ if __name__ == "__main__":
         test_lan_inbound_does_not_confirm_wan_reachability,
         test_gossip_replay_capped_and_presence_deduped,
         test_punched_udp_carries_broadcast_and_t2t,
+        test_dial_backoff_grows_then_success_clears_it,
+        test_dial_targets_prefer_fresh_and_skip_backoff,
+        test_dial_target_and_error_tables_are_bounded,
+        test_mesh_expand_skips_known_dead_records,
+        test_status_snapshot_lists_failed_dials,
     ]
     _failed = 0
     for _fn in _tests:

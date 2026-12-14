@@ -439,6 +439,9 @@ def test_network_diagnostics_ui() -> None:
         "nat": {"state": "mapped", "method": "upnp", "external_ip": "198.51.100.12", "external_port": 9400},
         "dht": {"network": "mainline", "state": "connected", "seeds": 4, "responding_nodes": 30, "packets_sent": 10, "packets_received": 8, "lookups": 2},
         "relay": {"role": "direct", "enabled": True, "clients": 1, "capacity": 64, "forwarded": 5, "delivered": 5, "failed": 0},
+        "dial_failures": [
+            {"host": "198.51.100.99", "port": 60859, "reason": "timed out", "failures": 3, "retry_in": 120},
+        ],
     }
     for lang in ("RU", "EN"):
         i18n.set_lang(lang)
@@ -450,6 +453,12 @@ def test_network_diagnostics_ui() -> None:
         check(
             "9400" in txt and "198.51.100.12" in txt and "mainline" in txt,
             f"[{lang}] diagnostics report prints port, IP, and DHT state",
+        )
+        check(
+            "198.51.100.99:60859" in txt
+            and "timed out" in txt
+            and i18n.T("net_diag_section_dials") in txt,
+            f"[{lang}] diagnostics report lists failed dials with reason and retry",
         )
         dlg.deleteLater()
         tab.deleteLater()

@@ -322,6 +322,12 @@ class FinetNode:
 
     BOOTSTRAP_INTERVAL = 15.0
 
+    # Automatic dials to a dead endpoint back off instead of hammering the same
+    # address (usually a stale NAT mapping) on every discovery pass.
+    DIAL_BACKOFF_BASE = 20.0
+    DIAL_BACKOFF_MAX = 300.0
+    MAX_DIAL_STATE = 512
+
     PUBLIC_SERVERS_REFRESH_WAIT = 0.8
 
     UDP_ENDPOINTS_TTL = 5.0
@@ -375,6 +381,8 @@ class FinetNode:
         self.bootstrap_status: Dict[str, Dict[str, Any]] = {}
         self.bootstrap_users: Dict[str, Dict[str, Any]] = {}
         self._dial_error: Dict[tuple[str, int], str] = {}
+        self._dial_failures: Dict[tuple[str, int], int] = {}
+        self._dial_backoff: Dict[tuple[str, int], float] = {}
         self._bootstrap_task: Optional[Any] = None
         self._bootstrap_wake = asyncio.Event()
         self.nat_mapping: Optional[Any] = None
@@ -909,7 +917,17 @@ class FinetNode:
                 pass
         for p in list(self.peers.values()):
             p.close()
-        pending = self._tasks + self._conn_tasks + list(self._bg_tasks)
+        # In-flight dials are shielded from their callers so several callers
+        # can share one socket attempt; that also means stopping the node has
+        # to cancel the shared tasks explicitly or they outlive the loop.
+        for t in list(self._dialing.values()):
+            t.cancel()
+        pending = (
+            self._tasks
+            + self._conn_tasks
+            + list(self._bg_tasks)
+            + list(self._dialing.values())
+        )
         for t in pending:
             t.cancel()
         if pending:
@@ -917,6 +935,7 @@ class FinetNode:
         self._tasks.clear()
         self._conn_tasks.clear()
         self._bg_tasks.clear()
+        self._dialing.clear()
         self.peers.clear()
         if self._udp_transport:
             try:
@@ -1027,8 +1046,7 @@ class FinetNode:
 
         async def dial_batch() -> None:
             now = time.monotonic()
-            for host, port in targets:
-                self._recent_dht_peers[(host, port)] = now
+            self._remember_punch_targets(targets, now)
             if infohash:
                 for net_id in list(self.networks.keys()):
                     if network_infohash(net_id) == infohash:
@@ -1068,10 +1086,13 @@ class FinetNode:
                     except Exception:
                         pass
 
-            await asyncio.gather(*(one(h, p) for h, p in targets[:24]))
+            ready = [(h, p) for h, p in targets if self._dial_ready(h, p)]
+            await asyncio.gather(*(one(h, p) for h, p in ready[:24]))
 
         try:
-            asyncio.run_coroutine_threadsafe(dial_batch(), loop)
+            # Track the batch like every other background task so stop() can
+            # cancel a dial that is still waiting for its 5 s connect timeout.
+            loop.call_soon_threadsafe(lambda: self._spawn_bg(dial_batch()))
         except Exception:
             pass
 
@@ -2373,6 +2394,7 @@ class FinetNode:
             # ── guaranteed connectivity ───────────────────────────────────
             "punch_targets": len(self._recent_dht_peers),
             "udp_punched": len(self._udp_punched),
+            "dial_failures": self._dial_failure_rows(8),
             "online_device_ids": self.online_device_ids(),
             "networks": [
                 {"id": n.get("id", ""), "name": n.get("name", ""),
@@ -2387,41 +2409,70 @@ class FinetNode:
         while self._running:
             try:
                 if len(self.peers) == 0 and TRANSPORT_BOOTSTRAP in self._active_scopes():
+                    targets: List[Tuple[str, int]] = []
                     for addr in list(self.bootstrap):
                         try:
                             host, port = self._parse_tcp_addr(addr)
-                            await self.dial(host, port)
                         except Exception:
-                            pass
+                            continue
+                        if self._dial_ready(host, port):
+                            targets.append((host, port))
+                    if targets:
+                        await asyncio.gather(
+                            *(self.dial(host, port) for host, port in targets),
+                            return_exceptions=True,
+                        )
             except asyncio.CancelledError:
                 raise
             except Exception:
                 logger.debug("_reconnect_loop pass failed", exc_info=True)
             await asyncio.sleep(20)
 
+    def _mesh_dial_candidates(self, limit: int = 5) -> List[Tuple[str, int]]:
+        """Fresh DHT records to dial, skipping endpoints in failure backoff.
+
+        ``dump_for_gossip`` already returns records freshest-first, so one dead
+        record no longer occupies the whole pass while live peers further down
+        the list are never tried.
+        """
+        out: List[Tuple[str, int]] = []
+        own = set(self._own_tcp_endpoints())
+        for item in self.dht.dump_for_gossip(200):
+            value = item.get("value") or {}
+            peer_id = value.get("peer_id")
+            if not peer_id or peer_id == self.peer_id or peer_id in self.peers:
+                continue
+            for addr in value.get("addrs") or []:
+                try:
+                    host, port = self._parse_tcp_addr(addr)
+                except Exception:
+                    continue
+                if (
+                    not host
+                    or host in ("0.0.0.0", "::", "127.0.0.1")
+                    or (host, port) in own
+                ):
+                    continue
+                if self._endpoint_connected(host, port):
+                    continue
+                if not self._dial_ready(host, port):
+                    continue
+                out.append((host, port))
+                break
+            if len(out) >= limit:
+                break
+        return out
+
     async def _mesh_expand_loop(self) -> None:
         """Dial peers learned from DHT to keep gossip/t2t mesh connected."""
         while self._running:
             try:
-                tried = 0
-                for item in self.dht.dump_for_gossip(200):
-                    if tried >= 5:
-                        break
-                    value = item.get("value") or {}
-                    peer_id = value.get("peer_id")
-                    if not peer_id or peer_id == self.peer_id or peer_id in self.peers:
-                        continue
-                    for addr in value.get("addrs") or []:
-                        try:
-                            host, port = self._parse_tcp_addr(addr)
-                            if host in ("0.0.0.0", "::"):
-                                continue
-                            conn = await self.dial(host, port)
-                            tried += 1
-                            if conn:
-                                break
-                        except Exception:
-                            pass
+                picks = self._mesh_dial_candidates(limit=5)
+                if picks:
+                    await asyncio.gather(
+                        *(self.dial(host, port) for host, port in picks),
+                        return_exceptions=True,
+                    )
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -2668,6 +2719,8 @@ class FinetNode:
                 conn.close()
                 return old
         self.peers[conn.peer_id] = conn
+        for endpoint in self._peer_endpoints(conn):
+            self._note_dial_success(*endpoint)
         if old:
             old.close()
         self._track_read_loop(conn)
@@ -2810,11 +2863,64 @@ class FinetNode:
             return f"network error: {detail}" if detail else "network error"
         return str(exc) or "no answer"
 
+    def _dial_ready(self, host: str, port: int, now: Optional[float] = None) -> bool:
+        """Has this endpoint's failure backoff expired?"""
+        deadline = float(self._dial_backoff.get((host, port), 0.0) or 0.0)
+        if deadline <= 0.0:
+            return True
+        return deadline <= (time.monotonic() if now is None else now)
+
+    def _cap_dial_state(self) -> None:
+        """Keep dial bookkeeping bounded, dropping the oldest entries."""
+        for table in (self._dial_error, self._dial_failures, self._dial_backoff):
+            while len(table) > self.MAX_DIAL_STATE:
+                table.pop(next(iter(table)))
+
+    def _note_dial_failure(self, host: str, port: int) -> None:
+        key = (host, port)
+        count = min(int(self._dial_failures.get(key, 0) or 0) + 1, 8)
+        self._dial_failures.pop(key, None)
+        self._dial_failures[key] = count
+        delay = min(
+            self.DIAL_BACKOFF_MAX,
+            self.DIAL_BACKOFF_BASE * (2 ** (count - 1)),
+        )
+        self._dial_backoff.pop(key, None)
+        self._dial_backoff[key] = time.monotonic() + delay
+        self._cap_dial_state()
+
+    def _note_dial_success(self, host: str, port: int) -> None:
+        key = (host, port)
+        for table in (self._dial_error, self._dial_failures, self._dial_backoff):
+            table.pop(key, None)
+
+    def _dial_failure_rows(self, limit: int = 8) -> List[Dict[str, Any]]:
+        """The most recent failed dials, formatted for the status snapshot."""
+        now = time.monotonic()
+        rows: List[Dict[str, Any]] = []
+        for key, reason in list(self._dial_error.items())[-max(1, int(limit)):]:
+            host, port = key
+            retry = max(0.0, float(self._dial_backoff.get(key, 0.0) or 0.0) - now)
+            rows.append(
+                {
+                    "host": host,
+                    "port": port,
+                    "reason": str(reason or "no answer"),
+                    "failures": int(self._dial_failures.get(key, 0) or 0),
+                    "retry_in": max(1, int(retry + 0.999)) if retry > 0 else 0,
+                }
+            )
+        rows.reverse()
+        return rows
+
     def _remember_dial_error(self, key: tuple[str, int], reason: str) -> None:
-        logger.info("Dial %s:%s failed: %s", key[0], key[1], reason)
-        if len(self._dial_error) > 256:
-            self._dial_error.clear()
+        if self._dial_error.get(key) == reason:
+            logger.debug("Dial %s:%s failed again: %s", key[0], key[1], reason)
+        else:
+            logger.info("Dial %s:%s failed: %s", key[0], key[1], reason)
+        self._dial_error.pop(key, None)
         self._dial_error[key] = reason
+        self._note_dial_failure(*key)
 
     async def _dial_once(self, host: str, port: int) -> Optional[PeerConnection]:
         key = (host, port)
@@ -2851,7 +2957,7 @@ class FinetNode:
                 adopted = selected is conn
                 if adopted:
                     await self._send_recent_gossip(conn)
-                    self._dial_error.pop(key, None)
+                    self._note_dial_success(host, port)
                 return selected
             except (OSError, ValueError, TypeError, asyncio.TimeoutError) as exc:
                 if sent_hello and not current_sig and time.monotonic() - started < 3.0:
@@ -3026,6 +3132,56 @@ class FinetNode:
     PUNCH_TCP_RETRIES = 4
     PUNCH_TCP_RETRY_GAP = 120.0
     CONNECTIVITY_INTERVAL = 60.0
+    MAX_PUNCH_TARGETS = 512
+
+    def _remember_punch_targets(
+        self, targets: List[Tuple[str, int]], now: Optional[float] = None
+    ) -> None:
+        """Track discovered endpoints, newest last.
+
+        Re-inserting an existing key moves it to the end, so the table order is
+        also recency order and the fixed-size slices below never keep dialling
+        the same stale addresses while fresh ones wait.
+        """
+        stamp = time.monotonic() if now is None else now
+        for host, port in targets:
+            key = (host, port)
+            self._recent_dht_peers.pop(key, None)
+            self._recent_dht_peers[key] = stamp
+        while len(self._recent_dht_peers) > self.MAX_PUNCH_TARGETS:
+            self._recent_dht_peers.pop(next(iter(self._recent_dht_peers)))
+
+    def _prune_punch_targets(self, now: float) -> None:
+        for key in [
+            k for k, ts in self._recent_dht_peers.items()
+            if now - ts > self.PUNCH_TARGET_TTL
+        ]:
+            self._recent_dht_peers.pop(key, None)
+        while len(self._recent_dht_peers) > self.MAX_PUNCH_TARGETS:
+            self._recent_dht_peers.pop(next(iter(self._recent_dht_peers)))
+
+    def _recent_dial_targets(
+        self,
+        limit: int,
+        *,
+        ignore_backoff: bool = False,
+        now: Optional[float] = None,
+    ) -> List[Tuple[str, int]]:
+        """The freshest discovered endpoints that are worth a TCP dial now."""
+        now = time.monotonic() if now is None else now
+        out: List[Tuple[str, int]] = []
+        ordered = sorted(
+            self._recent_dht_peers.items(),
+            key=lambda item: float(item[1] or 0.0),
+            reverse=True,
+        )
+        for key, _ts in ordered:
+            if len(out) >= limit:
+                break
+            if not ignore_backoff and not self._dial_ready(key[0], key[1], now):
+                continue
+            out.append(key)
+        return out
 
     def _own_endpoints(self) -> Set[Tuple[str, int]]:
         """Our advertised (host, port) pairs, so we never punch ourselves."""
@@ -3614,14 +3770,14 @@ class FinetNode:
         while self._running:
             try:
                 await asyncio.sleep(15.0)
-                if not self._running or self._udp_transport is None:
+                if not self._running:
                     continue
                 now = time.monotonic()
-                for key in [
-                    k for k, ts in self._recent_dht_peers.items()
-                    if now - ts > self.PUNCH_TARGET_TTL
-                ]:
-                    del self._recent_dht_peers[key]
+                # Prune even when UDP is unavailable, otherwise the discovered
+                # endpoint table grows without bound on hosts without UDP.
+                self._prune_punch_targets(now)
+                if self._udp_transport is None:
+                    continue
                 for key in [
                     k for k, ts in self._udp_punched.items()
                     if now - ts > self.PUNCH_TTL
@@ -3630,7 +3786,15 @@ class FinetNode:
                 self._prune_udp_state(now)
                 own = self._own_endpoints()
                 knocked = 0
-                for key, _seen in list(self._recent_dht_peers.items())[:32]:
+                ordered = sorted(
+                    self._recent_dht_peers.items(),
+                    key=lambda item: (
+                        item[0] in self._udp_punched,
+                        float(item[1] or 0.0),
+                    ),
+                    reverse=True,
+                )[:32]
+                for key, _seen in ordered:
                     if key in own:
                         continue
                     state = self._punch_state.setdefault(key, {})
@@ -3687,7 +3851,7 @@ class FinetNode:
                         self._rendezvous.force_lookup()
                     except Exception:
                         pass
-                for host, port in list(self._recent_dht_peers.keys())[:8]:
+                for host, port in self._recent_dial_targets(8):
                     self._spawn_bg(self._safe_dial(host, port))
                 if not self.is_reachable() and self._relay_conn is None:
                     try:
@@ -6084,7 +6248,7 @@ class FinetNode:
         self._register_network(net_id)
         self._announce_network(net_id)
         try:
-            self._spawn_bg(self._dial_network_members(limit=8))
+            self._spawn_bg(self._dial_network_members(limit=8, ignore_backoff=True))
         except RuntimeError:
             pass
         logger.info("Joined Fi.Connections network %s", net_id)
@@ -6287,7 +6451,9 @@ class FinetNode:
         out.sort(key=lambda m: (not m.get("online"), str(m.get("name") or "").casefold()))
         return out
 
-    async def _dial_network_members(self, limit: int = 8) -> int:
+    async def _dial_network_members(
+        self, limit: int = 8, *, ignore_backoff: bool = False
+    ) -> int:
         """Dial overlay members that are not connected yet.
 
         Hamachi-style overlays are expected to bring their members together;
@@ -6325,6 +6491,8 @@ class FinetNode:
             if tried >= limit:
                 break
             if self._endpoint_connected(host, port):
+                continue
+            if not ignore_backoff and not self._dial_ready(host, port):
                 continue
             tried += 1
             self._spawn_bg(self._safe_dial(host, port))
@@ -6383,9 +6551,9 @@ class FinetNode:
             await self.broadcast(hello)
         except Exception:
             logger.debug("refresh hello broadcast failed", exc_info=True)
-        member_dials = await self._dial_network_members(limit=16)
+        member_dials = await self._dial_network_members(limit=16, ignore_backoff=True)
         mesh_dials = 0
-        for host, port in list(self._recent_dht_peers.keys())[:8]:
+        for host, port in self._recent_dial_targets(8, ignore_backoff=True):
             self._spawn_bg(self._safe_dial(host, port))
             mesh_dials += 1
         logger.info(
