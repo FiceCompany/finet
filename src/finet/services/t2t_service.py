@@ -44,6 +44,7 @@ class T2TService:
     MAX_QUEUED_PER_TARGET = 200
 
     MAX_CLOCK_SKEW = 300.0
+    OFFLINE_TTL = 72.0 * 3600.0
 
     REPLAY_TTL = 600.0
     REPLAY_MAX = 4096
@@ -500,13 +501,39 @@ class T2TService:
         )
         return hashlib.sha256(stamp.encode("utf-8", "ignore")).hexdigest()
 
-    def _timestamp_ok(self, payload: Dict[str, Any], require: bool = False) -> bool:
+    def _timestamp_ok(
+        self,
+        payload: Dict[str, Any],
+        require: bool = False,
+        max_skew: Optional[float] = None,
+    ) -> bool:
         ts = payload.get("ts")
         if ts is None:
             return not require
         if isinstance(ts, bool) or not isinstance(ts, (int, float)):
             return False
-        return abs(time.time() - float(ts)) <= self.MAX_CLOCK_SKEW
+        limit = float(
+            max_skew
+            if max_skew is not None
+            else (self.OFFLINE_TTL if payload.get("offline_stored") else self.MAX_CLOCK_SKEW)
+        )
+        return abs(time.time() - float(ts)) <= limit
+
+    @staticmethod
+    def safety_number(own_pub: str, peer_pub: str) -> Tuple[str, str]:
+        """Return (formatted_60_digits, hex_fingerprint) symmetric across both peers."""
+        a, b = sorted([str(own_pub or "").strip(), str(peer_pub or "").strip()])
+        if not a or not b:
+            return ("", "")
+        digest = hashlib.sha512(f"finet-e2ee-safety-v1|{a}|{b}".encode("utf-8")).digest()
+        for _ in range(64):
+            digest = hashlib.sha512(digest + a.encode("utf-8") + b.encode("utf-8")).digest()
+        groups = [
+            f"{int.from_bytes(digest[i * 5 : i * 5 + 5], 'big') % 100000:05d}"
+            for i in range(12)
+        ]
+        hex_fp = hashlib.sha256(digest).hexdigest()[:32].upper()
+        return (" ".join(groups), hex_fp)
 
     def _decrypt_payload(self, payload: Dict[str, Any], action: str = "") -> Dict[str, Any]:
         e2ee = payload.get("e2ee")
@@ -548,13 +575,16 @@ class T2TService:
         nonce = str(e2ee.get("nonce") or "")
         if not nonce or self._replay_seen(self._replay_token(action, remote_pub, nonce)):
             return self._encrypted_failure(payload, "replay", "e2ee_fail_replay")
-        if not self._timestamp_ok(clear, require=True):
+        skew = self.OFFLINE_TTL if (payload.get("offline_stored") and action == "msg") else None
+        if not self._timestamp_ok(clear, require=True, max_skew=skew):
             return self._encrypted_failure(payload, "stale", "e2ee_fail_expired")
 
         clear.setdefault("sender", inner_sender)
         clear.setdefault("transport", payload.get("transport", "enet"))
         clear.setdefault("to_nid", payload.get("to_nid", ""))
         clear.setdefault("to_linklocal", payload.get("to_linklocal", ""))
+        if payload.get("offline_stored"):
+            clear["offline_stored"] = True
         clear["e2ee_status"] = "encrypted"
         return clear
 
@@ -774,6 +804,21 @@ class T2TService:
             self.submit({"op": "send_nid", "nid": target, "packet": pkt})
         return pkt
 
+    def send_edit_msg(self, mode: str, target: str, msg_id: str, text: str) -> Optional[Dict[str, Any]]:
+        cleaned = str(text or "").strip()
+        if not target or not msg_id or not cleaned or not self.has_key(mode, target):
+            return None
+        pkt = self.protect_packet(
+            t2t_proto.make_edit_msg(msg_id, cleaned, self.account.public_profile(), transport=mode),
+            mode,
+            target,
+        )
+        if mode == "locals":
+            self.submit({"op": "send_linklocal", "linklocal": target, "packet": pkt})
+        else:
+            self.submit({"op": "send_nid", "nid": target, "packet": pkt})
+        return pkt
+
     def cancel_file_upload(self, mode: str, target: str, file_id: str) -> Optional[Dict[str, Any]]:
         fid = str(file_id or "").strip()
         if not fid:
@@ -870,6 +915,7 @@ class T2TService:
             "reaction",
             "typing",
             "delete_msg",
+            "edit_msg",
             "file_cancel",
             "blocked_notice",
         }
@@ -984,6 +1030,20 @@ class T2TService:
             return {
                 "kind": "delete_msg",
                 "msg_id": mid,
+                "payload": payload,
+                "sender": sender,
+                "peer_id": peer_id,
+                "transport": payload.get("transport", "enet"),
+            }
+        if action == "edit_msg":
+            mid = str(payload.get("msg_id") or "").strip()
+            new_text = str(payload.get("text") or "").strip()
+            if not mid or not new_text:
+                return None
+            return {
+                "kind": "edit_msg",
+                "msg_id": mid,
+                "text": new_text,
                 "payload": payload,
                 "sender": sender,
                 "peer_id": peer_id,

@@ -216,6 +216,39 @@ ICONS = {
         "<path d='M5 17a7 7 0 0 1 0-10M19 7a7 7 0 0 1 0 10'/>"
         "<circle cx='12' cy='12' r='2' fill='{c}' stroke='none'/>"
     ),
+    "poll": (
+        "<rect x='4' y='13' width='4' height='7' rx='1'/>"
+        "<rect x='10' y='5' width='4' height='15' rx='1'/>"
+        "<rect x='16' y='9' width='4' height='11' rx='1'/>"
+    ),
+    "edit": (
+        "<path d='M12 20h9'/>"
+        "<path d='M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z'/>"
+    ),
+    "archive": (
+        "<rect x='3' y='4' width='18' height='4' rx='1'/>"
+        "<path d='M5 8v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8'/>"
+        "<path d='M10 12h4'/>"
+    ),
+    "folder": (
+        "<path d='M3 6a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z'/>"
+    ),
+    "ghost": (
+        "<path d='M6 20V10a6 6 0 0 1 12 0v10l-3-2-3 2-3-2-3 2Z'/>"
+        "<circle cx='9.5' cy='10' r='1.1' fill='{c}' stroke='none'/>"
+        "<circle cx='14.5' cy='10' r='1.1' fill='{c}' stroke='none'/>"
+    ),
+    "shield": (
+        "<path d='M12 3l7 3v5c0 4.8-3 8.5-7 10-4-1.5-7-5.2-7-10V6l7-3Z'/>"
+        "<path d='m9 12 2 2 4-4'/>"
+    ),
+    "mute": (
+        "<path d='M11 5L6 9H3v6h3l5 4V5Z'/>"
+        "<path d='M16 9l5 6M21 9l-5 6'/>"
+    ),
+    "automation": (
+        "<path d='M13 2L4 14h7l-1 8 9-12h-7l1-8Z'/>"
+    ),
 }
 
 TAB_ICON_BY_KEY = {
@@ -411,6 +444,37 @@ SOLID_ICONS = {
     "bell": (
         "<path d='M12 3a6 6 0 0 0-6 6v4l-2 2.5h16L18 13V9a6 6 0 0 0-6-6z'/>"
         "<path d='M9.8 17.5a2.2 2.2 0 0 0 4.4 0'/>"
+    ),
+    "poll": (
+        "<rect x='4' y='12' width='4.2' height='8' rx='1'/>"
+        "<rect x='9.9' y='4' width='4.2' height='16' rx='1'/>"
+        "<rect x='15.8' y='8.5' width='4.2' height='11.5' rx='1'/>"
+    ),
+    "edit": (
+        "<path d='M4 17.2L15.6 5.6l2.8 2.8L6.8 20H4v-2.8z'/>"
+        "<path d='M16.8 4.4l2.8 2.8-1 1-2.8-2.8z'/>"
+    ),
+    "archive": (
+        "<rect x='3' y='4' width='18' height='4' rx='1'/>"
+        "<path fill-rule='evenodd' d='M4.5 9.5h15V19a1.5 1.5 0 0 1-1.5 1.5H6A1.5 1.5 0 0 1 4.5 19V9.5zm4.5 3v2h6v-2H9z'/>"
+    ),
+    "folder": (
+        "<path d='M3 6a2 2 0 0 1 2-2h4.8l2 2H19a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6z'/>"
+    ),
+    "ghost": (
+        "<path fill-rule='evenodd' d='M12 3.5a6.5 6.5 0 0 0-6.5 6.5v10l3.2-2.2 3.3 2.2 3.3-2.2 3.2 2.2V10A6.5 6.5 0 0 0 12 3.5z"
+        "M9.3 9.2a1.3 1.3 0 1 0 0 2.6 1.3 1.3 0 0 0 0-2.6zm5.4 0a1.3 1.3 0 1 0 0 2.6 1.3 1.3 0 0 0 0-2.6z'/>"
+    ),
+    "shield": (
+        "<path fill-rule='evenodd' d='M12 2.8l7.2 3v5.4c0 5-3.1 8.8-7.2 10.4-4.1-1.6-7.2-5.4-7.2-10.4V5.8l7.2-3z"
+        "M10.7 13.8l4.9-4.9 1.3 1.3-6.2 6.2-3.4-3.4 1.3-1.3z'/>"
+    ),
+    "mute": (
+        "<path d='M11 4.5L5.8 9H3v6h2.8l5.2 4.5V4.5z'/>"
+        "<path d='M15.8 9.2l1.4-1.4L19 9.6l1.8-1.8 1.4 1.4L20.4 11l1.8 1.8-1.4 1.4L19 12.4l-1.8 1.8-1.4-1.4L17.6 11z'/>"
+    ),
+    "automation": (
+        "<path d='M13.2 2L4.2 13.8h6.4L9.8 22l9.8-11.8h-6.4L13.2 2z'/>"
     ),
 }
 
@@ -665,6 +729,45 @@ CHINATOWN_ICONS = {
         "<path d='M17.5 8.2a5.5 5.5 0 0 0-11 0c0 6.2-2.6 7.5-2.6 7.5h16.2s-2.6-1.3-2.6-7.5z'/>"
         "<path d='M13.5 19.4a1.8 1.8 0 0 1-3 0'/>"
         "<circle cx='12' cy='2.8' r='.7' fill='{c}' stroke='none'/>"
+    ),
+    "poll": (
+        "<rect x='4.4' y='12.5' width='4.1' height='7.2' rx='1'/>"
+        "<rect x='9.95' y='4.4' width='4.1' height='15.3' rx='1'/>"
+        "<rect x='15.5' y='8.6' width='4.1' height='11.1' rx='1'/>"
+        "<circle cx='12' cy='3.2' r='.75' fill='{c}' stroke='none'/>"
+    ),
+    "edit": (
+        "<path d='M4.5 19.5h15'/><path d='M16.2 4.2a2 2 0 0 1 2.8 2.8L8.2 17.8l-3.8 1 1-3.8z'/>"
+        "<circle cx='17.6' cy='5.6' r='.75' fill='{c}' stroke='none'/>"
+    ),
+    "archive": (
+        "<rect x='3.8' y='4.4' width='16.4' height='4.2' rx='1.2'/>"
+        "<path d='M5.2 8.6v9.8a1.6 1.6 0 0 0 1.6 1.6h10.4a1.6 1.6 0 0 0 1.6-1.6V8.6'/>"
+        "<path d='M9.6 12.6h4.8'/>"
+        "<circle cx='12' cy='12.6' r='.75' fill='{c}' stroke='none'/>"
+    ),
+    "folder": (
+        "<path d='M3.8 6.4a1.8 1.8 0 0 1 1.8-1.8h4.8l1.8 2h6.2a1.8 1.8 0 0 1 1.8 1.8v9.4a1.8 1.8 0 0 1-1.8 1.8H5.6a1.8 1.8 0 0 1-1.8-1.8z'/>"
+        "<circle cx='12' cy='13' r='.8' fill='{c}' stroke='none'/>"
+    ),
+    "ghost": (
+        "<path d='M6 19.6V10.4a6 6 0 0 1 12 0v9.2l-3-2-3 2-3-2-3 2z'/>"
+        "<circle cx='9.6' cy='10.4' r='.95' fill='{c}' stroke='none'/>"
+        "<circle cx='14.4' cy='10.4' r='.95' fill='{c}' stroke='none'/>"
+    ),
+    "shield": (
+        "<path d='M12 3.4l6.8 2.8v5.2c0 4.6-2.9 8.2-6.8 9.6-3.9-1.4-6.8-5-6.8-9.6V6.2L12 3.4z'/>"
+        "<path d='M9.2 12l2 2 3.8-4'/>"
+        "<circle cx='12' cy='12' r='.7' fill='{c}' stroke='none'/>"
+    ),
+    "mute": (
+        "<path d='M10.8 5.2L6.2 9.2H3.6v5.6h2.6l4.6 4z'/>"
+        "<path d='M15.4 9.2l4.8 5.6M20.2 9.2l-4.8 5.6'/>"
+        "<circle cx='17.8' cy='12' r='.7' fill='{c}' stroke='none'/>"
+    ),
+    "automation": (
+        "<path d='M13.2 3.2L4.8 13.6h6.4l-1 7.2 8.8-10.6h-6.2z'/>"
+        "<circle cx='12' cy='12' r='.75' fill='{c}' stroke='none'/>"
     ),
 }
 

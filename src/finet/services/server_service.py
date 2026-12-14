@@ -803,6 +803,106 @@ class ServerService:
             self.submit({"op": "send_peer", "peer_id": srv["host_peer"], "packet": pkt})
         return payload
 
+    @staticmethod
+    def _apply_poll_vote(
+        srv: Dict[str, Any], poll_id: str, option_index: int, voter_nid: str
+    ) -> Optional[Dict[str, Any]]:
+        poll = (srv.get("polls") or {}).get(str(poll_id or ""))
+        if not isinstance(poll, dict):
+            return None
+        opts = list(poll.get("options") or [])
+        if option_index < 0 or option_index >= len(opts):
+            return None
+        uid = str(voter_nid or "").strip()
+        if not uid:
+            return None
+        votes = poll.setdefault("votes", {})
+        for idx in range(len(opts)):
+            bucket = votes.setdefault(str(idx), [])
+            if uid in bucket:
+                bucket.remove(uid)
+        votes.setdefault(str(option_index), []).append(uid)
+        return poll
+
+    def send_poll(
+        self,
+        question: str,
+        options: List[str],
+        anonymous: bool = False,
+        channel: str = "",
+        server_id: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        sid = str(server_id or self.current_id or "") or None
+        srv = self.active.get(sid) if sid else None
+        if not sid or not srv:
+            return None
+        cfg = srv.get("config") or {}
+        if cfg.get("polls_admin_only", False) and not self._room_admin(srv):
+            return None
+        q = str(question or "").strip()[:180]
+        opts = [str(o or "").strip()[:80] for o in (options or []) if str(o or "").strip()][:6]
+        if not q or len(opts) < 2:
+            return None
+        poll_id = uuid.uuid4().hex[:12]
+        poll = {
+            "poll_id": poll_id,
+            "question": q,
+            "options": opts,
+            "anonymous": bool(anonymous),
+            "votes": {str(i): [] for i in range(len(opts))},
+            "creator_nid": str(self.account.nid or ""),
+            "creator_name": str(self.account.name or ""),
+            "ts": time.time(),
+        }
+        srv.setdefault("polls", {})[poll_id] = poll
+        payload = {
+            "server_id": sid,
+            "kind": "poll",
+            "poll": poll,
+            "poll_id": poll_id,
+            "body": q,
+            "sender": self.account.name,
+            "sender_nid": self.account.nid,
+            "sender_snpid": self.account.snpid,
+            "color": self.account.color,
+            "n_font": self.account.n_font,
+            "m_font": self.account.m_font,
+            "id": poll_id,
+            "ts": poll["ts"],
+        }
+        if srv.get("field"):
+            payload["chan"] = channel or srv_proto.default_text_channel(cfg)
+        pkt = srv_proto.make_server_packet("poll_create", payload)
+        self._append_history_once(sid, payload)
+        if srv.get("is_host"):
+            self.submit({"op": "relay_server", "server_id": sid, "packet": pkt})
+        else:
+            self.submit({"op": "send_peer", "peer_id": srv["host_peer"], "packet": pkt})
+        return payload
+
+    def send_poll_vote(
+        self, poll_id: str, option_index: int, server_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        sid = str(server_id or self.current_id or "") or None
+        srv = self.active.get(sid) if sid else None
+        if not sid or not srv:
+            return None
+        poll = self._apply_poll_vote(srv, poll_id, int(option_index), str(self.account.nid or ""))
+        if poll is None:
+            return None
+        payload = {
+            "server_id": sid,
+            "poll_id": str(poll_id),
+            "option_index": int(option_index),
+            "voter_nid": str(self.account.nid or ""),
+        }
+        pkt = srv_proto.make_server_packet("poll_vote", payload)
+        if srv.get("is_host"):
+            self.submit({"op": "relay_server", "server_id": sid, "packet": pkt})
+        else:
+            self.submit({"op": "send_peer", "peer_id": srv["host_peer"], "packet": pkt})
+        return poll
+
     def _submit_chunks(
         self,
         sid: str,
@@ -944,6 +1044,9 @@ class ServerService:
         if "gifs_enabled" in updates:
             cfg["gifs_enabled"] = bool(updates["gifs_enabled"])
             note_flag("gifs_enabled", "feat_gifs")
+        if "polls_admin_only" in updates:
+            cfg["polls_admin_only"] = bool(updates["polls_admin_only"])
+            note_flag("polls_admin_only", "poll_admin_only")
         if "chat_mode" in updates:
             cfg["chat_mode"] = updates["chat_mode"]
             note(
@@ -1229,6 +1332,11 @@ class ServerService:
                 self.active[sid]["boards"] = payload.get("boards") or self.active[sid].get("boards", {})
                 for entry in self.active[sid]["history"]:
                     if isinstance(entry, dict):
+                        if entry.get("kind") == "poll" and isinstance(entry.get("poll"), dict):
+                            p = dict(entry["poll"])
+                            pid = str(p.get("poll_id") or entry.get("poll_id") or "")
+                            if pid:
+                                self.active[sid].setdefault("polls", {})[pid] = p
                         self._persist_message(sid, entry)
                 self._persist_server(sid)
                 if self.active[sid].get("field") and not self.active[sid].get("is_host"):
@@ -1259,6 +1367,23 @@ class ServerService:
                 self._append_history_once(sid, payload)
                 self._note_incoming(sid, payload)
             return {"kind": "msg", "payload": payload}
+        if action == "poll_create":
+            if sid and sid in self.active and isinstance(payload.get("poll"), dict):
+                poll = dict(payload["poll"])
+                pid = str(poll.get("poll_id") or payload.get("poll_id") or "")
+                if pid:
+                    self.active[sid].setdefault("polls", {})[pid] = poll
+                    self._append_history_once(sid, payload)
+            return {"kind": "poll_create", "payload": payload}
+        if action == "poll_vote":
+            if sid and sid in self.active:
+                self._apply_poll_vote(
+                    self.active[sid],
+                    str(payload.get("poll_id") or ""),
+                    int(payload.get("option_index", -1) or -1),
+                    str(payload.get("voter_nid") or ""),
+                )
+            return {"kind": "poll_vote", "payload": payload}
         if action == "admin":
             if sid and sid in self.active:
                 cfg = payload.get("config") or self.active[sid].get("config")

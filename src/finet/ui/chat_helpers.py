@@ -5,10 +5,10 @@ import datetime
 import html
 import re
 import time
-from typing import Optional
+from typing import Optional, Set
 
 from PyQt6.QtCore import QEvent, QObject, QSize, Qt
-from PyQt6.QtWidgets import QTextBrowser, QToolButton, QWidget
+from PyQt6.QtWidgets import QMenu, QTextBrowser, QToolButton, QWidget
 
 from finet.ui.i18n import T
 from finet.ui.icons import theme_icon
@@ -94,6 +94,135 @@ def extract_drop_code(url_str: str) -> Optional[str]:
     if s.lower().startswith("finet://drop/"):
         return s[len("finet://drop/") :].strip("/")
     return None
+
+
+_FMT_PATTERNS = [
+    ("bold", re.compile(r"\*\*\*(.+?)\*\*\*")),
+    ("italic", re.compile(r"///(.+?)///")),
+    ("code", re.compile(r"`([^`\n]+?)`")),
+    ("strike", re.compile(r"~~(.+?)~~")),
+    ("spoiler", re.compile(r"\|\|(.+?)\|\|")),
+]
+
+
+def format_chat_markup(
+    escaped_html: str,
+    enabled: bool = True,
+    revealed_spoilers: Optional[Set[str]] = None,
+    msg_id: str = "",
+) -> str:
+    """Apply ``***bold***``, ``///italic///``, `` `code` ``, ``~~strike~~``, and clickable ``||spoiler||`` outside HTML tags."""
+    raw = str(escaped_html or "")
+    if not enabled or not raw:
+        return raw
+    revealed = revealed_spoilers or set()
+    mid = re.sub(r"[^A-Za-z0-9_-]", "", str(msg_id or "m"))[:32] or "m"
+    spoiler_counter = 0
+
+    def _transform_segment(text: str) -> str:
+        nonlocal spoiler_counter
+        # Protect code spans first so markers inside backticks stay literal.
+        code_slots: list[str] = []
+
+        def _hold_code(match: re.Match) -> str:
+            idx = len(code_slots)
+            code_slots.append(
+                f"<code style='background:rgba(128,128,128,0.18);padding:1px 4px;"
+                f"border-radius:3px;font-family:Consolas,monospace;'>{match.group(1)}</code>"
+            )
+            return f"\x00CODE{idx}\x00"
+
+        work = re.sub(r"`([^`\n]+?)`", _hold_code, text)
+
+        def _spoiler_sub(match: re.Match) -> str:
+            nonlocal spoiler_counter
+            token = f"{mid}:{spoiler_counter}"
+            spoiler_counter += 1
+            inner = match.group(1)
+            if token in revealed:
+                return (
+                    f"<span style='background:rgba(128,128,128,0.22);padding:1px 4px;"
+                    f"border-radius:3px;'>{inner}</span>"
+                )
+            label = html.escape(T("spoiler_hidden_label"))
+            return (
+                f"<a href='finet-spoiler:{token}' style='background:#374151;color:#d1d5db;"
+                f"text-decoration:none;padding:1px 6px;border-radius:4px;font-size:11px;'>"
+                f"[{label}]</a>"
+            )
+
+        work = re.sub(r"\|\|(.+?)\|\|", _spoiler_sub, work)
+        work = re.sub(r"\*\*\*(.+?)\*\*\*", r"<b>\1</b>", work)
+        work = re.sub(r"///(.+?)///", r"<i>\1</i>", work)
+        work = re.sub(r"~~(.+?)~~", r"<s>\1</s>", work)
+        for idx, snippet in enumerate(code_slots):
+            work = work.replace(f"\x00CODE{idx}\x00", snippet)
+        return work
+
+    parts = re.split(r"(<[^>]+>)", raw)
+    in_anchor = False
+    out = []
+    for part in parts:
+        if not part:
+            continue
+        if part.startswith("<") and part.endswith(">"):
+            low = part.lower()
+            if low.startswith("<a ") or low == "<a>":
+                in_anchor = True
+            elif low.startswith("</a"):
+                in_anchor = False
+            out.append(part)
+        elif in_anchor:
+            out.append(part)
+        else:
+            out.append(_transform_segment(part))
+    return "".join(out)
+
+
+def _has_selection(text_edit) -> bool:
+    if hasattr(text_edit, "textCursor"):
+        return bool(text_edit.textCursor().hasSelection())
+    return bool(getattr(text_edit, "hasSelectedText", lambda: False)())
+
+
+def wrap_selection_markup(text_edit, left: str, right: str) -> None:
+    """Wrap the currently selected text in ``text_edit`` with ``left`` and ``right``."""
+    if hasattr(text_edit, "textCursor"):
+        cursor = text_edit.textCursor()
+        if not cursor.hasSelection():
+            return
+        selected = cursor.selectedText().replace("\u2029", "\n")
+        cursor.insertText(f"{left}{selected}{right}")
+        text_edit.setTextCursor(cursor)
+        return
+    if not getattr(text_edit, "hasSelectedText", lambda: False)():
+        return
+    start = text_edit.selectionStart()
+    selected = text_edit.selectedText()
+    full = text_edit.text()
+    if start < 0:
+        return
+    wrapped = f"{left}{selected}{right}"
+    text_edit.setText(full[:start] + wrapped + full[start + len(selected) :])
+    text_edit.setSelection(start, len(wrapped))
+
+
+def attach_format_context_menu(text_edit, menu: QMenu) -> None:
+    """Append a Formatting submenu to ``menu`` when ``text_edit`` has selected text."""
+    if not _has_selection(text_edit):
+        return
+    sub = QMenu(T("fmt_menu"), menu)
+    for key, l_tok, r_tok in (
+        ("fmt_bold", "***", "***"),
+        ("fmt_italic", "///", "///"),
+        ("fmt_code", "`", "`"),
+        ("fmt_strike", "~~", "~~"),
+        ("fmt_spoiler", "||", "||"),
+    ):
+        act = sub.addAction(T(key))
+        act.triggered.connect(lambda _c=False, a=l_tok, b=r_tok: wrap_selection_markup(text_edit, a, b))
+    menu.addSeparator()
+    menu.addMenu(sub)
 
 
 class ScrollDownButton(QToolButton):

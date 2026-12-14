@@ -68,6 +68,7 @@ from finet.ui.screen_share import (
 )
 from finet.ui.animated import GifObjectHandler
 from finet.ui.attachments import (
+    IMG_HREF,
     VIDEO_HREF,
     attachment_by_id,
     attachment_from_url,
@@ -86,9 +87,11 @@ from finet.ui.attach_preview import (
 )
 from finet.ui.chat_helpers import (
     ScrollDownButton,
+    attach_format_context_menu,
     date_key_for_ts,
     date_separator_html,
     extract_drop_code,
+    format_chat_markup,
     format_date_separator,
     linkify_html,
 )
@@ -108,14 +111,18 @@ from finet.ui import dsstyle
 from finet.ui.composer import Composer
 from finet.ui import icons as finet_icons
 from finet.ui.i18n import T
+from finet.ui.lightbox import ImageLightboxDialog
 from finet.ui.network_scope import network_badge
 from finet.ui.media import (
     MULTIMEDIA_AVAILABLE,
     VIDEO_DIALOG_FILTER,
+    VIDEO_SUFFIXES,
     VideoPlayerDialog,
     probe_video,
 )
+from finet.ui.polls import CreatePollDialog, POLL_HREF, render_poll_html
 from finet.ui.unsaved import UnsavedBar, confirm_unsaved
+from finet.ui.vu_meter import LevelBarWidget
 from finet.ui.widgets import (
     PROFILE_HREF_PREFIX,
     ProfileDialog,
@@ -328,6 +335,11 @@ class SafeLineEdit(QLineEdit):
             return
         super().keyPressEvent(a0)
 
+    def contextMenuEvent(self, event) -> None:  # noqa: N802 - Qt naming
+        menu = self.createStandardContextMenu()
+        attach_format_context_menu(self, menu)
+        menu.exec(event.globalPos())
+
 
 class VoiceDialog(QDialog):
     speaking_changed = pyqtSignal(bool)
@@ -458,6 +470,7 @@ class VoiceDialog(QDialog):
         self.quality_label = QLabel("")
         self.quality_label.setStyleSheet("font-size:11px; color:#7dd3fc;")
         self.quality_label.setVisible(False)
+        self.mic_bar = LevelBarWidget(self)
         self.lbl_device_in = QLabel(T("device_microphone"))
         self.lbl_device_out = QLabel(T("device_output"))
         self.lbl_device_cam = QLabel(T("device_camera"))
@@ -465,6 +478,7 @@ class VoiceDialog(QDialog):
         layout.addWidget(self.lbl_voice_status)
         layout.addWidget(self.status_label)
         layout.addWidget(self.quality_label)
+        layout.addWidget(self.mic_bar)
         self.btn_default_in = QPushButton(T("device_use_default"))
         self.btn_default_in.setToolTip(T("device_use_default_hint"))
         self.btn_default_in.clicked.connect(lambda: self._save_device("input"))
@@ -835,6 +849,8 @@ class VoiceDialog(QDialog):
             self._connect_peer(nid)
 
     def _on_mic_level(self, level: float, active: bool) -> None:
+        if hasattr(self, "mic_bar"):
+            self.mic_bar.set_level(max(0.0, min(1.0, float(level) / 100.0)))
         if active:
             self._set_info("voice_detected", level=f"{level:.0f}")
         elif level < 20:
@@ -1391,6 +1407,7 @@ class ServerWindow(QDialog):
         self._pending_attach = None
         self._attachments: Dict[str, dict] = {}
         self._rendered_msg_ids: set[str] = set()
+        self._revealed_spoilers: set[str] = set()
         self._gif_picker: Optional[GifPickerDialog] = None
         self._gif_fetcher: Optional[GifFetcher] = None
         self._gif_handler: Optional[GifObjectHandler] = None
@@ -1588,7 +1605,7 @@ class ServerWindow(QDialog):
         self.mention_popup.itemClicked.connect(self._apply_mention_item)
         self.attach_bar = AttachPreviewBar(getattr(account, "theme", ""))
         self.attach_bar.send_requested.connect(self._send_staged_attach)
-        self.composer = Composer(self.input, actions=("attach", "photo", "video", "gif"))
+        self.composer = Composer(self.input, actions=("attach", "photo", "video", "gif", "poll"))
         self.btn_send = self.composer.btn_send
         self.btn_send.clicked.connect(self._send)
         self.btn_attach = self.composer.action("attach")
@@ -1599,12 +1616,15 @@ class ServerWindow(QDialog):
         self.btn_video.clicked.connect(self._attach_video)
         self.btn_gif = self.composer.action("gif")
         self.btn_gif.clicked.connect(self._open_gif_picker)
+        self.btn_poll = self.composer.action("poll")
+        self.btn_poll.clicked.connect(self._create_poll)
         for btn, key in (
             (self.btn_send, "send"),
             (self.btn_attach, "attach"),
             (self.btn_photo, "photo"),
             (self.btn_video, "video"),
             (self.btn_gif, "gif"),
+            (self.btn_poll, "poll_btn"),
         ):
             btn.setText(T(key))
         layout.addWidget(self.mention_popup)
@@ -1700,6 +1720,7 @@ class ServerWindow(QDialog):
         self.btn_photo.setText(T("photo"))
         self.btn_video.setText(T("video"))
         self.btn_gif.setText(T("gif"))
+        self.btn_poll.setText(T("poll_btn"))
         self.composer.retranslate()
         self.input.setPlaceholderText(T("chat_placeholder"))
         self.actions_readonly.setText(T("actions_readonly_hint"))
@@ -3286,8 +3307,37 @@ class ServerWindow(QDialog):
             tile.setParent(None)
             tile.deleteLater()
 
+    def _create_poll(self) -> None:
+        if self._actions_open():
+            return
+        if bool(getattr(self.account, "ghost_mode", False)):
+            self.chat.append(system_html(T("ghost_send_blocked")))
+            return
+        cfg = self.server_data.get("config", {})
+        if cfg.get("polls_admin_only", False) and not self.svc._room_admin(self.server_data):
+            QMessageBox.warning(self, T("msg_err"), T("poll_admin_only_err"))
+            return
+        dlg = CreatePollDialog(self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        pdata = dlg.poll_data()
+        res = self.svc.send_poll(
+            pdata["question"],
+            pdata["options"],
+            anonymous=pdata["anonymous"],
+            channel=self._channel,
+            server_id=self.server_data["id"],
+        )
+        if res is None:
+            QMessageBox.warning(self, T("msg_err"), T("poll_admin_only_err"))
+            return
+        self._render_msg(res, is_own=True)
+
     def _send(self) -> None:
         if self._actions_open():
+            return
+        if bool(getattr(self.account, "ghost_mode", False)):
+            self.chat.append(system_html(T("ghost_send_blocked")))
             return
         self.mention_popup.setVisible(False)
         if not self._pending_attach and self.attach_bar.has_items():
@@ -3363,11 +3413,18 @@ class ServerWindow(QDialog):
         suffix = file_path.suffix.lower()
         is_gif = suffix == ".gif"
         is_photo = (not is_gif) and suffix in {".png", ".jpg", ".jpeg", ".bmp", ".webp"}
+        is_video = (not is_gif) and (not is_photo) and suffix in VIDEO_SUFFIXES
         inline = size <= SERVER_INLINE_ATTACHMENT_BYTES
         raw = self._read_picked_file(file_path, inline)
         if inline and raw is None:
             return False
-        att = {"name": file_path.name, "size": size, "is_photo": is_photo, "local_path": str(file_path)}
+        att = {"name": file_path.name, "size": size, "is_photo": is_photo, "is_video": is_video, "local_path": str(file_path)}
+        if is_video:
+            info = probe_video(path=file_path)
+            if info:
+                att["duration"] = round(float(info.get("duration", 0.0)), 2)
+                att["width"] = int(info.get("width", 0))
+                att["height"] = int(info.get("height", 0))
         if is_gif:
             att["is_gif"] = True
         if inline:
@@ -3495,6 +3552,9 @@ class ServerWindow(QDialog):
             return None
 
     def _attach_file(self) -> None:
+        if bool(getattr(self.account, "ghost_mode", False)):
+            self.chat.append(system_html(T("ghost_send_blocked")))
+            return
         path, _ = QFileDialog.getOpenFileName(self, T("attach"))
         if not path:
             return
@@ -3513,6 +3573,11 @@ class ServerWindow(QDialog):
         if not cfg.get("files_enabled", True):
             QMessageBox.warning(self, T("msg_err"), T("files_disabled"))
             return
+        if self.isVisible():
+            self._pending_attach = None
+            self._reset_attach_buttons()
+            self.attach_bar.add_paths([file_path])
+            return
         inline = size <= SERVER_INLINE_ATTACHMENT_BYTES
         raw = self._read_picked_file(file_path, inline)
         if inline and raw is None:
@@ -3525,6 +3590,9 @@ class ServerWindow(QDialog):
         self.btn_attach.setText(file_path.name[:14])
 
     def _attach_photo(self) -> None:
+        if bool(getattr(self.account, "ghost_mode", False)):
+            self.chat.append(system_html(T("ghost_send_blocked")))
+            return
         path, _ = QFileDialog.getOpenFileName(self, T("photo"), "", "Images (*.png *.jpg *.jpeg *.bmp *.gif)")
         if not path:
             return
@@ -3543,13 +3611,18 @@ class ServerWindow(QDialog):
         if not cfg.get("photos_enabled", True):
             QMessageBox.warning(self, T("msg_err"), T("photos_disabled"))
             return
-        inline = size <= SERVER_INLINE_ATTACHMENT_BYTES
-        raw = self._read_picked_file(file_path, inline)
-        if inline and raw is None:
-            return
         is_gif = file_path.suffix.lower() == ".gif"
         if is_gif and not cfg.get("gifs_enabled", True):
             QMessageBox.warning(self, T("msg_err"), T("gif_disabled"))
+            return
+        if self.isVisible():
+            self._pending_attach = None
+            self._reset_attach_buttons()
+            self.attach_bar.add_paths([file_path])
+            return
+        inline = size <= SERVER_INLINE_ATTACHMENT_BYTES
+        raw = self._read_picked_file(file_path, inline)
+        if inline and raw is None:
             return
         att = {"name": file_path.name, "size": size, "local_path": str(path)}
         if is_gif:
@@ -3572,6 +3645,9 @@ class ServerWindow(QDialog):
         return max_bytes
 
     def _attach_video(self) -> None:
+        if bool(getattr(self.account, "ghost_mode", False)):
+            self.chat.append(system_html(T("ghost_send_blocked")))
+            return
         cfg = self.server_data.get("config", {})
         if not cfg.get("videos_enabled", True):
             QMessageBox.warning(self, T("msg_err"), T("video_disabled"))
@@ -3601,6 +3677,11 @@ class ServerWindow(QDialog):
         att["duration"] = round(float(info.get("duration", 0.0)), 2)
         att["width"] = int(info.get("width", 0))
         att["height"] = int(info.get("height", 0))
+        if self.isVisible():
+            self._pending_attach = None
+            self._reset_attach_buttons()
+            self.attach_bar.add_paths([file_path])
+            return
         if size > SERVER_INLINE_ATTACHMENT_BYTES:
             att["file_path"] = str(path)
         else:
@@ -3955,13 +4036,38 @@ class ServerWindow(QDialog):
                         continue
                     default = "none" if field == "gender" else ""
                     cached[field] = str(payload.get(field) or default)
+        if payload.get("kind") == "poll" and isinstance(payload.get("poll"), dict):
+            self._maybe_append_date_separator(payload.get("ts"))
+            polls_map = self.server_data.setdefault("polls", {})
+            pid = str(payload["poll"].get("poll_id") or payload.get("id") or "")
+            poll = polls_map.setdefault(pid, dict(payload["poll"]))
+            role_dot = role_dot_html(
+                self._member_role(sender_nid, str(payload.get("sender_snpid") or ""))
+            )
+            who_html = nick_html(
+                payload.get("sender", "?"),
+                payload.get("color", "#fff"),
+                payload.get("n_font", "Verdana"),
+                payload.get("sender_snpid", ""),
+                nid=sender_nid,
+            )
+            self.chat.append(
+                f"{role_dot}{who_html}:<br>"
+                + render_poll_html(poll, own_nid=str(getattr(self.account, "nid", "") or ""))
+            )
+            return
         body = str(payload.get("body") or "")
         if body:
             self._maybe_append_date_separator(payload.get("ts"))
             role_dot = role_dot_html(
                 self._member_role(sender_nid, str(payload.get("sender_snpid") or ""))
             )
-            rendered = linkify_html(emoji_pack.render_for(self.account, body))
+            rendered = format_chat_markup(
+                linkify_html(emoji_pack.render_for(self.account, body)),
+                enabled=bool(getattr(self.account, "t2t_formatting_enabled", True)),
+                revealed_spoilers=self._revealed_spoilers,
+                msg_id=msg_id,
+            )
             mentioned = (not is_own) and self._mentions_me(body)
             badge = (
                 f" <span style='background:#f59e0b;color:#111827;font-size:10px;"
@@ -4083,6 +4189,13 @@ class ServerWindow(QDialog):
             self._render_msg(payload)
             if payload.get("attachment") and str(payload.get("sender_nid") or "") != str(self.account.nid):
                 self._log_media_history(payload, "in")
+        elif kind == "poll_create":
+            self._render_msg(payload)
+        elif kind == "poll_vote":
+            sb = self.chat.verticalScrollBar()
+            pos_val = sb.value()
+            self._rerender_chat()
+            sb.setValue(pos_val)
         elif kind == "file_uploading":
             if payload.get("done"):
                 self.incoming_upload_label.setVisible(False)
@@ -4220,6 +4333,37 @@ class ServerWindow(QDialog):
 
     def _handle_file_click(self, url) -> None:
         url_str = url.toString()
+        if url_str.startswith("finet-spoiler:"):
+            token = url_str[len("finet-spoiler:") :]
+            if token:
+                self._revealed_spoilers.add(token)
+                sb = self.chat.verticalScrollBar()
+                pos_val = sb.value()
+                self._rerender_chat()
+                sb.setValue(pos_val)
+            return
+        if url_str.startswith(POLL_HREF):
+            raw = url_str[len(POLL_HREF) :]
+            if ":" in raw:
+                pid, opt_s = raw.split(":", 1)
+                try:
+                    opt_idx = int(opt_s)
+                except ValueError:
+                    return
+                if self.svc.send_poll_vote(pid, opt_idx, server_id=self.server_data["id"]):
+                    sb = self.chat.verticalScrollBar()
+                    pos_val = sb.value()
+                    self._rerender_chat()
+                    sb.setValue(pos_val)
+            return
+        if url_str.startswith(IMG_HREF):
+            att = attachment_by_id(self._attachments, url_str[len(IMG_HREF) :])
+            if att:
+                local = str(att.get("local_path") or "")
+                source = Path(local) if local and Path(local).is_file() else decode_attachment(att)
+                if source:
+                    ImageLightboxDialog(source, name=str(att.get("name") or "image.png"), parent=self).exec()
+            return
         drop_code = extract_drop_code(url_str)
         if drop_code is not None:
             self.drop_link_clicked.emit(drop_code)
@@ -4335,6 +4479,8 @@ class FieldAdminPanel(QDialog):
         self.video_seconds.setValue(int(cfg.get("max_video_seconds", 0) or 0))
         self.enable_gifs = QCheckBox()
         self.enable_gifs.setChecked(bool(cfg.get("gifs_enabled", True)))
+        self.polls_admin_only = QCheckBox()
+        self.polls_admin_only.setChecked(bool(cfg.get("polls_admin_only", False)))
         self.welcome_edit = QLineEdit(str(cfg.get("welcome_message") or ""))
         self.welcome_edit.setMaxLength(300)
         self.welcome_edit.setPlaceholderText(T("admin_welcome_placeholder"))
@@ -4360,6 +4506,7 @@ class FieldAdminPanel(QDialog):
         form.addRow(T("admin_video_max_mb"), self.video_limit)
         form.addRow(T("admin_video_max_sec"), self.video_seconds)
         form.addRow(T("admin_gifs"), self.enable_gifs)
+        form.addRow(T("poll_admin_only"), self.polls_admin_only)
         form.addRow(T("admin_welcome_msg"), self.welcome_edit)
         form.addRow(T("admin_antiflood"), self.antiflood_spin)
         form.addRow(T("admin_announce_text"), self.announce_text)
@@ -4422,6 +4569,7 @@ class FieldAdminPanel(QDialog):
             "max_video_mb": self.video_limit.value(),
             "max_video_seconds": self.video_seconds.value(),
             "gifs_enabled": self.enable_gifs.isChecked(),
+            "polls_admin_only": self.polls_admin_only.isChecked(),
             "welcome_message": self.welcome_edit.text().strip(),
             "antiflood_limit": self.antiflood_spin.value(),
             "announce_text": self.announce_text.text().strip(),
@@ -4524,6 +4672,8 @@ class AdminPanel(QDialog):
         self.enable_boards.setChecked(config.get("boards_enabled", True))
         self.boards_admin_only = QCheckBox()
         self.boards_admin_only.setChecked(config.get("boards_admin_only", False))
+        self.polls_admin_only = QCheckBox()
+        self.polls_admin_only.setChecked(bool(config.get("polls_admin_only", False)))
         self.enable_screen = QCheckBox()
         self.enable_screen.setChecked(config.get("screen_share_enabled", True))
         self.screen_mode = QComboBox()
@@ -4573,6 +4723,7 @@ class AdminPanel(QDialog):
         layout.addRow(T("admin_gifs"), self.enable_gifs)
         layout.addRow(T("admin_boards"), self.enable_boards)
         layout.addRow(T("admin_boards_admin_only"), self.boards_admin_only)
+        layout.addRow(T("poll_admin_only"), self.polls_admin_only)
         layout.addRow(T("admin_public"), self.is_public)
         layout.addRow(T("admin_guests_see_fms"), self.guests_see_fms)
         layout.addRow(T("admin_welcome_msg"), self.welcome_edit)
@@ -4587,7 +4738,7 @@ class AdminPanel(QDialog):
             self.name_edit, self.msg_limit, self.file_limit, self.enable_voice,
             self.enable_files, self.enable_photos, self.enable_videos,
             self.video_limit, self.video_seconds, self.enable_gifs,
-            self.enable_boards, self.boards_admin_only, self.enable_screen,
+            self.enable_boards, self.boards_admin_only, self.polls_admin_only, self.enable_screen,
             self.screen_mode, self.is_public, self.guests_see_fms,
             self.welcome_edit, self.antiflood_spin,
             self.announce_text, self.announce_interval,
@@ -4615,6 +4766,7 @@ class AdminPanel(QDialog):
             "gifs_enabled": self.enable_gifs.isChecked(),
             "boards_enabled": self.enable_boards.isChecked(),
             "boards_admin_only": self.boards_admin_only.isChecked(),
+            "polls_admin_only": self.polls_admin_only.isChecked(),
             "public": self.is_public.isChecked(),
             "guests_see_fms": self.guests_see_fms.isChecked(),
             "welcome_message": self.welcome_edit.text().strip(),

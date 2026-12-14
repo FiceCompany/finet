@@ -275,6 +275,13 @@ class VideoPlayerDialog(QDialog):
         both pointless and fatal.
         """
         super().__init__(parent)
+        if isinstance(data, (Path, str)) and path is None:
+            path = Path(data)
+            data = b""
+            if name == "video" and path.name:
+                name = path.name
+        elif isinstance(data, memoryview):
+            data = bytes(data)
         self._temp_path: Optional[Path] = None
         self._dragging = False
         self._fullscreen = False
@@ -305,7 +312,7 @@ class VideoPlayerDialog(QDialog):
 
         controls = QHBoxLayout()
         self.btn_play = QPushButton(T("player_play"))
-        self.btn_play.setFixedWidth(90)
+        self.btn_play.setMinimumWidth(116)
         self.btn_play.clicked.connect(self._toggle_play)
 
         self.slider = QSlider(Qt.Orientation.Horizontal)

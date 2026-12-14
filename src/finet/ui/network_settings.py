@@ -15,13 +15,14 @@ import re
 import socket
 import time
 
-from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QFontDatabase
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
+    QDoubleSpinBox,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
@@ -211,6 +212,8 @@ class NetworkDiagnosticsDialog(QDialog):
 
 class NetworkSettingsTab(QWidget):
     """The independent "Network" tab."""
+
+    switch_relay_requested = pyqtSignal()
 
     def __init__(
         self,
@@ -605,11 +608,35 @@ class NetworkSettingsTab(QWidget):
         self.relay_enabled.setChecked(bool(getattr(self.account, "relay_enabled", True)))
         self.relay_enabled.toggled.connect(self._on_relay_toggled)
         relay_lay.addWidget(self.relay_enabled)
+
+        relay_row = QHBoxLayout()
+        self.lbl_relay_status_title = QLabel(T("relay_status_label"))
+        self.lbl_relay_nid = QLabel(T("relay_none"))
+        self.btn_switch_relay = QPushButton(T("relay_switch_btn"))
+        self.btn_switch_relay.clicked.connect(self._on_switch_relay)
+        relay_row.addWidget(self.lbl_relay_status_title)
+        relay_row.addWidget(self.lbl_relay_nid, 1)
+        relay_row.addWidget(self.btn_switch_relay)
+        relay_lay.addLayout(relay_row)
+
         self.role_help = QLabel(T("conn_role_help"))
         self.role_help.setWordWrap(True)
         self.role_help.setStyleSheet("color: palette(mid);")
         relay_lay.addWidget(self.role_help)
         lay.addWidget(self.relay_box)
+
+        limit_row = QHBoxLayout()
+        self.lbl_upload_limit = QLabel(T("upload_limit_label"))
+        self.spin_upload_limit = QDoubleSpinBox()
+        self.spin_upload_limit.setRange(0.0, 500.0)
+        self.spin_upload_limit.setDecimals(1)
+        self.spin_upload_limit.setSingleStep(0.5)
+        self.spin_upload_limit.setValue(float(getattr(self.account, "upload_limit_mbps", 0.0) or 0.0))
+        self.spin_upload_limit.valueChanged.connect(self._on_upload_limit_changed)
+        limit_row.addWidget(self.lbl_upload_limit)
+        limit_row.addWidget(self.spin_upload_limit)
+        limit_row.addStretch(1)
+        lay.addLayout(limit_row)
 
         self.applies_note = QLabel(T("conn_applies_now"))
         self.applies_note.setStyleSheet("color: palette(mid);")
@@ -837,6 +864,15 @@ class NetworkSettingsTab(QWidget):
         self._persist_network(relay_enabled=bool(checked))
         if self.on_relay_changed:
             self.on_relay_changed(bool(checked))
+
+    def _on_switch_relay(self) -> None:
+        self.lbl_relay_nid.setText(T("relay_switched_notice"))
+        self.switch_relay_requested.emit()
+
+    def _on_upload_limit_changed(self, value: float) -> None:
+        lim = round(max(0.0, float(value or 0.0)), 2)
+        self.account.upload_limit_mbps = lim
+        self._persist_network(upload_limit_mbps=lim)
 
     def _on_server_apply(self) -> bool:
         """Apply the typed address.  Returns False when it is not valid.
@@ -1134,6 +1170,11 @@ class NetworkSettingsTab(QWidget):
         self.relay_enabled.setChecked(enabled)
         self.relay_enabled.blockSignals(False)
 
+        relay_nid_str = str(relay.get("relay_nid") or "")
+        if relay_nid_str:
+            self.lbl_relay_nid.setText(relay_nid_str[:16])
+        else:
+            self.lbl_relay_nid.setText(T("relay_none"))
         if role == ROLE_DIRECT:
             confirmed = bool(relay.get("confirmed"))
             key = "conn_role_direct_confirmed" if confirmed else "conn_role_direct"
@@ -1219,6 +1260,9 @@ class NetworkSettingsTab(QWidget):
         self.nat_caption.setText(T("conn_nat_state"))
         self.relay_box.setTitle(T("conn_relay_group"))
         self.relay_enabled.setText(T("conn_relay_serve"))
+        self.lbl_relay_status_title.setText(T("relay_status_label"))
+        self.btn_switch_relay.setText(T("relay_switch_btn"))
+        self.lbl_upload_limit.setText(T("upload_limit_label"))
         self.role_help.setText(T("conn_role_help"))
         for index, key in enumerate(("conn_dht_mainline", "conn_dht_custom")):
             text = T(key)

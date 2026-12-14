@@ -256,3 +256,23 @@ def make_blocked_notice(
             "ts": time.time(),
         },
     }
+
+
+def make_edit_msg(
+    msg_id: str,
+    text: str,
+    sender_profile: Dict[str, Any],
+    transport: str = "enet",
+) -> Dict[str, Any]:
+    """Edit the text of a previously sent T2T message inside the E2EE envelope."""
+    return {
+        "action": "edit_msg",
+        "protocol": "/finet/t2t/1.0.0",
+        "payload": {
+            "msg_id": str(msg_id or "")[:80],
+            "text": str(text or ""),
+            "sender": sender_profile,
+            "transport": transport,
+            "ts": time.time(),
+        },
+    }

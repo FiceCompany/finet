@@ -135,6 +135,7 @@ from finet.ui.clipboard_history import ClipboardHistoryDialog, ClipboardHistoryM
 from finet.ui.games import FavoriteGamesEditor
 from finet.ui.lock_screen import LockDialog
 from finet.ui.unsaved import UnsavedBar, confirm_unsaved
+from finet.ui.vu_meter import MicLevelMeter
 from finet.ui.whats_new import WhatsNewDialog
 from finet.ui.widgets import AvatarWidget, BannerWidget, ProfileHeader, display_color
 from finet.ui.widgets.audio import play_audio_file
@@ -175,15 +176,21 @@ class SettingsTab(QWidget):
             return scroll, form
 
         self._tab_general_scroll, self._layout_general = _make_subtab()
+        self._tab_t2t_scroll, self._layout_t2t = _make_subtab()
         self._tab_notify_scroll, self._layout_notify = _make_subtab()
-        self._tab_chats_scroll, self._layout_chats = _make_subtab()
+        self._tab_voice_scroll, self._layout_voice = _make_subtab()
+        self._tab_automation_scroll, self._layout_automation = _make_subtab()
         self._tab_privacy_scroll, self._layout_privacy = _make_subtab()
         self._tab_recovery_scroll, self._layout_recovery = _make_subtab()
+        self._tab_chats_scroll = self._tab_t2t_scroll
+        self._layout_chats = self._layout_t2t
         self._layout = self._layout_general
 
         self.settings_tabs.addTab(self._tab_general_scroll, T("settings_tab_general"))
+        self.settings_tabs.addTab(self._tab_t2t_scroll, T("settings_tab_t2t"))
         self.settings_tabs.addTab(self._tab_notify_scroll, T("settings_tab_notify_keys"))
-        self.settings_tabs.addTab(self._tab_chats_scroll, T("settings_tab_chats_emoji"))
+        self.settings_tabs.addTab(self._tab_voice_scroll, T("settings_tab_voice_boards"))
+        self.settings_tabs.addTab(self._tab_automation_scroll, T("settings_tab_automation"))
         self.settings_tabs.addTab(self._tab_privacy_scroll, T("settings_tab_privacy_devices"))
         self.settings_tabs.addTab(self._tab_recovery_scroll, T("settings_tab_recovery"))
 
@@ -220,6 +227,13 @@ class SettingsTab(QWidget):
         self.chk_compacted_mode.setChecked(bool(getattr(account, "compacted_mode", False)))
         self.chk_scroll_down_btn = QCheckBox(T("show_scroll_down_toggle"))
         self.chk_scroll_down_btn.setChecked(bool(getattr(account, "show_scroll_down_btn", True)))
+        self.chk_t2t_formatting = QCheckBox(T("t2t_formatting_enable"))
+        self.chk_t2t_formatting.setChecked(bool(getattr(account, "t2t_formatting_enabled", True)))
+        self.chk_ghost_mode = QCheckBox(T("ghost_mode_toggle"))
+        self.chk_ghost_mode.setChecked(bool(getattr(account, "ghost_mode", False)))
+        self.lbl_ghost_hint = QLabel(T("ghost_mode_hint"))
+        self.lbl_ghost_hint.setWordWrap(True)
+        self.lbl_ghost_hint.setStyleSheet("color: palette(mid);")
         self.voice_note_key = QLineEdit(str(getattr(account, "voice_note_key", "V") or "V"))
         self.voice_note_key.setMaxLength(12)
         self.chk_lock_hotkey = QCheckBox(T("lock_hotkey_enable"))
@@ -277,6 +291,7 @@ class SettingsTab(QWidget):
         self._build_gif_group(account)
         self._build_emoji_group(account)
         self._build_devices_group(account)
+        self._build_automation_group(account)
         self._build_blocked_group()
         self._build_recovery_group()
         self.account_devices = AccountDevicesBox(account, password, network=network)
@@ -289,35 +304,43 @@ class SettingsTab(QWidget):
         self._add_row("lang", self.lang, form=self._layout_general)
         self._add_row("interface_font", self.interface_font, form=self._layout_general)
         self._add_row("app_icon", icon_row, form=self._layout_general)
+        self._add_row("downloads_dir", downloads_row, form=self._layout_general)
         self._layout_general.addRow(self.connections_tab)
         self._layout_general.addRow(self.chk_minimize_to_tray)
         self._layout_general.addRow(self.chk_show_media_history)
-        self._layout_general.addRow(self.chk_t2t_status_tabs)
         self._layout_general.addRow(self.chk_compacted_mode)
-        self._layout_general.addRow(self.chk_scroll_down_btn)
         self._layout_general.addRow(info_row)
 
-        # Sub-tab 1: Notifications & Keys
+        # Sub-tab 1: t2t Settings
+        self._layout_t2t.addRow(self.chk_t2t_status_tabs)
+        self._layout_t2t.addRow(self.chk_scroll_down_btn)
+        self._layout_t2t.addRow(self.chk_t2t_formatting)
+        self._add_row("voice_note_key_label", self.voice_note_key, form=self._layout_t2t)
+        self._layout_t2t.addRow(self.emoji_box)
+
+        # Sub-tab 2: Notifications & Keys
         self._layout_notify.addRow(self.notify_box)
         self._add_row("notify_sound", notify_row, form=self._layout_notify)
         self._add_row("call_sound", call_row, form=self._layout_notify)
-        self._add_row("voice_note_key_label", self.voice_note_key, form=self._layout_notify)
         self._layout_notify.addRow(self.chk_lock_hotkey)
         self._add_row("lock_hotkey_label", self.lock_hotkey_edit, form=self._layout_notify)
         self._layout_notify.addRow(self.chk_clip_hotkey)
         self._add_row("clip_hotkey_label", self.clip_hotkey_edit, form=self._layout_notify)
 
-        # Sub-tab 2: Chats & Emoji
-        self._add_row("downloads_dir", downloads_row, form=self._layout_chats)
-        self._layout_chats.addRow(self.gif_box)
-        self._layout_chats.addRow(self.emoji_box)
+        # Sub-tab 3: Voice, Boards, Panels
+        self._layout_voice.addRow(self.devices_box)
+        self._layout_voice.addRow(self.gif_box)
 
-        # Sub-tab 3: Privacy & Devices
-        self._layout_privacy.addRow(self.devices_box)
+        # Sub-tab 4: Automation
+        self._layout_automation.addRow(self.automation_box)
+
+        # Sub-tab 5: Privacy & Devices
+        self._layout_privacy.addRow(self.chk_ghost_mode)
+        self._layout_privacy.addRow(self.lbl_ghost_hint)
         self._layout_privacy.addRow(self.account_devices)
         self._layout_privacy.addRow(self.blocked_group)
 
-        # Sub-tab 4: Recovery (.fibackup)
+        # Sub-tab 6: Recovery (.fibackup)
         self._layout_recovery.addRow(self.backup_group)
 
         outer.addWidget(self.unsaved)
@@ -327,6 +350,7 @@ class SettingsTab(QWidget):
             self.theme, self.lang, self.interface_font, self.app_icon,
             self.chk_minimize_to_tray, self.chk_show_media_history,
             self.chk_t2t_status_tabs, self.chk_compacted_mode, self.chk_scroll_down_btn,
+            self.chk_t2t_formatting, self.chk_ghost_mode,
             self.voice_note_key, self.chk_lock_hotkey, self.lock_hotkey_edit,
             self.chk_clip_hotkey, self.clip_hotkey_edit,
             self.notify, self.call_sound,
@@ -426,6 +450,9 @@ class SettingsTab(QWidget):
         self._box_row(form, "device_output", self.device_output)
         self._box_row(form, "device_camera", self.device_camera)
 
+        self.mic_level_meter = MicLevelMeter(box)
+        form.addRow("", self.mic_level_meter)
+
         hint = QLabel(T("devices_group_hint"))
         hint.setWordWrap(True)
         hint.setStyleSheet("color: palette(mid);")
@@ -435,6 +462,73 @@ class SettingsTab(QWidget):
         self.devices_box = box
         self._devices_probe = DeviceProbe(box)
         self._devices_probe.cameras_ready.connect(self._on_cameras_ready)
+
+    def _build_automation_group(self, account) -> None:
+        self._snippets = dict(getattr(account, "t2t_snippets", None) or {})
+        box = QGroupBox(T("automation_title"))
+        lay = QVBoxLayout(box)
+        self.lbl_automation_hint = QLabel(T("automation_hint"))
+        self.lbl_automation_hint.setWordWrap(True)
+        self.lbl_automation_hint.setStyleSheet("color: palette(mid);")
+        lay.addWidget(self.lbl_automation_hint)
+
+        self.list_snippets = QListWidget()
+        self.list_snippets.setMaximumHeight(160)
+        lay.addWidget(self.list_snippets)
+
+        row = QHBoxLayout()
+        self.edit_snippet_cmd = QLineEdit()
+        self.edit_snippet_cmd.setPlaceholderText(T("automation_cmd_ph"))
+        self.edit_snippet_cmd.setMaxLength(32)
+        self.edit_snippet_val = QLineEdit()
+        self.edit_snippet_val.setPlaceholderText(T("automation_val_ph"))
+        self.edit_snippet_val.setMaxLength(300)
+        self.btn_snippet_add = QPushButton(T("automation_add"))
+        self.btn_snippet_add.clicked.connect(self._add_snippet)
+        self.btn_snippet_remove = QPushButton(T("automation_remove"))
+        self.btn_snippet_remove.clicked.connect(self._remove_snippet)
+        row.addWidget(self.edit_snippet_cmd, 1)
+        row.addWidget(self.edit_snippet_val, 2)
+        row.addWidget(self.btn_snippet_add)
+        row.addWidget(self.btn_snippet_remove)
+        lay.addLayout(row)
+        self.automation_box = box
+        self._refresh_snippets_list()
+
+    def _refresh_snippets_list(self) -> None:
+        self.list_snippets.clear()
+        for cmd in sorted(self._snippets):
+            val = self._snippets[cmd]
+            self.list_snippets.addItem(f"{cmd}  ->  {val}")
+
+    def _add_snippet(self) -> None:
+        cmd = str(self.edit_snippet_cmd.text() or "").strip()
+        val = str(self.edit_snippet_val.text() or "").strip()
+        if not cmd or not val:
+            return
+        if not cmd.startswith("/"):
+            cmd = "/" + cmd
+        self._snippets[cmd] = val
+        self.edit_snippet_cmd.clear()
+        self.edit_snippet_val.clear()
+        self._refresh_snippets_list()
+        try:
+            self.unsaved.mark_dirty()
+        except Exception:
+            pass
+
+    def _remove_snippet(self) -> None:
+        item = self.list_snippets.currentItem()
+        if item is None:
+            return
+        cmd = str(item.text() or "").split("->", 1)[0].strip()
+        if cmd in self._snippets:
+            self._snippets.pop(cmd, None)
+            self._refresh_snippets_list()
+            try:
+                self.unsaved.mark_dirty()
+            except Exception:
+                pass
 
     def _box_row(self, form: QFormLayout, key: str, field) -> None:
         """A labelled row inside a group box, retranslated like every other one."""
@@ -913,13 +1007,29 @@ class SettingsTab(QWidget):
         self.chk_t2t_status_tabs.setText(T("t2t_status_tabs_toggle"))
         self.chk_compacted_mode.setText(T("compacted_mode_toggle"))
         self.chk_scroll_down_btn.setText(T("show_scroll_down_toggle"))
+        self.chk_t2t_formatting.setText(T("t2t_formatting_enable"))
+        self.chk_ghost_mode.setText(T("ghost_mode_toggle"))
+        self.lbl_ghost_hint.setText(T("ghost_mode_hint"))
         self.chk_lock_hotkey.setText(T("lock_hotkey_enable"))
         self.chk_clip_hotkey.setText(T("clip_hotkey_enable"))
         self.settings_tabs.setTabText(0, T("settings_tab_general"))
-        self.settings_tabs.setTabText(1, T("settings_tab_notify_keys"))
-        self.settings_tabs.setTabText(2, T("settings_tab_chats_emoji"))
-        self.settings_tabs.setTabText(3, T("settings_tab_privacy_devices"))
-        self.settings_tabs.setTabText(4, T("settings_tab_recovery"))
+        self.settings_tabs.setTabText(1, T("settings_tab_t2t"))
+        self.settings_tabs.setTabText(2, T("settings_tab_notify_keys"))
+        self.settings_tabs.setTabText(3, T("settings_tab_voice_boards"))
+        self.settings_tabs.setTabText(4, T("settings_tab_automation"))
+        self.settings_tabs.setTabText(5, T("settings_tab_privacy_devices"))
+        self.settings_tabs.setTabText(6, T("settings_tab_recovery"))
+        self.automation_box.setTitle(T("automation_title"))
+        self.lbl_automation_hint.setText(T("automation_hint"))
+        self.edit_snippet_cmd.setPlaceholderText(T("automation_cmd_ph"))
+        self.edit_snippet_val.setPlaceholderText(T("automation_val_ph"))
+        self.btn_snippet_add.setText(T("automation_add"))
+        self.btn_snippet_remove.setText(T("automation_remove"))
+        if hasattr(self, "mic_level_meter"):
+            self.mic_level_meter.lbl_title.setText(T("mic_level_label"))
+            self.mic_level_meter.btn_test.setText(
+                T("mic_test_stop") if self.mic_level_meter.btn_test.isChecked() else T("mic_test_start")
+            )
         self.blocked_group.setTitle(T("blocked_list_label"))
         self.btn_unblock_contact.setText(T("t2t_unblock_user"))
         self.refresh_blocked_list()
@@ -1134,6 +1244,9 @@ class SettingsTab(QWidget):
                 t2t_status_tabs=self.chk_t2t_status_tabs.isChecked(),
                 compacted_mode=self.chk_compacted_mode.isChecked(),
                 show_scroll_down_btn=self.chk_scroll_down_btn.isChecked(),
+                t2t_formatting_enabled=self.chk_t2t_formatting.isChecked(),
+                ghost_mode=self.chk_ghost_mode.isChecked(),
+                t2t_snippets=dict(self._snippets),
                 voice_note_key=(self.voice_note_key.text().strip() or "V").upper(),
                 lock_hotkey_enabled=self.chk_lock_hotkey.isChecked(),
                 lock_hotkey=(self.lock_hotkey_edit.text().strip() or "Ctrl+L"),
@@ -1802,6 +1915,9 @@ class MainHub(QWidget):
         )
         self.network.network_status.connect(self.network_tab.apply_status)
         self.network.network_status.connect(self._on_network_status)
+        self.network_tab.switch_relay_requested.connect(
+            lambda: self.network.submit({"op": "switch_relay"})
+        )
         self.network.device_revoked_self.connect(self._on_self_device_revoked)
         self.network.device_sync.connect(self.t2t_view.on_device_sync)
         self.network.peer_lost.connect(self._on_peer_lost)

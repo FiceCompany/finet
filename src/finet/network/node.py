@@ -1375,6 +1375,9 @@ class FinetNode:
             await asyncio.sleep(0.05)
         return False
 
+    def _is_ghost_mode(self) -> bool:
+        return bool(getattr(self.account, "ghost_mode", False))
+
     def _adopt_relay(self, conn: PeerConnection, relay_nid: str, relay_peer: str) -> None:
         self._relay_conn = conn
         self.relay_nid = relay_nid
@@ -1382,6 +1385,70 @@ class FinetNode:
         self._relay_failures = 0
         logger.info("Using %s as our relay", relay_nid[:12])
         self.announce_relay_presence()
+        try:
+            loop = asyncio.get_running_loop()
+            task = loop.create_task(
+                conn.send({"action": "relay", "protocol": PROTOCOL_RELAY, "payload": {"sub": "fetch_offline"}})
+            )
+            self._tasks.append(task)
+        except RuntimeError:
+            pass
+
+    async def switch_relay(self) -> bool:
+        """Disconnect from the current relay, place it on cooldown, and pick another."""
+        old_conn = self._relay_conn
+        old_nid = str(self.relay_nid or "")
+        if old_nid:
+            self._relay_attempts[old_nid] = time.time()
+        self._relay_conn = None
+        self.relay_nid = ""
+        self.relay_peer_id = ""
+        if old_conn is not None:
+            try:
+                await old_conn.send(
+                    {
+                        "action": "relay",
+                        "protocol": PROTOCOL_RELAY,
+                        "payload": {"sub": "unregister", "nid": self.account.nid},
+                    }
+                )
+            except Exception:
+                pass
+            try:
+                old_conn.close()
+            except Exception:
+                pass
+        return await self.ensure_relay()
+
+    async def store_offline_message(self, to_nid: str, packet: Dict[str, Any]) -> bool:
+        """Persist a sealed E2EE T2T message on the active relay and up to 2 peers."""
+        nid = str(to_nid or "").strip()
+        if not nid or not RelayService._is_offline_storable(packet):
+            return False
+        payload = {"sub": "store_offline", "to": nid, "packet": packet}
+        msg = {"action": "relay", "protocol": PROTOCOL_RELAY, "payload": payload}
+        stored = False
+        sent_to: Set[Any] = set()
+        if self._relay_conn is not None and self._relay_conn.alive:
+            if await self._relay_conn.send(msg):
+                stored = True
+                sent_to.add(self._relay_conn)
+        replicas = 0
+        candidates = list(self._relay_candidate_conns()) + [
+            p for p in list(self.peers.values()) if getattr(p, "alive", False)
+        ]
+        for conn in candidates:
+            if conn in sent_to or not getattr(conn, "alive", False):
+                continue
+            if (getattr(conn, "profile", None) or {}).get("nid") == nid:
+                continue
+            if await conn.send(msg):
+                sent_to.add(conn)
+                stored = True
+                replicas += 1
+                if replicas >= 2:
+                    break
+        return stored
 
     async def deliver_direct(self, nid: str, packet: Dict[str, Any]) -> bool:
         """Deliver without falling back to a relay.
@@ -2493,18 +2560,19 @@ class FinetNode:
                     if mapping:
                         self.stun_mapping = mapping
                 public_ip = str(self.stun_mapping.get("address") or current.get("public_ip") or "")
-                self.dht.put_nid(
-                    self.account.nid,
-                    {
-                        "peer_id": self.peer_id,
-                        "addrs": self._advertised_addresses(public_ip),
-                        "public_ip": public_ip,
-                        "stun": self.stun_mapping,
-                        "udp_addrs": self._advertised_udp_addresses(),
-                        "profile": self.profile(),
-                        "last_seen": time.time(),
-                    },
-                )
+                if not self._is_ghost_mode():
+                    self.dht.put_nid(
+                        self.account.nid,
+                        {
+                            "peer_id": self.peer_id,
+                            "addrs": self._advertised_addresses(public_ip),
+                            "public_ip": public_ip,
+                            "stun": self.stun_mapping,
+                            "udp_addrs": self._advertised_udp_addresses(),
+                            "profile": self.profile(),
+                            "last_seen": time.time(),
+                        },
+                    )
                 try:
                     self._announce_all_networks()
                 except Exception:
@@ -2547,10 +2615,11 @@ class FinetNode:
                     },
                 }
                 await self.broadcast(pkt)
-                env = self._presence_heartbeat_env()
-                packet = {"action": "gossip", "protocol": "finet/gossip", "payload": env}
-                await self.broadcast(packet)
-                await self._broadcast_udp_known(packet)
+                if not self._is_ghost_mode():
+                    env = self._presence_heartbeat_env()
+                    packet = {"action": "gossip", "protocol": "finet/gossip", "payload": env}
+                    await self.broadcast(packet)
+                    await self._broadcast_udp_known(packet)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -2738,6 +2807,18 @@ class FinetNode:
                           "linklocal": profile.get("linklocal", ""),
                           "name": profile.get("name", conn.peer_id), "host": address[0],
                           "port": conn.listen_port, "mode": "enet", "profile": profile})
+        try:
+            loop = asyncio.get_running_loop()
+            self._tasks.append(
+                loop.create_task(
+                    conn.send({"action": "relay", "protocol": PROTOCOL_RELAY, "payload": {"sub": "fetch_offline"}})
+                )
+            )
+            peer_nid = str((conn.profile or {}).get("nid") or "")
+            if peer_nid:
+                self._tasks.append(loop.create_task(self.relay_service.flush_offline(peer_nid, conn)))
+        except RuntimeError:
+            pass
         return conn
 
     def _connection_from_hello(self, hello, reader, writer, outbound=False):
@@ -3738,10 +3819,11 @@ class FinetNode:
 
         async def _send_greet() -> None:
             await self._send_udp_addr(addr, hello_pkt)
-            await self._send_udp_addr(
-                addr,
-                {"action": "gossip", "protocol": "finet/gossip", "payload": presence_env},
-            )
+            if not self._is_ghost_mode():
+                await self._send_udp_addr(
+                    addr,
+                    {"action": "gossip", "protocol": "finet/gossip", "payload": presence_env},
+                )
 
         try:
             asyncio.create_task(_send_greet())
@@ -4114,7 +4196,7 @@ class FinetNode:
                 await self.relay_service.handle(conn, payload)
             return
 
-        if sub in ("forward", "unregister"):
+        if sub in ("forward", "unregister", "store_offline", "fetch_offline"):
             if sub == "forward":
                 inner = payload.get("packet")
                 if isinstance(inner, dict) and inner.get("protocol") == PROTOCOL_T2T and inner.get("action") == "file_chunk":
@@ -4618,7 +4700,7 @@ class FinetNode:
                     await conn.send(self._seal_server_packet(server_id, wpkt))
             return
 
-        if action in ("msg", "file", "admin", "board_op", "voice", "signal", "file_chunk", "channel", "field_sync_req") and server_id in self.hosted_servers:
+        if action in ("msg", "file", "admin", "board_op", "voice", "signal", "file_chunk", "channel", "field_sync_req", "poll_create", "poll_vote") and server_id in self.hosted_servers:
             if conn.peer_id not in self.server_members.get(server_id, set()):
                 logger.warning("Rejected %s from non-member on server %s", action, server_id)
                 return True
@@ -4830,6 +4912,12 @@ class FinetNode:
                 await self._broadcast_member_snapshot(server_id)
             if action == "board_op":
                 if not self._apply_hosted_board_packet(conn, server_id, payload):
+                    return True
+            if action == "poll_create":
+                is_mod = profile.get("snpid") in (cfg.get("moderators") or {})
+                creator_nid = str(((srv.get("field") or {}).get("creator") or {}).get("nid") or "")
+                is_creator = bool(srv.get("field")) and bool(creator_nid) and creator_nid == str(profile.get("nid") or "")
+                if cfg.get("polls_admin_only", False) and not is_mod and not is_creator:
                     return True
             await self.relay_server(server_id, pkt, exclude={conn.peer_id})
             if action == "msg" and str(payload.get("kind") or "") == "system":
@@ -5531,7 +5619,7 @@ class FinetNode:
         for bkey in (
             "files_enabled", "photos_enabled", "videos_enabled", "gifs_enabled",
             "voice_enabled", "screen_share_enabled", "boards_enabled",
-            "boards_admin_only", "actions_enabled", "actions_admin_only",
+            "boards_admin_only", "polls_admin_only", "actions_enabled", "actions_admin_only",
         ):
             if bkey in updates:
                 cfg[bkey] = bool(updates[bkey])
@@ -5814,7 +5902,11 @@ class FinetNode:
         # Last resort: neither of us may be dialable — a hard-NAT user on a 4G
         # link cannot accept an inbound connection at all, so without this the
         # message is simply lost.
-        return await self.send_via_relay(nid, packet)
+        if await self.send_via_relay(nid, packet):
+            return True
+        if RelayService._is_offline_storable(packet):
+            return await self.store_offline_message(nid, packet)
+        return False
 
     async def send_to_linklocal(self, linklocal: str, packet: Dict[str, Any]) -> bool:
         if self._lan:
@@ -5938,6 +6030,9 @@ class FinetNode:
 
     async def publish_bayevery(self, text: str, attachment: Optional[Dict] = None) -> Dict[str, Any]:
         from finet.core.config import BAYEVERY_MAX_ATTACHMENT_BYTES, BAYEVERY_MAX_CHARS
+
+        if self._is_ghost_mode():
+            raise RuntimeError("Ghost mode is active")
 
         if not isinstance(text, str) or len(text) > BAYEVERY_MAX_CHARS:
             raise ValueError("BayEvery message exceeds character limit")
@@ -6581,7 +6676,7 @@ class FinetNode:
         BayEvery presence and fresh member snapshots for hosted rooms, so the
         edit lands everywhere in one round trip.
         """
-        if not self._running:
+        if not self._running or self._is_ghost_mode():
             return
         hello = self._hello()
         try:
@@ -7056,6 +7151,10 @@ class FinetNode:
         first = True
         while self._running:
             try:
+                if self._is_ghost_mode():
+                    first = False
+                    await asyncio.sleep(30)
+                    continue
                 payload = dict(presence_env.get("payload") or {})
                 payload.update(self._bayevery_presence_payload(include_media=first))
                 if not first:

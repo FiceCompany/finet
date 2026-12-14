@@ -450,6 +450,7 @@ def default_server_config(field: bool = False) -> Dict[str, Any]:
         "chat_mode": "all",
         "boards_enabled": True,
         "boards_admin_only": False,
+        "polls_admin_only": False,
         "moderators": {},
         "banlist_nid": [],
         "banlist_snpid": [],

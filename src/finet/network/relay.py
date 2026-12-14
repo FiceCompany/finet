@@ -34,6 +34,8 @@ Wire format, all under ``action="relay"`` / ``protocol="finet/relay"``:
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 import time
 from typing import Any, Callable, Dict, List, Optional
@@ -185,6 +187,10 @@ class RelayService:
                  sender to be dialable.
     """
 
+    OFFLINE_TTL = 72.0 * 3600.0
+    OFFLINE_MAX_PER_RECIPIENT = 50
+    OFFLINE_MAX_PACKET_BYTES = 32 * 1024
+
     def __init__(self, node: Any):
         self._node = node
         self.clients: Dict[str, Any] = {}
@@ -194,6 +200,7 @@ class RelayService:
         self.delivered = 0
         self.refused = 0
         self.failed = 0
+        self._mailbox: Dict[str, List[Dict[str, Any]]] = {}
 
     # ── accounting ───────────────────────────────────────────────────────────
     @property
@@ -216,7 +223,104 @@ class RelayService:
             "delivered": self.delivered,
             "refused": self.refused,
             "failed": self.failed,
+            "mailbox_recipients": len(self._mailbox),
         }
+
+    @classmethod
+    def _is_offline_storable(cls, packet: Any) -> bool:
+        if not isinstance(packet, dict):
+            return False
+        if packet.get("protocol") != "/finet/t2t/1.0.0" or packet.get("action") != "msg":
+            return False
+        payload = packet.get("payload")
+        if not isinstance(payload, dict) or not isinstance(payload.get("e2ee"), dict):
+            return False
+        try:
+            raw = json.dumps(packet, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        except (TypeError, ValueError):
+            return False
+        return len(raw) <= cls.OFFLINE_MAX_PACKET_BYTES
+
+    def _prune_mailbox(self, to_nid: str, now: Optional[float] = None) -> List[Dict[str, Any]]:
+        ts = time.time() if now is None else now
+        bucket = self._mailbox.get(to_nid)
+        if not bucket:
+            self._mailbox.pop(to_nid, None)
+            return []
+        fresh = [item for item in bucket if ts - float(item.get("stored_at", 0.0)) <= self.OFFLINE_TTL]
+        if fresh:
+            self._mailbox[to_nid] = fresh
+        else:
+            self._mailbox.pop(to_nid, None)
+        return fresh
+
+    def store_offline(self, to_nid: str, packet: Dict[str, Any]) -> bool:
+        """Hold one sealed E2EE T2T message for an offline peer (max 50/peer, 72h TTL)."""
+        nid = str(to_nid or "").strip()
+        if not nid or not self._is_offline_storable(packet):
+            return False
+        now = time.time()
+        bucket = self._prune_mailbox(nid, now=now)
+        src_payload = dict(packet.get("payload") or {})
+        src_payload["offline_stored"] = True
+        pkt_copy = dict(packet)
+        pkt_copy["payload"] = src_payload
+        sender_nid = str((src_payload.get("sender") or {}).get("nid") or "")
+        msg_id = str(src_payload.get("id") or "")
+        if not msg_id:
+            msg_id = hashlib.sha256(
+                json.dumps(src_payload.get("e2ee") or {}, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            ).hexdigest()[:24]
+        dedup = f"{sender_nid}:{msg_id}"
+        if any(item.get("dedup") == dedup for item in bucket):
+            return True
+        while len(bucket) >= self.OFFLINE_MAX_PER_RECIPIENT:
+            bucket.pop(0)
+        bucket.append({"stored_at": now, "dedup": dedup, "packet": pkt_copy})
+        self._mailbox[nid] = bucket
+        return True
+
+    async def flush_offline(self, to_nid: str, conn: Any) -> int:
+        """Deliver any cached offline packets for ``to_nid`` over ``conn``."""
+        nid = str(to_nid or "").strip()
+        if not nid or conn is None or not getattr(conn, "alive", False):
+            return 0
+        bucket = self._prune_mailbox(nid)
+        if not bucket:
+            return 0
+        self._mailbox.pop(nid, None)
+        delivered = 0
+        remaining: List[Dict[str, Any]] = []
+        relay_nid = str(getattr(getattr(self._node, "account", None), "nid", "") or "")
+        for idx, item in enumerate(bucket):
+            pkt = item.get("packet")
+            if not isinstance(pkt, dict):
+                continue
+            payload = pkt.get("payload") or {}
+            sender = payload.get("sender") or {}
+            envelope = {
+                "action": "relay",
+                "protocol": PROTOCOL_RELAY,
+                "payload": {
+                    "sub": "deliver",
+                    "from": str(sender.get("nid") or ""),
+                    "from_peer": "",
+                    "from_profile": dict(sender) if isinstance(sender, dict) else {},
+                    "relay_nid": relay_nid,
+                    "hops": 0,
+                    "packet": pkt,
+                },
+            }
+            if getattr(conn, "alive", False) and await conn.send(envelope):
+                delivered += 1
+            else:
+                remaining = bucket[idx:]
+                break
+        if remaining:
+            self._mailbox[nid] = remaining + self._mailbox.get(nid, [])
+        if delivered:
+            logger.info("Delivered %d offline T2T message(s) to %s", delivered, nid[:12])
+        return delivered
 
     def forget(self, conn: Any) -> None:
         """Drop every mapping that pointed at a connection that has gone away."""
@@ -250,6 +354,17 @@ class RelayService:
             if nid and self.clients.get(nid) is conn:
                 self.clients.pop(nid, None)
                 await self._send_roster()
+            return True
+        if sub == "store_offline":
+            to_nid = str(payload.get("to") or "").strip()
+            pkt = payload.get("packet")
+            if to_nid and isinstance(pkt, dict):
+                self.store_offline(to_nid, pkt)
+            return True
+        if sub == "fetch_offline":
+            proven = _conn_nid(conn)
+            if proven:
+                await self.flush_offline(proven, conn)
             return True
         return False
 
@@ -341,6 +456,7 @@ class RelayService:
         )
         logger.info("Relaying for %s (%d clients)", nid[:12], len(self.clients))
         await self._send_roster()
+        await self.flush_offline(nid, conn)
 
     async def _forward(self, conn: Any, payload: Dict[str, Any]) -> None:
         to_nid = str(payload.get("to") or "")
@@ -396,6 +512,8 @@ class RelayService:
         ):
             self.delivered += 1
         else:
+            if self._is_offline_storable(inner):
+                self.store_offline(to_nid, inner)
             self.failed += 1
 
     async def deliver(

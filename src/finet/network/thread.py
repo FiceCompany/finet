@@ -64,6 +64,7 @@ class NetworkThread(QThread):
     t2t_pin_changed = pyqtSignal(str, object)
     t2t_reaction_changed = pyqtSignal(str, str)
     t2t_msg_deleted = pyqtSignal(str, str)
+    t2t_msg_edited = pyqtSignal(str, str, str)
     t2t_chat_cleared = pyqtSignal(str)
     device_revoked_self = pyqtSignal(str)
     device_sync = pyqtSignal(dict)
@@ -1113,6 +1114,16 @@ class NetworkThread(QThread):
                 await self.db.outbox_remove(mid)
                 if cid:
                     self.t2t_msg_deleted.emit(cid, mid)
+        elif op == "edit_t2t_msg":
+            mid = str(cmd.get("msg_id") or "")
+            cid = str(cmd.get("contact_id") or "")
+            new_text = str(cmd.get("text") or "")
+            if mid and new_text:
+                await self.db.update_message_body(mid, new_text, edited=True)
+                if cid:
+                    self.t2t_msg_edited.emit(cid, mid, new_text)
+        elif op == "switch_relay":
+            self._spawn(self.node.switch_relay, key=("relay",))
         elif op == "clear_t2t_chat":
             cid = str(cmd.get("contact_id") or "")
             if cid:
@@ -1164,10 +1175,14 @@ class NetworkThread(QThread):
                         "got": offset, "total": total or offset,
                         "state": "done" if total and offset >= total else "sending",
                     })
-                    if chunks_sent > 16:
+                    limit_mbps = float(getattr(self.account, "upload_limit_mbps", 0.0) or 0.0)
+                    limit_interval = (len(chunk) / (limit_mbps * 1024 * 1024)) if limit_mbps > 0 else 0.0
+                    base_interval = 0.025 if chunks_sent > 16 else 0.0
+                    min_interval = max(base_interval, limit_interval)
+                    if min_interval > 0.0:
                         elapsed = time.monotonic() - t0
-                        if elapsed < 0.025:
-                            await asyncio.sleep(0.025 - elapsed)
+                        if elapsed < min_interval:
+                            await asyncio.sleep(min_interval - elapsed)
                 if not sent_any:
                     packet = cmd["packet_factory"](0, b"")
                     if cmd.get("mode") == "locals":

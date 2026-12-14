@@ -42,6 +42,7 @@ AttachmentStore = Dict[str, dict]
 
 FILE_HREF = "finet-file:"
 VIDEO_HREF = "finet-video:"
+IMG_HREF = "finet-img:"
 
 _SAFE_ID_CHARS = frozenset("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_")
 
@@ -278,10 +279,11 @@ def render_attachment_html(att: dict, store: AttachmentStore) -> str:
     if kind in ("photo", "gif"):
         media = cache_media(att)
         noun = T(_KIND_KEYS[kind])
-        width = 360 if kind == "gif" else 400
+        width = 240 if kind == "gif" else 260
         if media:
             return (
-                f'<img src="{_local_url(media)}" alt="{name}" width="{width}"><br>'
+                f'<a href="{IMG_HREF}{aid}">'
+                f'<img src="{_local_url(media)}" alt="{name}" width="{width}"></a><br>'
                 f'<i>{noun}: <a href="{file_href}">{name}</a> ({size} {T("unit_bytes")})</i>'
             )
         return f'<i>{noun}: <a href="{file_href}">{name}</a> ({size} {T("unit_bytes")})</i>'
@@ -296,7 +298,7 @@ def attachment_by_id(store: AttachmentStore, aid: str) -> Optional[dict]:
 
 def attachment_from_url(store: AttachmentStore, url_str: str) -> Tuple[bytes, str]:
     """Resolve a QTextBrowser anchor URL to attachment bytes and filename."""
-    for prefix in (FILE_HREF, VIDEO_HREF):
+    for prefix in (FILE_HREF, VIDEO_HREF, IMG_HREF):
         if url_str.startswith(prefix):
             aid = url_str[len(prefix) :]
             att = store.get(aid)

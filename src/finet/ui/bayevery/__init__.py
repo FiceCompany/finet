@@ -25,7 +25,14 @@ from PyQt6.QtWidgets import (
 )
 
 from finet.core.config import BAYEVERY_MAX_ATTACHMENT_BYTES, BAYEVERY_MAX_CHARS
-from finet.ui.attachments import attachment_from_url, render_attachment_html
+from finet.ui.attachments import (
+    IMG_HREF,
+    VIDEO_HREF,
+    attachment_by_id,
+    attachment_from_url,
+    decode_attachment,
+    render_attachment_html,
+)
 from finet.ui import emoji_pack, icons as finet_icons
 from finet.ui.attach_preview import (
     AttachPreviewBar,
@@ -35,9 +42,11 @@ from finet.ui.attach_preview import (
 )
 from finet.ui.chat_helpers import (
     ScrollDownButton,
+    attach_format_context_menu,
     date_key_for_ts,
     date_separator_html,
     extract_drop_code,
+    format_chat_markup,
     format_date_separator,
     linkify_html,
 )
@@ -45,6 +54,8 @@ from finet.ui.chat_menu import block_text_at, selected_text
 from finet.ui.clipboard_history import record_clipboard_text
 from finet.ui.composer import Composer
 from finet.ui.i18n import T
+from finet.ui.lightbox import ImageLightboxDialog
+from finet.ui.media import MULTIMEDIA_AVAILABLE, VideoPlayerDialog
 from finet.ui.network_scope import network_badge
 from finet.ui.widgets import (
     PROFILE_HREF_PREFIX,
@@ -52,6 +63,15 @@ from finet.ui.widgets import (
     nick_html,
     system_html,
 )
+
+
+class BayInput(QLineEdit):
+    """BayEvery message line with Formatting context menu support."""
+
+    def contextMenuEvent(self, event) -> None:  # noqa: N802 - Qt naming
+        menu = self.createStandardContextMenu()
+        attach_format_context_menu(self, menu)
+        menu.exec(event.globalPos())
 
 
 class BayEveryView(QWidget):
@@ -63,6 +83,8 @@ class BayEveryView(QWidget):
         self.svc = bay_service
         self._pending_attach = None
         self._attachments = {}
+        self._revealed_spoilers: set[str] = set()
+        self._feed_entries: list[dict] = []
         self.on_forward_to_t2t = None
         self._last_date_key = ""
         self.setAcceptDrops(True)
@@ -77,7 +99,7 @@ class BayEveryView(QWidget):
         self.chat.customContextMenuRequested.connect(self._chat_menu)
         self.scroll_down_btn = ScrollDownButton(self.chat, getattr(account, "theme", ""))
         self.scroll_down_btn.set_feature_enabled(bool(getattr(account, "show_scroll_down_btn", True)))
-        self.input = QLineEdit()
+        self.input = BayInput()
         self.input.setMaxLength(BAYEVERY_MAX_CHARS)
         self.input.returnPressed.connect(self._send)
         self.input.installEventFilter(self)
@@ -249,6 +271,9 @@ class BayEveryView(QWidget):
         self.chat.append(render_attachment_html(att, self._attachments))
 
     def _attach(self) -> None:
+        if bool(getattr(self.account, "ghost_mode", False)):
+            self.chat.append(system_html(T("ghost_send_blocked")))
+            return
         path, _ = QFileDialog.getOpenFileName(self, T("attach"))
         if not path:
             return
@@ -256,6 +281,11 @@ class BayEveryView(QWidget):
         try:
             if file_path.stat().st_size > BAYEVERY_MAX_ATTACHMENT_BYTES:
                 QMessageBox.warning(self, T("msg_err"), T("bay_attach_limit"))
+                return
+            if self.isVisible():
+                self._pending_attach = None
+                self._show_pending("")
+                self.attach_bar.add_paths([file_path])
                 return
             data = file_path.read_bytes()
         except OSError as exc:
@@ -270,6 +300,9 @@ class BayEveryView(QWidget):
         self._show_pending(file_path.name)
 
     def _attach_photo(self) -> None:
+        if bool(getattr(self.account, "ghost_mode", False)):
+            self.chat.append(system_html(T("ghost_send_blocked")))
+            return
         path, _ = QFileDialog.getOpenFileName(self, T("photo"), "", "Images (*.png *.jpg *.jpeg *.bmp *.gif)")
         if not path:
             return
@@ -277,6 +310,11 @@ class BayEveryView(QWidget):
         try:
             if file_path.stat().st_size > BAYEVERY_MAX_ATTACHMENT_BYTES:
                 QMessageBox.warning(self, T("msg_err"), T("bay_attach_limit"))
+                return
+            if self.isVisible():
+                self._pending_attach = None
+                self._show_pending("")
+                self.attach_bar.add_paths([file_path])
                 return
             data = file_path.read_bytes()
         except OSError as exc:
@@ -290,7 +328,44 @@ class BayEveryView(QWidget):
         }
         self._show_pending(file_path.name)
 
+    def _format_bay_text(self, text: str, msg_id: str) -> str:
+        return format_chat_markup(
+            linkify_html(emoji_pack.render_for(self.account, text)),
+            enabled=bool(getattr(self.account, "t2t_formatting_enabled", True)),
+            revealed_spoilers=self._revealed_spoilers,
+            msg_id=msg_id,
+        )
+
+    def _render_feed_entry(self, entry: dict) -> None:
+        self._maybe_append_date_separator(entry.get("ts"))
+        rendered = self._format_bay_text(str(entry.get("text") or ""), str(entry.get("msg_id") or ""))
+        self.chat.append(
+            nick_html(
+                entry.get("name", "?"),
+                entry.get("color", "#fff"),
+                entry.get("n_font", "Verdana"),
+                entry.get("snpid", ""),
+                nid=str(entry.get("nid") or ""),
+            )
+            + f": {rendered}"
+        )
+        if entry.get("attachment"):
+            self._render_attachment(entry["attachment"])
+
+    def _rerender_feed(self) -> None:
+        sb = self.chat.verticalScrollBar()
+        pos_val = sb.value()
+        self.chat.clear()
+        self._last_date_key = ""
+        self.chat.append(system_html(T("welcome")))
+        for entry in self._feed_entries:
+            self._render_feed_entry(entry)
+        sb.setValue(pos_val)
+
     def _send(self) -> None:
+        if bool(getattr(self.account, "ghost_mode", False)):
+            self.chat.append(system_html(T("ghost_send_blocked")))
+            return
         if not self._pending_attach and self.attach_bar.has_items():
             paths = self.attach_bar.take_all()
             if paths and not self._stage_file_path(paths[0]):
@@ -315,14 +390,20 @@ class BayEveryView(QWidget):
         self.input.clear()
         self._pending_attach = None
         self._show_pending("")
-        self._maybe_append_date_separator()
-        rendered = linkify_html(emoji_pack.render_for(self.account, text))
-        self.chat.append(
-            nick_html(self.account.name, self.account.color, self.account.n_font, self.account.snpid)
-            + f": {rendered}"
-        )
-        if pending_attach:
-            self._render_attachment(pending_attach)
+        entry = {
+            "msg_id": f"bay-{int(time.time() * 1000)}",
+            "name": self.account.name,
+            "color": self.account.color,
+            "n_font": self.account.n_font,
+            "snpid": self.account.snpid,
+            "nid": self.account.nid,
+            "text": text,
+            "attachment": pending_attach,
+            "ts": time.time(),
+        }
+        self._feed_entries.append(entry)
+        self._feed_entries = self._feed_entries[-300:]
+        self._render_feed_entry(entry)
 
     def _show_pending(self, name: str) -> None:
         """Show (or clear) the file waiting to go out with the next message."""
@@ -340,25 +421,20 @@ class BayEveryView(QWidget):
             p = info["payload"]
             if p.get("sender_nid") == self.account.nid:
                 return
-            name = p.get("display", "?")
-            color = p.get("color", "#fff")
-            font = p.get("n_font", "Verdana")
-            text = str(p.get("text") or "")
-            self._maybe_append_date_separator(p.get("ts"))
-            rendered = linkify_html(emoji_pack.render_for(self.account, text))
-            self.chat.append(
-                nick_html(
-                    name,
-                    color,
-                    font,
-                    p.get("sender_snpid", ""),
-                    nid=str(p.get("sender_nid") or ""),
-                )
-                + f": {rendered}"
-            )
-            att = p.get("attachment")
-            if att:
-                self._render_attachment(att)
+            entry = {
+                "msg_id": str(p.get("msg_id") or f"bay-{int(time.time() * 1000)}"),
+                "name": p.get("display", "?"),
+                "color": p.get("color", "#fff"),
+                "n_font": p.get("n_font", "Verdana"),
+                "snpid": p.get("sender_snpid", ""),
+                "nid": str(p.get("sender_nid") or ""),
+                "text": str(p.get("text") or ""),
+                "attachment": p.get("attachment"),
+                "ts": p.get("ts") or time.time(),
+            }
+            self._feed_entries.append(entry)
+            self._feed_entries = self._feed_entries[-300:]
+            self._render_feed_entry(entry)
 
     def _refresh_users(self) -> None:
         self.users.clear()
@@ -401,8 +477,31 @@ class BayEveryView(QWidget):
             self._open_profile(nid)
 
     def _handle_file_click(self, url) -> None:
-        """Handle profile, Drop codes, HTTP links, and file clicks in chat."""
+        """Handle profile, Drop codes, spoilers, lightbox, video, and file clicks in chat."""
         url_str = url.toString()
+        if url_str.startswith("finet-spoiler:"):
+            token = url_str[len("finet-spoiler:") :]
+            if token:
+                self._revealed_spoilers.add(token)
+                self._rerender_feed()
+            return
+        if url_str.startswith(IMG_HREF):
+            att = attachment_by_id(self._attachments, url_str[len(IMG_HREF) :])
+            if att:
+                local = str(att.get("local_path") or "")
+                source = Path(local) if local and Path(local).is_file() else decode_attachment(att)
+                if source:
+                    ImageLightboxDialog(source, name=str(att.get("name") or "image.png"), parent=self).exec()
+            return
+        if url_str.startswith(VIDEO_HREF):
+            att = attachment_by_id(self._attachments, url_str[len(VIDEO_HREF) :])
+            if att and MULTIMEDIA_AVAILABLE:
+                local = str(att.get("local_path") or "")
+                if local and Path(local).is_file():
+                    VideoPlayerDialog(name=str(att.get("name") or "video"), path=Path(local), parent=self).exec()
+                else:
+                    VideoPlayerDialog(decode_attachment(att), name=str(att.get("name") or "video"), parent=self).exec()
+            return
         drop_code = extract_drop_code(url_str)
         if drop_code is not None:
             self.drop_link_clicked.emit(drop_code)

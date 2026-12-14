@@ -286,7 +286,7 @@ def test_hub_tabs_shortcuts_and_mentions() -> None:
     acc = account_mod.register_account("hubbatch", "pw", "#22d3ee", "Verdana", "Consolas")
     hub = MainHub(acc, "pw")
     try:
-        check("SettingsTab has 5 organized sub-tabs", hub.settings.settings_tabs.count() == 5)
+        check("SettingsTab has 7 organized sub-tabs", hub.settings.settings_tabs.count() == 7)
         check(
             "SettingsTab preserves legacy attributes",
             all(hasattr(hub.settings, attr) for attr in ("theme", "lang", "btn_save", "chk_compacted_mode", "account_devices", "unsaved")),

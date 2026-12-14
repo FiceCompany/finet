@@ -47,6 +47,7 @@ ACTION_SPECS = {
     "emoji": ("smile", "emoji"),
     "voice": ("mic", "voice"),
     "call": ("phone", "call"),
+    "poll": ("poll", "poll_btn"),
 }
 
 ACTION_PX = 30

@@ -201,6 +201,14 @@ class Account:
     clipboard_hotkey: str = "Ctrl+Shift+V"
     blocked_nids: List[str] = field(default_factory=list)
     last_seen_whats_new: str = ""
+    ghost_mode: bool = False
+    t2t_folders: List[Dict[str, Any]] = field(default_factory=list)
+    archived_chats: List[str] = field(default_factory=list)
+    t2t_snippets: Dict[str, str] = field(default_factory=dict)
+    t2t_formatting_enabled: bool = True
+    upload_limit_mbps: float = 0.0
+    muted_contacts: Dict[str, float] = field(default_factory=dict)
+    contact_sounds: Dict[str, str] = field(default_factory=dict)
     network_setup_done: bool = False
     nat_enabled: bool = True
     relay_enabled: bool = True
@@ -285,6 +293,14 @@ class Account:
         filtered.setdefault("clipboard_hotkey", "Ctrl+Shift+V")
         filtered.setdefault("blocked_nids", [])
         filtered.setdefault("last_seen_whats_new", "")
+        filtered.setdefault("ghost_mode", False)
+        filtered.setdefault("t2t_folders", [])
+        filtered.setdefault("archived_chats", [])
+        filtered.setdefault("t2t_snippets", {})
+        filtered.setdefault("t2t_formatting_enabled", True)
+        filtered.setdefault("upload_limit_mbps", 0.0)
+        filtered.setdefault("muted_contacts", {})
+        filtered.setdefault("contact_sounds", {})
         return cls(**filtered)
 
 
@@ -780,6 +796,14 @@ def update_mutable_profile(
     clipboard_hotkey: Optional[str] = None,
     blocked_nids: Optional[List[str]] = None,
     last_seen_whats_new: Optional[str] = None,
+    ghost_mode: Optional[bool] = None,
+    t2t_folders: Optional[List[Dict[str, Any]]] = None,
+    archived_chats: Optional[List[str]] = None,
+    t2t_snippets: Optional[Dict[str, str]] = None,
+    t2t_formatting_enabled: Optional[bool] = None,
+    upload_limit_mbps: Optional[float] = None,
+    muted_contacts: Optional[Dict[str, float]] = None,
+    contact_sounds: Optional[Dict[str, str]] = None,
     network_setup_done: Optional[bool] = None,
     input_device: Any = _UNSET,
     output_device: Any = _UNSET,
@@ -918,6 +942,62 @@ def update_mutable_profile(
         account.blocked_nids = seen_blocked
     if last_seen_whats_new is not None:
         account.last_seen_whats_new = str(last_seen_whats_new or "").strip()[:32]
+    if ghost_mode is not None:
+        account.ghost_mode = bool(ghost_mode)
+    if t2t_folders is not None:
+        cleaned_folders: List[Dict[str, Any]] = []
+        for entry in (t2t_folders or [])[:32]:
+            if not isinstance(entry, dict):
+                continue
+            fname = str(entry.get("name") or "").strip()[:32]
+            if not fname:
+                continue
+            cids = [str(c).strip() for c in (entry.get("contacts") or []) if str(c).strip()]
+            cleaned_folders.append({"name": fname, "contacts": cids})
+        account.t2t_folders = cleaned_folders
+    if archived_chats is not None:
+        seen_arch: list[str] = []
+        for raw_cid in archived_chats:
+            tok = str(raw_cid or "").strip()
+            if tok and tok not in seen_arch:
+                seen_arch.append(tok)
+        account.archived_chats = seen_arch
+    if t2t_snippets is not None and isinstance(t2t_snippets, dict):
+        clean_snip: Dict[str, str] = {}
+        for k, v in list(t2t_snippets.items())[:100]:
+            cmd = str(k or "").strip()[:32]
+            if cmd and not cmd.startswith("/"):
+                cmd = "/" + cmd
+            val = str(v or "")[:1000]
+            if cmd:
+                clean_snip[cmd] = val
+        account.t2t_snippets = clean_snip
+    if t2t_formatting_enabled is not None:
+        account.t2t_formatting_enabled = bool(t2t_formatting_enabled)
+    if upload_limit_mbps is not None:
+        try:
+            account.upload_limit_mbps = max(0.0, min(1000.0, float(upload_limit_mbps or 0.0)))
+        except (TypeError, ValueError):
+            account.upload_limit_mbps = 0.0
+    if muted_contacts is not None and isinstance(muted_contacts, dict):
+        clean_mutes: Dict[str, float] = {}
+        for cid, exp in list(muted_contacts.items())[:500]:
+            k = str(cid or "").strip()
+            if not k:
+                continue
+            try:
+                clean_mutes[k] = float(exp or 0.0)
+            except (TypeError, ValueError):
+                continue
+        account.muted_contacts = clean_mutes
+    if contact_sounds is not None and isinstance(contact_sounds, dict):
+        clean_snds: Dict[str, str] = {}
+        for cid, snd in list(contact_sounds.items())[:500]:
+            k = str(cid or "").strip()
+            s = clean_sound_name(str(snd or ""))
+            if k and s:
+                clean_snds[k] = s
+        account.contact_sounds = clean_snds
     if network_setup_done is not None:
         account.network_setup_done = bool(network_setup_done)
     if input_device is not _UNSET:
@@ -969,6 +1049,23 @@ def notification_allowed(account: Any, source: str = "t2t") -> bool:
     if not attr:
         return True
     return bool(getattr(account, attr, True))
+
+
+def is_contact_muted(account: Any, contact_id: str, now: Optional[float] = None) -> bool:
+    """Whether notifications are muted for ``contact_id`` (0.0 = muted forever, >0 = unix deadline)."""
+    if account is None or not contact_id:
+        return False
+    mutes = getattr(account, "muted_contacts", None) or {}
+    if contact_id not in mutes:
+        return False
+    try:
+        until = float(mutes.get(contact_id) or 0.0)
+    except (TypeError, ValueError):
+        return False
+    if until <= 0.0:
+        return True
+    cur = time.time() if now is None else float(now)
+    return cur < until
 
 
 def account_downloads_dir(account: Optional[Account]) -> Path:

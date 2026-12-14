@@ -39,9 +39,11 @@ from PyQt6.QtWidgets import (
 from finet.core.account import (
     EMPTY_CLEARS_PROFILE_FIELDS,
     account_downloads_dir,
+    is_contact_muted,
     notification_allowed,
     save_account,
 )
+from finet.core.e2ee import public_key_b64
 from finet.core.audio import DEFAULT_CALL_SOUND, DEFAULT_NOTIFY_SOUND
 from finet.core.config import DATA_DIR, SOUNDS_DIR, TEMP_DIR
 from finet.core.games import clean_games
@@ -52,9 +54,11 @@ from finet.ui import dsstyle, emoji_pack, icons as finet_icons, motion
 from finet.ui.attach_preview import AttachPreviewBar, has_droppable_content
 from finet.ui.chat_helpers import (
     ScrollDownButton,
+    attach_format_context_menu,
     date_key_for_ts,
     date_separator_html,
     extract_drop_code,
+    format_chat_markup,
     format_date_separator,
     linkify_html,
 )
@@ -62,6 +66,7 @@ from finet.ui.chat_menu import block_text_at, show_copy_menu
 from finet.ui.clipboard_history import record_clipboard_text
 from finet.ui.composer import Composer
 from finet.ui.i18n import T
+from finet.ui.lightbox import ImageLightboxDialog
 from finet.ui.media import (
     AUDIO_SUFFIXES,
     AudioMiniPlayer,
@@ -73,8 +78,11 @@ from finet.ui.media import (
     format_time,
     is_audio_name,
     is_video_name,
+    poster_display_width,
     probe_audio_duration,
+    video_poster,
 )
+from finet.ui.safety_dialog import SafetyNumberDialog
 from finet.ui.widgets.audio import RingbackTone, play_audio_file, stop_all_audio, stop_channel
 from finet.ui.widgets import (
     PROFILE_HREF_PREFIX,
@@ -180,13 +188,13 @@ class ChatInput(QLineEdit):
         super().keyPressEvent(event)
 
     def contextMenuEvent(self, event) -> None:  # noqa: N802 - Qt naming
+        menu = self.createStandardContextMenu()
         mime = QApplication.clipboard().mimeData()
         if mime is not None and mime.hasImage() and not mime.hasText():
-            menu = QMenu(self)
+            menu.addSeparator()
             menu.addAction(T("t2t_paste_photo"), lambda: self.paste_mime(mime))
-            menu.exec(event.globalPos())
-            return
-        super().contextMenuEvent(event)
+        attach_format_context_menu(self, menu)
+        menu.exec(event.globalPos())
 
 
 class CallDialog(QDialog):
@@ -688,6 +696,7 @@ class T2TView(QWidget):
         self._applied_emoji_pack = str(getattr(account, "emoji_pack", "") or "")
         self._rendered_ids: dict[str, set[str]] = {}
         self._seen_incoming: dict[str, set[str]] = {}
+        self._revealed_spoilers: set[str] = set()
         self._pending_receipts: dict[str, dict[str, tuple[str, str]]] = {}
         self._outbox_rows: list[dict] | None = None
         self._outbox_dialog: OutboxDialog | None = None
@@ -748,10 +757,47 @@ class T2TView(QWidget):
         self.status_tabs.setVisible(bool(getattr(account, "t2t_status_tabs", True)))
         self.status_tabs.currentChanged.connect(lambda _i: self._apply_contact_filter())
 
+        folder_row = QHBoxLayout()
+        folder_row.setSpacing(4)
+        self.folder_tabs = QTabBar()
+        self.folder_tabs.setExpanding(False)
+        self.folder_tabs.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.folder_tabs.customContextMenuRequested.connect(self._folder_tab_menu)
+        self.folder_tabs.currentChanged.connect(lambda _i: self._apply_contact_filter())
+        self.btn_add_folder = QPushButton(T("folder_add_btn"))
+        self.btn_add_folder.setIcon(
+            finet_icons.theme_icon("folder", getattr(account, "theme", ""), size=14)
+        )
+        self.btn_add_folder.setFixedHeight(26)
+        self.btn_add_folder.clicked.connect(self._create_folder)
+        folder_row.addWidget(self.folder_tabs, 1)
+        folder_row.addWidget(self.btn_add_folder)
+
+        self.btn_archive_toggle = QPushButton(T("archive_header").format(n=0))
+        self.btn_archive_toggle.setIcon(
+            finet_icons.theme_icon("archive", getattr(account, "theme", ""), size=14)
+        )
+        self.btn_archive_toggle.setCheckable(True)
+        self.btn_archive_toggle.toggled.connect(self._toggle_archive_drawer)
+        self.btn_archive_toggle.setVisible(False)
+        self.list_archived = QListWidget()
+        dsstyle.apply_ds_list(self.list_archived)
+        self.list_archived.setMaximumHeight(160)
+        self.list_archived.setVisible(False)
+        self.list_archived.itemClicked.connect(lambda it: self._select_contact(it, "enet"))
+        self.list_archived.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.list_archived.customContextMenuRequested.connect(
+            lambda pos, w=self.list_archived: self._contact_menu(w, pos)
+        )
+
         left_l.addLayout(search_row)
         left_l.addWidget(self.btn_saved_messages)
         left_l.addWidget(self.status_tabs)
+        left_l.addLayout(folder_row)
         left_l.addWidget(self.list_enet)
+        left_l.addWidget(self.btn_archive_toggle)
+        left_l.addWidget(self.list_archived)
+        self._rebuild_folder_tabs()
 
         right = QWidget()
         right_l = QVBoxLayout(right)
@@ -1005,6 +1051,7 @@ class T2TView(QWidget):
             self.network.t2t_file_progress.connect(self._on_t2t_file_progress)
             self.network.t2t_pin_changed.connect(self._on_t2t_pin_loaded)
             self.network.t2t_reaction_changed.connect(self.on_reaction_changed)
+            self.network.t2t_msg_edited.connect(self._on_t2t_msg_edited)
         except Exception:
             pass
         self._jump_target: tuple[str, str] = ("", "")
@@ -1040,6 +1087,11 @@ class T2TView(QWidget):
         self.btn_clear_saved.setText(T("t2t_saved_clear"))
         self.btn_cancel_upload.setText(T("t2t_cancel_upload"))
         self.btn_find.setIcon(finet_icons.theme_icon("search", getattr(self.account, "theme", ""), size=16))
+        self.btn_add_folder.setText(T("folder_add_btn"))
+        self.btn_add_folder.setIcon(finet_icons.theme_icon("folder", getattr(self.account, "theme", ""), size=14))
+        self.btn_archive_toggle.setIcon(finet_icons.theme_icon("archive", getattr(self.account, "theme", ""), size=14))
+        self._rebuild_folder_tabs()
+        self._refresh_archive_section()
         self.btn_unpin_banner.setIcon(finet_icons.theme_icon("cancel", getattr(self.account, "theme", ""), size=14))
         self.btn_reply_clear.setIcon(finet_icons.theme_icon("cancel", getattr(self.account, "theme", ""), size=14))
         self.scroll_down_btn.set_theme(getattr(self.account, "theme", ""))
@@ -1576,10 +1628,17 @@ class T2TView(QWidget):
             merged["peer_id"] = peer_id
         profile = merged
         self._contacts[mode][cid] = profile
-        lw = self.list_enet
+        archived_set = set(str(x) for x in (getattr(self.account, "archived_chats", None) or []))
+        target_lw = self.list_archived if cid in archived_set else self.list_enet
+        other_lw = self.list_enet if target_lw is self.list_archived else self.list_archived
+        for i in range(other_lw.count()):
+            old_it = other_lw.item(i)
+            if old_it and (old_it.data(Qt.ItemDataRole.UserRole) or {}).get("id") == cid:
+                other_lw.takeItem(i)
+                break
         existing_item = None
-        for i in range(lw.count()):
-            item = lw.item(i)
+        for i in range(target_lw.count()):
+            item = target_lw.item(i)
             if item and (item.data(Qt.ItemDataRole.UserRole) or {}).get("id") == cid:
                 existing_item = item
                 break
@@ -1591,8 +1650,12 @@ class T2TView(QWidget):
             item = QListWidgetItem(profile.get("name") or cid)
             item.setData(Qt.ItemDataRole.UserRole, profile)
             item.setIcon(self._contact_icon(profile))
-            lw.insertItem(0, item)
+            if target_lw is self.list_enet:
+                target_lw.insertItem(0, item)
+            else:
+                target_lw.addItem(item)
             self._apply_pin_markers()
+        self._refresh_archive_section()
         self._update_crypto_status()
         if target:
             self._flush_outbox(mode, target)
@@ -1722,8 +1785,7 @@ class T2TView(QWidget):
 
     def _apply_pin_markers(self) -> None:
         """Show which contacts are pinned, without disturbing the selection."""
-        lw = self.list_enet
-        if True:
+        for lw in (self.list_enet, self.list_archived):
             for i in range(lw.count()):
                 item = lw.item(i)
                 if item is None:
@@ -1733,15 +1795,18 @@ class T2TView(QWidget):
                 base = str(data.get("name") or data.get("display_name") or cid)
                 pinned = cid in self._pins
                 unread = int(self._unread.get(cid) or 0)
+                muted = bool(is_contact_muted(self.account, cid))
                 item.setText(
                     ("\U0001F4CC " if pinned else "")
                     + base
+                    + (" [mute]" if muted else "")
                     + (f"  \u25cf{unread}" if unread > 0 else "")
                 )
                 font = item.font()
                 font.setBold(pinned)
                 item.setFont(font)
         self._apply_contact_filter()
+        self._refresh_archive_section()
 
     def _voice_key_name(self) -> str:
         return str(getattr(self.account, "voice_note_key", "V") or "V").strip().upper() or "V"
@@ -1757,6 +1822,7 @@ class T2TView(QWidget):
         self._draft_timer.start()
         if (
             self._draft_loading
+            or bool(getattr(self.account, "ghost_mode", False))
             or not str(text or "").strip()
             or not self.current_target
             or self.current_mode not in ("enet", "locals")
@@ -1969,21 +2035,132 @@ class T2TView(QWidget):
         if cid in self._detached_chats:
             self._detached_chats[cid].append_html(notice)
 
+    def _save_account_quietly(self) -> None:
+        if self._password:
+            try:
+                save_account(self.account, self._password)
+            except Exception:
+                logger.debug("save_account failed", exc_info=True)
+
+    def _rebuild_folder_tabs(self) -> None:
+        cur_data = (
+            str(self.folder_tabs.tabData(self.folder_tabs.currentIndex()) or "")
+            if self.folder_tabs.count() > 0
+            else ""
+        )
+        self.folder_tabs.blockSignals(True)
+        try:
+            while self.folder_tabs.count() > 0:
+                self.folder_tabs.removeTab(0)
+            self.folder_tabs.addTab(T("folder_all"))
+            self.folder_tabs.setTabData(0, "")
+            folders = dict(getattr(self.account, "t2t_folders", None) or {})
+            target_idx = 0
+            for fname in sorted(folders):
+                idx = self.folder_tabs.addTab(str(fname))
+                self.folder_tabs.setTabData(idx, str(fname))
+                if str(fname) == cur_data:
+                    target_idx = idx
+            self.folder_tabs.setCurrentIndex(target_idx)
+        finally:
+            self.folder_tabs.blockSignals(False)
+
+    def _create_folder(self) -> None:
+        name, ok = QInputDialog.getText(self, T("folder_add_title"), T("folder_add_prompt"))
+        clean = str(name or "").strip()[:32]
+        if not ok or not clean:
+            return
+        folders = dict(getattr(self.account, "t2t_folders", None) or {})
+        folders.setdefault(clean, [])
+        self.account.t2t_folders = folders
+        self._save_account_quietly()
+        self._rebuild_folder_tabs()
+        self._apply_contact_filter()
+
+    def _folder_tab_menu(self, pos) -> None:
+        idx = self.folder_tabs.tabAt(pos)
+        if idx <= 0:
+            return
+        fname = str(self.folder_tabs.tabData(idx) or "")
+        if not fname:
+            return
+        menu = QMenu(self)
+        menu.addAction(T("folder_delete_title"), lambda: self._delete_folder(fname))
+        menu.exec(self.folder_tabs.mapToGlobal(pos))
+
+    def _delete_folder(self, fname: str) -> None:
+        folders = dict(getattr(self.account, "t2t_folders", None) or {})
+        if fname in folders:
+            folders.pop(fname, None)
+            self.account.t2t_folders = folders
+            self._save_account_quietly()
+            self._rebuild_folder_tabs()
+            self._apply_contact_filter()
+
+    def _set_contact_folder(self, cid: str, folder_name: str) -> None:
+        folders = dict(getattr(self.account, "t2t_folders", None) or {})
+        cleaned: dict[str, list[str]] = {}
+        for k, members in folders.items():
+            cleaned[k] = [str(m) for m in (members or []) if str(m) != cid]
+        if folder_name:
+            cleaned.setdefault(folder_name, []).append(cid)
+        self.account.t2t_folders = cleaned
+        self._save_account_quietly()
+        self._apply_contact_filter()
+
+    def _refresh_archive_section(self) -> None:
+        cnt = self.list_archived.count()
+        self.btn_archive_toggle.setText(T("archive_header").format(n=cnt))
+        self.btn_archive_toggle.setVisible(cnt > 0)
+        if cnt == 0:
+            self.btn_archive_toggle.setChecked(False)
+            self.list_archived.setVisible(False)
+
+    def _toggle_archive_drawer(self, checked: bool) -> None:
+        self.list_archived.setVisible(bool(checked) and self.list_archived.count() > 0)
+
+    def _toggle_archive_contact(self, cid: str) -> None:
+        archived = [str(x) for x in (getattr(self.account, "archived_chats", None) or []) if str(x)]
+        if cid in archived:
+            archived = [x for x in archived if x != cid]
+        else:
+            archived.append(cid)
+        self.account.archived_chats = archived
+        self._save_account_quietly()
+        profile = self._contacts.get("enet", {}).get(cid)
+        if profile:
+            self._add_contact_ui("enet", profile, str(profile.get("peer_id") or ""), persist=False)
+        else:
+            self._refresh_archive_section()
+
     def _apply_contact_filter(self) -> None:
         show_tabs = bool(getattr(self.account, "t2t_status_tabs", True))
         mode = "all"
         if show_tabs and self.status_tabs.count() > 0:
             mode = str(self.status_tabs.tabData(self.status_tabs.currentIndex()) or "all")
+        active_folder = ""
+        if hasattr(self, "folder_tabs") and self.folder_tabs.count() > 0:
+            active_folder = str(self.folder_tabs.tabData(self.folder_tabs.currentIndex()) or "")
+        folder_members = None
+        if active_folder:
+            folder_members = set(
+                str(x)
+                for x in ((getattr(self.account, "t2t_folders", None) or {}).get(active_folder) or [])
+            )
         online_nids = self._refresh_online_cache() if mode != "all" else set()
         lw = self.list_enet
         for i in range(lw.count()):
             item = lw.item(i)
             if item is None:
                 continue
+            data = item.data(Qt.ItemDataRole.UserRole) or {}
+            cid = str(data.get("id") or "")
+            if folder_members is not None and cid not in folder_members:
+                item.setHidden(True)
+                continue
             if mode == "all":
                 item.setHidden(False)
                 continue
-            data = item.data(Qt.ItemDataRole.UserRole) or {}
             nid = str(data.get("nid") or "")
             is_on = bool(nid) and nid in online_nids
             item.setHidden((not is_on) if mode == "online" else is_on)
@@ -2169,20 +2346,43 @@ class T2TView(QWidget):
             self._draft_loading = False
 
     def _save_history(self) -> None:
-        """Write the current conversation out as HTML or plain text."""
+        """Write the current conversation out as styled HTML, Markdown, or plain text."""
         cid = self.current_contact_id
         if not cid:
             return
-        path, _ = QFileDialog.getSaveFileName(
-            self, T("t2t_save_history"), f"t2t-{cid}.html", "HTML (*.html);;Text (*.txt)"
+        path, selected_filter = QFileDialog.getSaveFileName(
+            self, T("t2t_save_history"), f"t2t-{cid}.html", T("export_filter")
         )
         if not path:
             return
         try:
-            if path.lower().endswith(".txt"):
+            low = path.lower()
+            title = self._contact_name(cid)
+            if low.endswith(".txt"):
                 Path(path).write_text(self.chat.toPlainText(), encoding="utf-8")
+            elif low.endswith(".md") or "Markdown" in str(selected_filter or ""):
+                lines = [f"# Fi.t2t — {title}", ""]
+                for raw_line in self.chat.toPlainText().splitlines():
+                    s = raw_line.strip()
+                    if not s:
+                        lines.append("")
+                    elif ":" in s and not s.startswith("["):
+                        who, rest = s.split(":", 1)
+                        lines.append(f"**{who}:** {rest.strip()}")
+                    else:
+                        lines.append(f"> {s}")
+                Path(path).write_text("\n".join(lines), encoding="utf-8")
             else:
-                Path(path).write_text(self.chat.toHtml(), encoding="utf-8")
+                body_html = self.chat.toHtml()
+                styled = (
+                    "<!doctype html><html><head><meta charset='utf-8'>"
+                    f"<title>Fi.t2t - {html.escape(title)}</title>"
+                    "<style>body{font-family:Segoe UI,Arial,sans-serif;max-width:860px;margin:24px auto;"
+                    "padding:18px;background:#111827;color:#f3f4f6;line-height:1.45;}"
+                    "a{color:#38bdf8;}</style></head><body>"
+                    f"<h2>{html.escape(title)}</h2>\n{body_html}\n</body></html>"
+                )
+                Path(path).write_text(styled, encoding="utf-8")
         except Exception as exc:  # noqa: BLE001 - reported, not raised
             QMessageBox.warning(self, T("msg_err"), str(exc))
 
@@ -2353,6 +2553,83 @@ class T2TView(QWidget):
         else:
             self.scroll_down_btn.bump_unread()
 
+    def _format_text(self, text: str, msg_id: str = "") -> str:
+        return format_chat_markup(
+            linkify_html(emoji_pack.render_for(self.account, text)),
+            enabled=bool(getattr(self.account, "t2t_formatting_enabled", True)),
+            revealed_spoilers=self._revealed_spoilers,
+            msg_id=msg_id,
+        )
+
+    def _expand_snippets(self, text: str) -> str:
+        snippets = dict(getattr(self.account, "t2t_snippets", None) or {})
+        if not snippets:
+            return text
+        vars_map = {
+            "{name}": str(getattr(self.account, "name", "") or ""),
+            "{nid}": str(getattr(self.account, "nid", "") or ""),
+            "{snpid}": str(getattr(self.account, "snpid", "") or ""),
+        }
+
+        def _render_tmpl(tmpl: str) -> str:
+            out = str(tmpl or "")
+            for k, v in vars_map.items():
+                out = out.replace(k, v)
+            return out
+
+        stripped = text.strip()
+        if stripped in snippets:
+            return _render_tmpl(snippets[stripped])
+        parts = text.split(" ")
+        replaced = [
+            _render_tmpl(snippets[tok]) if tok in snippets else tok for tok in parts
+        ]
+        return " ".join(replaced)
+
+    def _media_html(
+        self,
+        url: str,
+        raw_name: str,
+        fid: str = "",
+        *,
+        is_photo: bool = False,
+        is_video: bool = False,
+        is_audio: bool = False,
+        audio_title: str = "",
+        duration: float = 0.0,
+        is_voice: bool = False,
+        local: str = "",
+    ) -> tuple[str, str]:
+        name = html.escape(raw_name or T("attach_kind_file"))
+        if is_photo and url:
+            return (
+                f"<a href='finet-img:{url}'><img src='{url}' width='260'></a><br><i>{name}</i>",
+                "break",
+            )
+        if is_video and url:
+            poster = None
+            if local:
+                try:
+                    poster = video_poster(str(fid or url), b"", path=local)
+                except Exception:
+                    poster = None
+            if poster is not None:
+                p_url = html.escape(QUrl.fromLocalFile(str(poster)).toString(), quote=True)
+                pw = poster_display_width(poster)
+                return (
+                    f"<a href='{url}'><img src='{p_url}' width='{pw}'></a><br>"
+                    f"<a href='{url}'>{name}</a> <i>({html.escape(T('video_preview_badge'))})</i>",
+                    "break",
+                )
+            return f"<a href='{url}'>{name}</a>", "inline"
+        if is_audio and url:
+            lbl = html.escape(audio_title or raw_name)
+            dur_s = f" ({format_time(int(duration * 1000))})" if duration and duration > 0 else ""
+            return f"<a href='{url}'>{lbl}</a>{dur_s}", ("voice" if is_voice else "audio")
+        if url:
+            return f"<a href='{url}'>{name}</a>", "inline"
+        return name, "inline"
+
     def _append_msg(self, m: dict) -> None:
         mid = str(m.get("msg_id") or "")
         if mid and self.current_contact_id:
@@ -2388,11 +2665,16 @@ class T2TView(QWidget):
         self._maybe_append_date_separator(self.current_contact_id, m.get("ts"))
         who = html.escape(sender_name)
         reactions = self._reaction_html(meta)
+        edited_tag = (
+            f" <span style='color:#94a3b8;font-size:11px;'>{html.escape(T('msg_edited_tag'))}</span>"
+            if meta.get("edited")
+            else ""
+        )
         if kind == "text":
-            rendered = linkify_html(emoji_pack.render_for(self.account, body))
-            self.chat.append(f"{anchor}{quote}<b>{who}:</b> {rendered}{reactions}")
+            rendered = self._format_text(body, mid)
+            self.chat.append(f"{anchor}{quote}<b>{who}:</b> {rendered}{edited_tag}{reactions}")
         elif kind in ("photo", "video", "file", "audio"):
-            name = html.escape(str(meta.get("name") or T("attach_kind_file")))
+            raw_name = str(meta.get("name") or T("attach_kind_file"))
             local = str(meta.get("local_path") or "")
             url = QUrl.fromLocalFile(local).toString() if local else ""
             safe_url = html.escape(url, quote=True) if url else ""
@@ -2401,21 +2683,34 @@ class T2TView(QWidget):
                     self._sent_file_paths.add(Path(local).resolve())
                 except (OSError, ValueError):
                     pass
-            if kind == "photo" and safe_url:
-                self.chat.append(
-                    f"{anchor}{quote}<b>{who}:</b><br><img src='{safe_url}' width='400'>"
-                    f"<br><i>{name}</i>{reactions}"
+            if kind == "audio" and url:
+                self._audio_meta[url] = (
+                    str(meta.get("audio_title") or raw_name),
+                    float(meta.get("duration") or 0.0),
                 )
-            elif safe_url:
-                self.chat.append(
-                    f"{anchor}{quote}<b>{who}:</b> <a href='{safe_url}'>{name}</a>{reactions}"
-                )
+            inner_html, layout_mode = self._media_html(
+                safe_url,
+                raw_name,
+                mid,
+                is_photo=(kind == "photo"),
+                is_video=(kind == "video" or is_video_name(raw_name)),
+                is_audio=(kind == "audio"),
+                audio_title=str(meta.get("audio_title") or ""),
+                duration=float(meta.get("duration") or 0.0),
+                is_voice=bool(meta.get("is_voice")),
+                local=local,
+            )
+            if layout_mode == "break":
+                self.chat.append(f"{anchor}{quote}<b>{who}:</b><br>{inner_html}{reactions}")
+            elif layout_mode in ("voice", "audio"):
+                prefix = html.escape(T("t2t_voice_title") if layout_mode == "voice" else T("t2t_audio_label"))
+                self.chat.append(f"{anchor}{quote}<b>{prefix}:</b> {inner_html}{reactions}")
             else:
-                self.chat.append(f"{anchor}{quote}<b>{who}:</b> {name}{reactions}")
+                self.chat.append(f"{anchor}{quote}<b>{who}:</b> {inner_html}{reactions}")
         else:
             self.chat.append(
                 f"{anchor}{quote}<b>{who}:</b> [{html.escape(kind)}] "
-                f"{emoji_pack.render_for(self.account, body)}{reactions}"
+                f"{self._format_text(body, mid)}{reactions}"
             )
 
     def _reaction_html(self, meta: dict) -> str:
@@ -2521,6 +2816,11 @@ class T2TView(QWidget):
             )
             if line.get("direction") == "out" and line.get("kind") == "text":
                 menu.addAction(
+                    finet_icons.theme_icon("edit", theme, size=15),
+                    T("edit_msg_action"),
+                    lambda: self._edit_own_text_message(mid),
+                )
+                menu.addAction(
                     finet_icons.theme_icon("delete", theme, size=15),
                     T("t2t_delete_msg"),
                     lambda: self._delete_own_text_message(mid),
@@ -2533,6 +2833,51 @@ class T2TView(QWidget):
                 )
         if menu.actions():
             menu.exec(self.chat.mapToGlobal(pos))
+
+    def _reload_current_chat(self) -> None:
+        cid = self.current_contact_id
+        if not cid:
+            return
+        self._chat_cache.pop(cid, None)
+        self._rendered_ids.pop(cid, None)
+        self._last_date_by_chat.pop(cid, None)
+        if self.network._loop:
+            self._reaction_reload_scroll = self.chat.verticalScrollBar().value()
+            self._loading_all = True
+            self.network.submit({"op": "load_all_history", "chat_id": cid})
+
+    def _edit_own_text_message(self, mid: str) -> None:
+        cid = self.current_contact_id
+        line = self._lines.get(str(mid)) or {}
+        if not cid or not mid or line.get("direction") != "out" or line.get("kind") != "text":
+            return
+        if bool(getattr(self.account, "ghost_mode", False)):
+            self.chat.append(system_html(T("ghost_send_blocked")))
+            return
+        new_text, ok = QInputDialog.getMultiLineText(
+            self, T("edit_msg_title"), T("edit_msg_prompt"), str(line.get("text") or "")
+        )
+        cleaned = str(new_text or "").strip()
+        if not ok or not cleaned or cleaned == str(line.get("text") or "").strip():
+            return
+        line["text"] = cleaned
+        if self.current_mode in ("enet", "locals") and self.current_target:
+            try:
+                self.svc.send_edit_msg(self.current_mode, self.current_target, str(mid), cleaned)
+            except Exception:
+                logger.debug("send_edit_msg failed", exc_info=True)
+        if self.network._loop:
+            self.network.submit(
+                {"op": "edit_t2t_msg", "contact_id": cid, "msg_id": str(mid), "text": cleaned}
+            )
+        self._reload_current_chat()
+
+    def _on_t2t_msg_edited(self, cid: str, mid: str, new_text: str) -> None:
+        if mid in self._lines:
+            self._lines[mid]["text"] = str(new_text or "")
+        self._chat_cache.pop(str(cid), None)
+        if cid == self.current_contact_id:
+            self._reload_current_chat()
 
     def _delete_own_text_message(self, mid: str) -> None:
         cid = self.current_contact_id
@@ -2628,14 +2973,54 @@ class T2TView(QWidget):
         nid = str(data.get("nid") or "").strip()
         if not cid:
             return
-        mode = "enet" if lw is self.list_enet else "locals"
+        name = str(data.get("name") or cid)
+        mode = "enet"
         theme = getattr(self.account, "theme", "")
         menu = QMenu(self)
         menu.addAction(T("t2t_open_window"), lambda: self._open_detached_chat(cid, mode))
+        menu.addAction(T("mark_unread"), lambda: self._mark_contact_unread(cid))
+
+        archived_set = set(str(x) for x in (getattr(self.account, "archived_chats", None) or []))
+        is_archived = cid in archived_set
+        menu.addAction(
+            finet_icons.theme_icon("archive", theme, size=15),
+            T("archive_remove") if is_archived else T("archive_add"),
+            lambda: self._toggle_archive_contact(cid),
+        )
+
+        folders = dict(getattr(self.account, "t2t_folders", None) or {})
+        if folders:
+            f_menu = menu.addMenu(finet_icons.theme_icon("folder", theme, size=15), T("folder_assign_menu"))
+            f_menu.addAction(T("folder_none"), lambda: self._set_contact_folder(cid, ""))
+            f_menu.addSeparator()
+            for fname in sorted(folders):
+                f_menu.addAction(str(fname), lambda fn=str(fname): self._set_contact_folder(cid, fn))
+
+        if nid or data.get("linklocal"):
+            menu.addAction(
+                finet_icons.theme_icon("shield", theme, size=15),
+                T("safety_num_action"),
+                lambda: self._show_safety_number(
+                    cid, "locals" if data.get("linklocal") and not nid else "enet", nid or str(data.get("linklocal") or ""), name
+                ),
+            )
+
+        mute_menu = menu.addMenu(finet_icons.theme_icon("mute", theme, size=15), T("mute_contact_menu"))
+        mute_menu.addAction(T("mute_1h"), lambda: self._mute_contact(cid, time.time() + 3600))
+        mute_menu.addAction(T("mute_8h"), lambda: self._mute_contact(cid, time.time() + 8 * 3600))
+        mute_menu.addAction(T("mute_forever"), lambda: self._mute_contact(cid, -1))
+        mute_menu.addSeparator()
+        mute_menu.addAction(T("mute_off"), lambda: self._mute_contact(cid, None))
+
+        snd_menu = menu.addMenu(finet_icons.theme_icon("bell", theme, size=15), T("contact_sound_menu"))
+        snd_menu.addAction(T("contact_sound_pick"), lambda: self._pick_contact_sound(cid))
+        snd_menu.addAction(T("contact_sound_default"), lambda: self._set_contact_sound(cid, ""))
+
+        menu.addSeparator()
         menu.addAction(
             finet_icons.theme_icon("clear", theme, size=15),
             T("t2t_clear_chat"),
-            lambda: self._clear_chat_local(cid, str(data.get("name") or cid)),
+            lambda: self._clear_chat_local(cid, name),
         )
         if nid:
             blocked = set(str(x).strip() for x in (getattr(self.account, "blocked_nids", None) or []) if str(x).strip())
@@ -2643,7 +3028,7 @@ class T2TView(QWidget):
             menu.addAction(
                 finet_icons.theme_icon("block", theme, size=15),
                 T("t2t_unblock_user") if is_blocked else T("t2t_block_user"),
-                lambda: self._toggle_block_contact(cid, nid, str(data.get("name") or cid)),
+                lambda: self._toggle_block_contact(cid, nid, name),
             )
         menu.addSeparator()
         menu.addAction(
@@ -2652,6 +3037,64 @@ class T2TView(QWidget):
             lambda: self._delete_contact(lw, item, cid),
         )
         menu.exec(lw.mapToGlobal(pos))
+
+    def _mark_contact_unread(self, cid: str) -> None:
+        if not cid:
+            return
+        self._unread[cid] = max(1, int(self._unread.get(cid) or 0))
+        self._apply_pin_markers()
+        if self.network._loop:
+            self.network.submit({"op": "bump_unread", "chat_id": cid})
+
+    def _mute_contact(self, cid: str, until_ts: float | None) -> None:
+        muted = dict(getattr(self.account, "muted_contacts", None) or {})
+        if until_ts is None:
+            muted.pop(cid, None)
+        else:
+            muted[cid] = float(until_ts)
+        self.account.muted_contacts = muted
+        self._save_account_quietly()
+        self._apply_pin_markers()
+
+    def _set_contact_sound(self, cid: str, path: str) -> None:
+        sounds = dict(getattr(self.account, "contact_sounds", None) or {})
+        if path:
+            sounds[cid] = str(path)
+        else:
+            sounds.pop(cid, None)
+        self.account.contact_sounds = sounds
+        self._save_account_quietly()
+
+    def _pick_contact_sound(self, cid: str) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, T("contact_sound_menu"), "", T("contact_sound_filter")
+        )
+        if path:
+            self._set_contact_sound(cid, path)
+
+    def _show_safety_number(self, cid: str, mode: str, target: str, name: str) -> None:
+        peer_pub = self.svc._target_public_key(mode, target)
+        if not peer_pub:
+            QMessageBox.information(self, T("safety_num_title"), T("safety_num_no_key"))
+            return
+        own_pub = str(
+            getattr(self.account, "ecdh_public", "")
+            or self.account.public_profile().get("ecdh_pub")
+            or ""
+        )
+        if not own_pub and self.svc.private_material:
+            try:
+                own_pub = public_key_b64(self.svc.private_material)
+            except Exception:
+                own_pub = ""
+        digits, hex_fp = self.svc.safety_number(own_pub, peer_pub)
+        SafetyNumberDialog(
+            name,
+            digits,
+            hex_fp,
+            theme=getattr(self.account, "theme", ""),
+            parent=self,
+        ).exec()
 
     def _clear_chat_local(self, cid: str, name: str) -> None:
         ans = QMessageBox.question(
@@ -2815,6 +3258,9 @@ class T2TView(QWidget):
         """Send a file that is already on disk: picked, dropped, or pasted."""
         if not self.current_target:
             return
+        if bool(getattr(self.account, "ghost_mode", False)):
+            self.chat.append(system_html(T("ghost_send_blocked")))
+            return
         src = Path(str(path))
         if not src.is_file():
             QMessageBox.warning(self, T("msg_err"), T("t2t_not_a_file"))
@@ -2898,17 +3344,25 @@ class T2TView(QWidget):
         name = html.escape(src.name)
         anchor = f'<a name="{html.escape(str(file_id or ""), quote=True)}"></a>' if file_id else ""
         who = html.escape(str(self.account.name or T("label_you")))
-        if is_photo:
-            line = f"{anchor}<b>{who}:</b><br><img src='{url}' width='400'><br><i>{name}</i>"
-        elif is_video:
-            line = f"{anchor}<b>{who}:</b> <a href='{url}'>{name}</a>"
-        elif is_audio:
-            lbl = html.escape(audio_title or src.name)
-            dur_s = f" ({format_time(int(duration * 1000))})" if duration and duration > 0 else ""
-            prefix = T("t2t_voice_title") if is_voice else T("t2t_audio_label")
-            line = f"{anchor}<b>{prefix}:</b> <a href='{url}'>{lbl}</a>{dur_s}"
+        inner_html, layout_mode = self._media_html(
+            url,
+            src.name,
+            str(file_id or ""),
+            is_photo=bool(is_photo),
+            is_video=bool(is_video),
+            is_audio=bool(is_audio),
+            audio_title=audio_title,
+            duration=float(duration or 0.0),
+            is_voice=bool(is_voice),
+            local=str(src),
+        )
+        if layout_mode == "break":
+            line = f"{anchor}<b>{who}:</b><br>{inner_html}"
+        elif layout_mode in ("voice", "audio"):
+            prefix = html.escape(T("t2t_voice_title") if is_voice else T("t2t_audio_label"))
+            line = f"{anchor}<b>{prefix}:</b> {inner_html}"
         else:
-            line = f"{anchor}<b>{who}:</b> <a href='{url}'>{name}</a>"
+            line = f"{anchor}<b>{who}:</b> {inner_html}"
         cid = self.svc.contact_id(
             mode,
             target if mode != "locals" else "",
@@ -3146,13 +3600,17 @@ class T2TView(QWidget):
         self.chat.append(system_html(T("t2t_scheduled_notice", time=hhmm)))
 
     def _send(self, silent: bool = False) -> None:
+        if bool(getattr(self.account, "ghost_mode", False)):
+            self.chat.append(system_html(T("ghost_send_blocked")))
+            return
         silent = bool(silent)
         staged = self.attach_bar.take_all() if hasattr(self, "attach_bar") and self.attach_bar.has_items() else []
         for p in staged:
             self._attach_path(str(p))
-        text = str(self.input.text() or "").strip()
-        if not text or not self.current_target:
+        raw_text = str(self.input.text() or "").strip()
+        if not raw_text or not self.current_target:
             return
+        text = self._expand_snippets(raw_text)
         mode, target, cid = self.current_mode, self.current_target, self.current_contact_id
         if mode == "saved":
             msg_id = str(uuid.uuid4())
@@ -3160,7 +3618,7 @@ class T2TView(QWidget):
             self.input.clear()
             self._mark_rendered(cid, msg_id)
             self._note_line(msg_id, str(self.account.name or T("label_you")), text, direction="out", kind="text")
-            rendered = linkify_html(emoji_pack.render_for(self.account, text))
+            rendered = self._format_text(text, msg_id)
             out_html = (
                 f'<a name="{html.escape(msg_id, quote=True)}"></a>'
                 + quote_html(reply)
@@ -3225,7 +3683,7 @@ class T2TView(QWidget):
             self._mark_rendered(cid, msg_id)
             self._note_line(msg_id, str(self.account.name or T("label_you")), text, direction="out", kind="text")
             silent_hint = f" <span style='color:#94a3b8'>{html.escape(T('t2t_silent_tag'))}</span>" if silent else ""
-            rendered = linkify_html(emoji_pack.render_for(self.account, text))
+            rendered = self._format_text(text, str(msg_id))
             self._append_chat_line(
                 cid,
                 f'<a name="{html.escape(str(msg_id), quote=True)}"></a>'
@@ -3262,7 +3720,7 @@ class T2TView(QWidget):
             kind="text",
         )
         silent_hint = f" <span style='color:#94a3b8'>{html.escape(T('t2t_silent_tag'))}</span>" if silent else ""
-        rendered = linkify_html(emoji_pack.render_for(self.account, text))
+        rendered = self._format_text(text, str(payload.get("id") or ""))
         out_html = (
             f'<a name="{html.escape(str(payload.get("id") or ""), quote=True)}"></a>'
             + quote_html(reply)
@@ -3452,6 +3910,9 @@ class T2TView(QWidget):
     def _send_file(self, is_photo: bool) -> None:
         if not self.current_target:
             return
+        if bool(getattr(self.account, "ghost_mode", False)):
+            self.chat.append(system_html(T("ghost_send_blocked")))
+            return
         if is_photo:
             filt = "Images (*.png *.jpg *.jpeg *.gif *.bmp *.webp);;All files (*)"
             path, _ = QFileDialog.getOpenFileName(self, T("photo"), "", filt)
@@ -3459,15 +3920,24 @@ class T2TView(QWidget):
             path, _ = QFileDialog.getOpenFileName(self, T("attach"))
         if not path:
             return
-        self._attach_path(path, is_photo=is_photo, is_video=False)
+        if self.isVisible():
+            self.stage_attachments([path])
+        else:
+            self._attach_path(path, is_photo=is_photo, is_video=False)
 
     def _send_video(self) -> None:
         if not self.current_target:
             return
+        if bool(getattr(self.account, "ghost_mode", False)):
+            self.chat.append(system_html(T("ghost_send_blocked")))
+            return
         path, _ = QFileDialog.getOpenFileName(self, T("video"), "", VIDEO_DIALOG_FILTER)
         if not path:
             return
-        self._attach_path(path, is_photo=False, is_video=True)
+        if self.isVisible():
+            self.stage_attachments([path])
+        else:
+            self._attach_path(path, is_photo=False, is_video=True)
 
     def _resolve_mode_and_target(self, sender: dict, transport: str = "") -> tuple[str, str]:
         sender_nid = sender.get("nid", "")
@@ -3604,10 +4074,10 @@ class T2TView(QWidget):
                     seen.add(msg_id)
                 silent = bool(handled.get("silent") or payload.get("silent"))
                 if not silent:
-                    self._play_notify()
+                    self._play_notify(cid)
                 reply = self.svc.clean_reply(payload.get("reply_to"))
                 silent_hint = f" <span style='color:#94a3b8'>{html.escape(T('t2t_silent_tag'))}</span>" if silent else ""
-                rendered_in = linkify_html(emoji_pack.render_for(self.account, text))
+                rendered_in = self._format_text(text, msg_id)
                 line = (
                     f'<a name="{html.escape(msg_id, quote=True)}"></a>'
                     + quote_html(reply)
@@ -3705,6 +4175,22 @@ class T2TView(QWidget):
                     self._reaction_reload_scroll = self.chat.verticalScrollBar().value()
                     self._loading_all = True
                     self.network.submit({"op": "load_all_history", "chat_id": cid})
+        elif kind == "edit_msg":
+            sender = handled.get("sender") or {}
+            mid = str(handled.get("msg_id") or "")
+            new_text = str(handled.get("text") or "")
+            mode, _target = self._resolve_mode_and_target(sender, handled.get("transport", ""))
+            cid = self.svc.contact_id(mode, sender.get("nid", ""), sender.get("linklocal", ""))
+            if cid and mid and new_text:
+                if mid in self._lines:
+                    self._lines[mid]["text"] = new_text
+                self._chat_cache.pop(cid, None)
+                if self.network._loop:
+                    self.network.submit(
+                        {"op": "edit_t2t_msg", "contact_id": cid, "msg_id": mid, "text": new_text}
+                    )
+                if cid == self.current_contact_id:
+                    self._reload_current_chat()
         elif kind == "file_cancel":
             sender = handled.get("sender") or {}
             mode, _target = self._resolve_mode_and_target(sender, handled.get("transport", ""))
@@ -3787,19 +4273,27 @@ class T2TView(QWidget):
                     duration = probe_audio_duration(path)
                 self._audio_meta[raw_url] = (audio_title or raw_name, duration)
             sender_name = html.escape(str(sender.get("name") or T("member_unknown")))
-            if is_photo and url:
-                line = f"{anchor}<b>{sender_name}:</b><br><img src='{url}' width='400'><br><i>{name}</i>"
-            elif is_video and url:
-                line = f"{anchor}<b>{sender_name}:</b> <a href='{url}'>{name}</a>"
-            elif is_audio and url:
-                lbl = html.escape(audio_title or raw_name)
-                dur_s = f" ({format_time(int(duration * 1000))})" if duration and duration > 0 else ""
-                prefix = T("t2t_voice_title") if is_voice else T("t2t_audio_label")
-                line = f"{anchor}<b>{prefix}:</b> <a href='{url}'>{lbl}</a>{dur_s}"
-            elif url:
-                line = f"{anchor}<b>{sender_name}:</b> <a href='{url}'>{name}</a>"
-            else:
+            inner_html, layout_mode = self._media_html(
+                url,
+                raw_name,
+                fid,
+                is_photo=is_photo,
+                is_video=is_video,
+                is_audio=is_audio,
+                audio_title=audio_title,
+                duration=duration,
+                is_voice=is_voice,
+                local=path,
+            )
+            if not url:
                 line = ""
+            elif layout_mode == "break":
+                line = f"{anchor}<b>{sender_name}:</b><br>{inner_html}"
+            elif layout_mode in ("voice", "audio"):
+                prefix = html.escape(T("t2t_voice_title") if layout_mode == "voice" else T("t2t_audio_label"))
+                line = f"{anchor}<b>{prefix}:</b> {inner_html}"
+            else:
+                line = f"{anchor}<b>{sender_name}:</b> {inner_html}"
             live = bool(cid) and cid == self.current_contact_id
             auto_open = bool(cid) and not self.current_contact_id
             if (live or auto_open) and line:
@@ -4115,6 +4609,24 @@ class T2TView(QWidget):
         downloads folder, or files the user themselves just sent.
         """
         raw_link = url.toString()
+        if raw_link.startswith("finet-spoiler:"):
+            token = raw_link[len("finet-spoiler:") :]
+            if token:
+                self._revealed_spoilers.add(token)
+                self._reload_current_chat()
+            return
+        if raw_link.startswith("finet-img:"):
+            inner_url = QUrl(raw_link[len("finet-img:") :])
+            if inner_url.isLocalFile():
+                try:
+                    target = Path(inner_url.toLocalFile()).resolve()
+                except (OSError, ValueError):
+                    return
+                roots = [TEMP_DIR.resolve(), account_downloads_dir(self.account).resolve()]
+                allowed = target in self._sent_file_paths or any(target.is_relative_to(root) for root in roots)
+                if allowed and target.is_file():
+                    ImageLightboxDialog(target, name=target.name, parent=self).exec()
+            return
         drop_code = extract_drop_code(raw_link)
         if drop_code is not None:
             self.drop_link_clicked.emit(drop_code)
@@ -4137,7 +4649,7 @@ class T2TView(QWidget):
                 return
             if is_video_name(target.name) and MULTIMEDIA_AVAILABLE and target.is_file():
                 try:
-                    VideoPlayerDialog(target, parent=self).exec()
+                    VideoPlayerDialog(name=target.name, path=target, parent=self).exec()
                     return
                 except Exception:
                     logger.debug("video player dialog failed; falling back to shell open", exc_info=True)
@@ -4150,10 +4662,16 @@ class T2TView(QWidget):
         path = SOUNDS_DIR / (name or default)
         return path if path.is_file() else SOUNDS_DIR / default
 
-    def _play_notify(self) -> None:
+    def _play_notify(self, cid: str = "") -> None:
         if not notification_allowed(self.account, "t2t"):
             return
-        path = self._sound_path(getattr(self.account, "notify_sound", ""), DEFAULT_NOTIFY_SOUND)
+        if cid and is_contact_muted(self.account, cid):
+            return
+        custom = (getattr(self.account, "contact_sounds", None) or {}).get(cid) if cid else ""
+        if custom and Path(str(custom)).is_file():
+            path = Path(str(custom))
+        else:
+            path = self._sound_path(getattr(self.account, "notify_sound", ""), DEFAULT_NOTIFY_SOUND)
         play_audio_file(path, volume=0.5, parent=self, channel="notify")
 
     def _play_ringtone(self) -> None:
@@ -4167,6 +4685,9 @@ class T2TView(QWidget):
 
     def _start_call(self) -> None:
         if not self.current_target or not self.network._loop:
+            return
+        if bool(getattr(self.account, "ghost_mode", False)):
+            self.chat.append(system_html(T("ghost_send_blocked")))
             return
         
         if not AIORTC_AVAILABLE:

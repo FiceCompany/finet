@@ -1999,10 +1999,19 @@ class DropManager:
                             transport=transport,
                             speed_bps=speed,
                         )
-                    if min_interval > 0.0 and chunks_sent > 16 and sent < offer["size"]:
+                    limit_mbps = float(
+                        getattr(getattr(self.node, "account", None), "upload_limit_mbps", 0.0) or 0.0
+                    )
+                    effective_interval = min_interval if chunks_sent > 16 else 0.0
+                    if limit_mbps > 0.0:
+                        effective_interval = max(
+                            effective_interval,
+                            len(data) / (limit_mbps * 1024 * 1024),
+                        )
+                    if effective_interval > 0.0 and sent < offer["size"]:
                         elapsed = time.monotonic() - t0
-                        if elapsed < min_interval:
-                            await asyncio.sleep(min_interval - elapsed)
+                        if elapsed < effective_interval:
+                            await asyncio.sleep(effective_interval - elapsed)
             self._emit_progress(
                 drop_id,
                 "send",

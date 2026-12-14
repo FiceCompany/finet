@@ -1083,6 +1083,25 @@ class Database:
         await self.db.commit()
         return cur.rowcount > 0
 
+    async def update_message_body(self, msg_id: str, new_body: str, edited: bool = True) -> bool:
+        cur = await self.db.execute("SELECT meta_json FROM messages WHERE id=?", (msg_id,))
+        row = await cur.fetchone()
+        if row is None:
+            return False
+        meta = _json_dict(self._open(row["meta_json"], _META_AAD))
+        meta["edited"] = bool(edited)
+        meta["edited_ts"] = time.time()
+        await self.db.execute(
+            "UPDATE messages SET body=?, meta_json=? WHERE id=?",
+            (
+                self._seal(str(new_body or ""), _BODY_AAD),
+                self._seal(json.dumps(meta, ensure_ascii=False), _META_AAD),
+                msg_id,
+            ),
+        )
+        await self.db.commit()
+        return True
+
     async def clear_messages(self, contact_id: str) -> int:
         cur = await self.db.execute("DELETE FROM messages WHERE contact_id=?", (contact_id,))
         await self.db.execute(
