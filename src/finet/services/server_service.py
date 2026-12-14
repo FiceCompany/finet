@@ -623,12 +623,20 @@ class ServerService:
         """
         if str(payload.get("sender_nid") or "") == str(self.account.nid):
             return
-        if server_id == self.foreground_room:
+        body = str(payload.get("body") or "")
+        low_body = body.casefold()
+        my_name = str(getattr(self.account, "name", "") or "").strip().casefold()
+        my_snpid = str(getattr(self.account, "snpid", "") or "").strip().casefold()
+        mentioned = bool(
+            (my_name and f"@{my_name}" in low_body)
+            or (my_snpid and f"#{my_snpid}" in low_body)
+        )
+        if server_id == self.foreground_room and not mentioned:
             return
-        self.submit({"op": "bump_unread", "chat_id": self.room_chat_id(server_id)})
+        if server_id != self.foreground_room:
+            self.submit({"op": "bump_unread", "chat_id": self.room_chat_id(server_id)})
         if self.notifier is None:
             return
-        body = str(payload.get("body") or "")
         if not body:
             att = payload.get("attachment")
             if isinstance(att, dict):
@@ -636,7 +644,7 @@ class ServerService:
         srv = self.active.get(server_id) or {}
         who = str(payload.get("sender") or "peer")
         room = str(srv.get("name") or server_id)
-        source = "fields" if srv.get("field") else "servers"
+        source = "mention" if mentioned else ("fields" if srv.get("field") else "servers")
         try:
             try:
                 sig = inspect.signature(self.notifier)

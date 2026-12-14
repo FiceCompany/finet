@@ -186,3 +186,73 @@ def make_pin_msg(
             "ts": time.time(),
         },
     }
+
+
+def make_typing(
+    sender_profile: Dict[str, Any],
+    active: bool = True,
+    transport: str = "enet",
+) -> Dict[str, Any]:
+    """Ephemeral typing indicator sent inside the T2T E2EE envelope."""
+    return {
+        "action": "typing",
+        "protocol": "/finet/t2t/1.0.0",
+        "payload": {
+            "active": bool(active),
+            "sender": sender_profile,
+            "transport": transport,
+            "ts": time.time(),
+        },
+    }
+
+
+def make_delete_msg(
+    msg_id: str,
+    sender_profile: Dict[str, Any],
+    transport: str = "enet",
+) -> Dict[str, Any]:
+    """Request deletion of one previously sent text message in both peers' chats."""
+    return {
+        "action": "delete_msg",
+        "protocol": "/finet/t2t/1.0.0",
+        "payload": {
+            "msg_id": str(msg_id or "")[:80],
+            "sender": sender_profile,
+            "transport": transport,
+            "ts": time.time(),
+        },
+    }
+
+
+def make_file_cancel(
+    file_id: str,
+    sender_profile: Dict[str, Any],
+    transport: str = "enet",
+) -> Dict[str, Any]:
+    """Notify the recipient that an in-flight file upload was aborted."""
+    return {
+        "action": "file_cancel",
+        "protocol": "/finet/t2t/1.0.0",
+        "payload": {
+            "file_id": str(file_id or "")[:80],
+            "sender": sender_profile,
+            "transport": transport,
+            "ts": time.time(),
+        },
+    }
+
+
+def make_blocked_notice(
+    sender_profile: Dict[str, Any],
+    transport: str = "enet",
+) -> Dict[str, Any]:
+    """Tell a blocked peer that access to this user's direct messages is restricted."""
+    return {
+        "action": "blocked_notice",
+        "protocol": "/finet/t2t/1.0.0",
+        "payload": {
+            "sender": sender_profile,
+            "transport": transport,
+            "ts": time.time(),
+        },
+    }

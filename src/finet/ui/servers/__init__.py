@@ -6,6 +6,7 @@ import base64
 import html
 import ipaddress
 import logging
+import re
 import time
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
@@ -13,8 +14,9 @@ from urllib.parse import unquote
 
 from PyQt6 import sip
 from PyQt6.QtCore import QEvent, Qt, QSize, QTimer, pyqtSignal
-from PyQt6.QtGui import QColor, QIcon, QKeyEvent
+from PyQt6.QtGui import QColor, QDesktopServices, QIcon, QKeyEvent, QKeySequence
 from PyQt6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -76,8 +78,22 @@ from finet.ui.attachments import (
     render_attachment_html,
 )
 from finet.ui.boards import BoardsHubDialog
-from finet.ui import emoji_pack
-from finet.ui.chat_menu import show_copy_menu
+from finet.ui import emoji_pack, icons as finet_icons
+from finet.ui.attach_preview import (
+    AttachPreviewBar,
+    extract_clipboard_files,
+    has_droppable_content,
+)
+from finet.ui.chat_helpers import (
+    ScrollDownButton,
+    date_key_for_ts,
+    date_separator_html,
+    extract_drop_code,
+    format_date_separator,
+    linkify_html,
+)
+from finet.ui.chat_menu import block_text_at, selected_text, show_copy_menu
+from finet.ui.clipboard_history import record_clipboard_text
 from finet.ui.devices import (
     DeviceProbe,
     camera_probing_combo,
@@ -1352,6 +1368,7 @@ class ServerWindow(QDialog):
     screen_state_ready = pyqtSignal(str)
     screen_pump_closed = pyqtSignal()
     media_activity_changed = pyqtSignal()
+    drop_link_clicked = pyqtSignal(str)
 
     HOST_GONE_AFTER_ATTEMPTS = 6
 
@@ -1363,6 +1380,9 @@ class ServerWindow(QDialog):
         self.svc = server_service
         self.boards = board_service
         self.password = password
+        self.on_forward_to_t2t = None
+        self._last_date_key = ""
+        self.setAcceptDrops(True)
         self._host_gone = False
         self._rejoin_attempts = 0
         self._voice_dialog: Optional[VoiceDialog] = None
@@ -1489,6 +1509,8 @@ class ServerWindow(QDialog):
         self.chat.anchorClicked.connect(self._handle_file_click)
         self.chat.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.chat.customContextMenuRequested.connect(self._chat_menu)
+        self.scroll_down_btn = ScrollDownButton(self.chat, getattr(account, "theme", ""))
+        self.scroll_down_btn.set_feature_enabled(bool(getattr(account, "show_scroll_down_btn", True)))
         self._gif_handler = GifObjectHandler(self.chat, self)
         if not self._gif_handler.register():
             self._gif_handler = None
@@ -1558,6 +1580,14 @@ class ServerWindow(QDialog):
         self.input.setPlaceholderText(T("chat_placeholder"))
         self.input.setSendMethod = None  # type: ignore[attr-defined]
         self.input.set_send_callback(self._send)
+        self.input.textChanged.connect(self._on_mention_text_changed)
+        self.input.installEventFilter(self)
+        self.mention_popup = QListWidget()
+        self.mention_popup.setMaximumHeight(130)
+        self.mention_popup.setVisible(False)
+        self.mention_popup.itemClicked.connect(self._apply_mention_item)
+        self.attach_bar = AttachPreviewBar(getattr(account, "theme", ""))
+        self.attach_bar.send_requested.connect(self._send_staged_attach)
         self.composer = Composer(self.input, actions=("attach", "photo", "video", "gif"))
         self.btn_send = self.composer.btn_send
         self.btn_send.clicked.connect(self._send)
@@ -1577,6 +1607,8 @@ class ServerWindow(QDialog):
             (self.btn_gif, "gif"),
         ):
             btn.setText(T(key))
+        layout.addWidget(self.mention_popup)
+        layout.addWidget(self.attach_bar)
         layout.addWidget(self.composer)
 
         self.actions_readonly = QLabel(T("actions_readonly_hint"))
@@ -3257,6 +3289,11 @@ class ServerWindow(QDialog):
     def _send(self) -> None:
         if self._actions_open():
             return
+        self.mention_popup.setVisible(False)
+        if not self._pending_attach and self.attach_bar.has_items():
+            paths = self.attach_bar.take_all()
+            if paths and not self._stage_path_as_pending(paths[0]):
+                return
         text = self.input.text().strip()
         if not text and not self._pending_attach:
             return
@@ -3267,6 +3304,132 @@ class ServerWindow(QDialog):
             return
         self._pending_attach = None
         self._reset_attach_buttons()
+
+    def dragEnterEvent(self, event) -> None:
+        if has_droppable_content(event.mimeData()):
+            event.acceptProposedAction()
+
+    def dropEvent(self, event) -> None:
+        data = event.mimeData()
+        files = [Path(u.toLocalFile()) for u in data.urls() if u.isLocalFile()] if data.hasUrls() else []
+        valid = [p for p in files if p.is_file()]
+        if valid:
+            event.acceptProposedAction()
+            self.attach_bar.add_paths([valid[0]])
+            return
+        if data.hasText():
+            event.acceptProposedAction()
+            self.input.insert(data.text())
+            self.input.setFocus()
+
+    def eventFilter(self, obj, event) -> bool:
+        if obj is self.input and event.type() == QEvent.Type.KeyPress:
+            if event.matches(QKeySequence.StandardKey.Paste):
+                cb = QApplication.clipboard()
+                mime = cb.mimeData() if cb is not None else None
+                files = extract_clipboard_files(mime)
+                if files:
+                    self.attach_bar.add_paths([files[0]])
+                    return True
+                if mime is not None and mime.hasText():
+                    record_clipboard_text(mime.text(), source="paste")
+            elif self.mention_popup.isVisible():
+                key = event.key()
+                if key == Qt.Key.Key_Escape:
+                    self.mention_popup.setVisible(False)
+                    return True
+                if key == Qt.Key.Key_Up:
+                    r = max(0, self.mention_popup.currentRow() - 1)
+                    self.mention_popup.setCurrentRow(r)
+                    return True
+                if key == Qt.Key.Key_Down:
+                    r = min(self.mention_popup.count() - 1, self.mention_popup.currentRow() + 1)
+                    self.mention_popup.setCurrentRow(r)
+                    return True
+                if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Tab):
+                    item = self.mention_popup.currentItem()
+                    if item is not None:
+                        self._apply_mention_item(item)
+                        return True
+        return super().eventFilter(obj, event)
+
+    def _stage_path_as_pending(self, file_path: Path) -> bool:
+        cfg = self.server_data.get("config", {})
+        max_bytes = int(cfg.get("max_file_bytes", 0) or 0)
+        effective_max = SERVER_CHUNK_MAX_BYTES if max_bytes <= 0 else max_bytes
+        size = self._picked_size(file_path)
+        if size is None or size > effective_max:
+            return False
+        suffix = file_path.suffix.lower()
+        is_gif = suffix == ".gif"
+        is_photo = (not is_gif) and suffix in {".png", ".jpg", ".jpeg", ".bmp", ".webp"}
+        inline = size <= SERVER_INLINE_ATTACHMENT_BYTES
+        raw = self._read_picked_file(file_path, inline)
+        if inline and raw is None:
+            return False
+        att = {"name": file_path.name, "size": size, "is_photo": is_photo, "local_path": str(file_path)}
+        if is_gif:
+            att["is_gif"] = True
+        if inline:
+            att["raw_bytes"] = raw
+        else:
+            att["file_path"] = str(file_path)
+        self._pending_attach = att
+        return True
+
+    def _send_staged_attach(self) -> None:
+        self._send()
+
+    def mention_candidates(self, query: str) -> List[tuple[str, str, str]]:
+        """Return matching room members as ``(name, snpid, nid)`` tuples."""
+        q = str(query or "").strip().casefold()
+        out: List[tuple[str, str, str]] = []
+        for nid, prof in (self._member_profiles or {}).items():
+            name = str((prof or {}).get("name") or "").strip()
+            snpid = str((prof or {}).get("snpid") or str(nid or "")[:6]).strip()
+            if not name:
+                continue
+            if q and q not in name.casefold() and q not in snpid.casefold():
+                continue
+            out.append((name, snpid, str(nid or "")))
+        out.sort(key=lambda row: (row[0].casefold(), row[1]))
+        return out[:20]
+
+    def _on_mention_text_changed(self, text: str) -> None:
+        raw = str(text or "")
+        pos = self.input.cursorPosition()
+        prefix = raw[:pos]
+        match = re.search(r"(?:^|\s)@([^\s@#]*)$", prefix)
+        if not match:
+            self.mention_popup.setVisible(False)
+            return
+        candidates = self.mention_candidates(match.group(1))
+        if not candidates:
+            self.mention_popup.setVisible(False)
+            return
+        self.mention_popup.clear()
+        for name, snpid, nid in candidates:
+            label = f"{name}  #{snpid}" if snpid else name
+            item = QListWidgetItem(label)
+            item.setData(Qt.ItemDataRole.UserRole, f"@{name}#{snpid} " if snpid else f"@{name} ")
+            item.setToolTip(str(nid or ""))
+            self.mention_popup.addItem(item)
+        self.mention_popup.setCurrentRow(0)
+        self.mention_popup.setVisible(True)
+
+    def _apply_mention_item(self, item: QListWidgetItem) -> None:
+        token = str(item.data(Qt.ItemDataRole.UserRole) or "")
+        if not token:
+            return
+        raw = str(self.input.text() or "")
+        pos = self.input.cursorPosition()
+        prefix = raw[:pos]
+        suffix = raw[pos:]
+        replaced = re.sub(r"@[^\s@#]*$", token, prefix)
+        self.input.setText(replaced + suffix)
+        self.input.setCursorPosition(len(replaced))
+        self.mention_popup.setVisible(False)
+        self.input.setFocus()
 
     def _reset_attach_buttons(self) -> None:
         self.btn_attach.setText(T("attach"))
@@ -3708,8 +3871,52 @@ class ServerWindow(QDialog):
             self._open_profile(nid)
 
     def _chat_menu(self, pos) -> None:
-        """Copy the room line under the cursor, even without a selection."""
-        show_copy_menu(self.chat, pos, self)
+        """Copy or forward the room line under the cursor."""
+        sel = selected_text(self.chat)
+        txt = sel or block_text_at(self.chat, pos)
+        if not txt:
+            return
+        theme = getattr(self.account, "theme", "")
+        menu = QMenu(self)
+
+        def _copy() -> None:
+            cb = QApplication.clipboard()
+            if cb is not None:
+                cb.setText(txt)
+            record_clipboard_text(txt, source="copy")
+
+        menu.addAction(finet_icons.theme_icon("copy", theme, size=15), T("t2t_copy_message"), _copy)
+        if callable(self.on_forward_to_t2t):
+            room_name = str(self.server_data.get("name") or ("Fi.Fields" if self._is_field else "Fi.Servers"))
+            menu.addAction(
+                finet_icons.theme_icon("forward", theme, size=15),
+                T("t2t_forward_msg"),
+                lambda: self.on_forward_to_t2t(txt, room_name),
+            )
+        menu.exec(self.chat.mapToGlobal(pos))
+
+    def _maybe_append_date_separator(self, ts: object) -> None:
+        try:
+            stamp = float(ts or 0.0)
+        except (TypeError, ValueError):
+            stamp = 0.0
+        if stamp <= 0.0:
+            stamp = time.time()
+        key = date_key_for_ts(stamp)
+        if self._last_date_key == key:
+            return
+        self._last_date_key = key
+        self.chat.append(date_separator_html(format_date_separator(stamp)))
+
+    def _mentions_me(self, body: str) -> bool:
+        low = str(body or "").casefold()
+        my_name = str(getattr(self.account, "name", "") or "").strip().casefold()
+        my_snpid = str(getattr(self.account, "snpid", "") or "").strip().casefold()
+        if my_name and f"@{my_name}" in low:
+            return True
+        if my_snpid and f"#{my_snpid}" in low:
+            return True
+        return False
 
     def _render_msg(self, payload: dict, is_own: bool = False) -> None:
         if self._is_field and self._msg_channel(payload) != self._channel:
@@ -3750,9 +3957,19 @@ class ServerWindow(QDialog):
                     cached[field] = str(payload.get(field) or default)
         body = str(payload.get("body") or "")
         if body:
+            self._maybe_append_date_separator(payload.get("ts"))
             role_dot = role_dot_html(
                 self._member_role(sender_nid, str(payload.get("sender_snpid") or ""))
             )
+            rendered = linkify_html(emoji_pack.render_for(self.account, body))
+            mentioned = (not is_own) and self._mentions_me(body)
+            badge = (
+                f" <span style='background:#f59e0b;color:#111827;font-size:10px;"
+                f"font-weight:700;padding:1px 5px;border-radius:4px;'>@{html.escape(T('mention_self_badge'))}</span>"
+                if mentioned
+                else ""
+            )
+            at_bottom = self.scroll_down_btn.is_at_bottom()
             self.chat.append(
                 role_dot
                 + nick_html(
@@ -3762,8 +3979,12 @@ class ServerWindow(QDialog):
                     payload.get("sender_snpid", ""),
                     nid=sender_nid,
                 )
-                + f": {emoji_pack.render_for(self.account, body)}"
+                + f": {rendered}{badge}"
             )
+            if at_bottom:
+                self.scroll_down_btn.scroll_to_bottom()
+            else:
+                self.scroll_down_btn.bump_unread()
         if payload.get("attachment"):
             att = payload["attachment"]
             if attachment_kind(att) == "gif" and self._append_gif(att):
@@ -3999,8 +4220,15 @@ class ServerWindow(QDialog):
 
     def _handle_file_click(self, url) -> None:
         url_str = url.toString()
+        drop_code = extract_drop_code(url_str)
+        if drop_code is not None:
+            self.drop_link_clicked.emit(drop_code)
+            return
         if url_str.startswith(PROFILE_HREF_PREFIX):
             self._open_profile_link(url_str)
+            return
+        if url.scheme() in ("http", "https"):
+            QDesktopServices.openUrl(url)
             return
         if url_str.startswith(VIDEO_HREF):
             att = attachment_by_id(self._attachments, url_str[len(VIDEO_HREF) :])
@@ -4405,6 +4633,7 @@ class AdminPanel(QDialog):
 
 class ServersView(QWidget):
     media_activity_changed = pyqtSignal()
+    drop_link_clicked = pyqtSignal(str)
 
     def __init__(self, account, network, server_service, board_service, parent=None, password: str = ""):
         super().__init__(parent)
@@ -4413,6 +4642,7 @@ class ServersView(QWidget):
         self.svc = server_service
         self.board_service = board_service
         self.password = password
+        self.on_forward_to_t2t = None
         self._windows: Dict[str, ServerWindow] = {}
         self._unread: Dict[str, int] = {}
         self._drafts: Dict[str, str] = {}
@@ -4709,6 +4939,8 @@ class ServersView(QWidget):
                 server, self.account, self.network, self.svc, self.board_service, self,
                 password=self.password,
             )
+            window.on_forward_to_t2t = self.on_forward_to_t2t
+            window.drop_link_clicked.connect(self.drop_link_clicked.emit)
             window.host_gone.connect(self._kick_room)
             window.foreground_changed.connect(self._on_room_foreground)
             window.media_activity_changed.connect(self.media_activity_changed.emit)

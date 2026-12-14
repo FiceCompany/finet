@@ -28,6 +28,7 @@ os.environ.setdefault("QT_QPA_FONTDIR", "C:/Windows/Fonts")
 import _isolate  # noqa: E402,F401 - throwaway data dir and LAN port
 
 from PyQt6.QtCore import Qt  # noqa: E402
+from PyQt6.QtGui import QImage, QPainter  # noqa: E402
 from PyQt6.QtWidgets import QApplication, QLineEdit, QTabWidget, QWidget  # noqa: E402
 
 from finet.core.config import THEMES as CONFIG_THEMES  # noqa: E402
@@ -226,6 +227,32 @@ def test_side_surfaces() -> None:
         themes.apply_theme(application, previous, "", custom_theme=None)
 
 
+def test_flora() -> None:
+    print("\n-- the lower-right bouquet --")
+    app()
+    image = QImage(640, 480, QImage.Format.Format_ARGB32_Premultiplied)
+    image.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(image)
+    try:
+        glass._paint_chinatown_flora(painter, image.width(), image.height())
+    finally:
+        painter.end()
+    strongest = max(
+        (
+            image.pixelColor(x, y)
+            for y in range(140, image.height(), 4)
+            for x in range(280, image.width(), 4)
+        ),
+        key=lambda colour: colour.alpha(),
+    )
+    check(
+        "the corner grows a faint rose-and-amber bouquet",
+        strongest.alpha() >= 20 and strongest.red() > strongest.blue(),
+        f"{strongest.name()} a={strongest.alpha()}",
+    )
+    check("the bouquet leaves the upper-left alone", image.pixelColor(24, 24).alpha() == 0)
+
+
 def test_backdrop() -> None:
     print("\n-- the lacquer backdrop --")
     application = app()
@@ -305,6 +332,7 @@ def main() -> int:
     test_icons()
     test_composer()
     test_side_surfaces()
+    test_flora()
     test_backdrop()
     test_signal_dot()
     failed = [label for label, passed in checks if not passed]

@@ -193,6 +193,14 @@ class Account:
     show_media_history: bool = True
     t2t_status_tabs: bool = True
     compacted_mode: bool = False
+    show_scroll_down_btn: bool = True
+    dnd_mode: bool = False
+    lock_hotkey_enabled: bool = True
+    lock_hotkey: str = "Ctrl+L"
+    clipboard_history_enabled: bool = True
+    clipboard_hotkey: str = "Ctrl+Shift+V"
+    blocked_nids: List[str] = field(default_factory=list)
+    last_seen_whats_new: str = ""
     network_setup_done: bool = False
     nat_enabled: bool = True
     relay_enabled: bool = True
@@ -269,6 +277,14 @@ class Account:
         filtered.setdefault("show_media_history", True)
         filtered.setdefault("t2t_status_tabs", True)
         filtered.setdefault("compacted_mode", False)
+        filtered.setdefault("show_scroll_down_btn", True)
+        filtered.setdefault("dnd_mode", False)
+        filtered.setdefault("lock_hotkey_enabled", True)
+        filtered.setdefault("lock_hotkey", "Ctrl+L")
+        filtered.setdefault("clipboard_history_enabled", True)
+        filtered.setdefault("clipboard_hotkey", "Ctrl+Shift+V")
+        filtered.setdefault("blocked_nids", [])
+        filtered.setdefault("last_seen_whats_new", "")
         return cls(**filtered)
 
 
@@ -756,6 +772,14 @@ def update_mutable_profile(
     show_media_history: Optional[bool] = None,
     t2t_status_tabs: Optional[bool] = None,
     compacted_mode: Optional[bool] = None,
+    show_scroll_down_btn: Optional[bool] = None,
+    dnd_mode: Optional[bool] = None,
+    lock_hotkey_enabled: Optional[bool] = None,
+    lock_hotkey: Optional[str] = None,
+    clipboard_history_enabled: Optional[bool] = None,
+    clipboard_hotkey: Optional[str] = None,
+    blocked_nids: Optional[List[str]] = None,
+    last_seen_whats_new: Optional[str] = None,
     network_setup_done: Optional[bool] = None,
     input_device: Any = _UNSET,
     output_device: Any = _UNSET,
@@ -871,6 +895,29 @@ def update_mutable_profile(
         account.t2t_status_tabs = bool(t2t_status_tabs)
     if compacted_mode is not None:
         account.compacted_mode = bool(compacted_mode)
+    if show_scroll_down_btn is not None:
+        account.show_scroll_down_btn = bool(show_scroll_down_btn)
+    if dnd_mode is not None:
+        account.dnd_mode = bool(dnd_mode)
+    if lock_hotkey_enabled is not None:
+        account.lock_hotkey_enabled = bool(lock_hotkey_enabled)
+    if lock_hotkey is not None:
+        cleaned_lhk = str(lock_hotkey or "Ctrl+L").strip()[:32] or "Ctrl+L"
+        account.lock_hotkey = cleaned_lhk
+    if clipboard_history_enabled is not None:
+        account.clipboard_history_enabled = bool(clipboard_history_enabled)
+    if clipboard_hotkey is not None:
+        cleaned_chk = str(clipboard_hotkey or "Ctrl+Shift+V").strip()[:32] or "Ctrl+Shift+V"
+        account.clipboard_hotkey = cleaned_chk
+    if blocked_nids is not None:
+        seen_blocked: list[str] = []
+        for raw_nid in blocked_nids:
+            tok = str(raw_nid or "").strip()
+            if tok and tok not in seen_blocked:
+                seen_blocked.append(tok)
+        account.blocked_nids = seen_blocked
+    if last_seen_whats_new is not None:
+        account.last_seen_whats_new = str(last_seen_whats_new or "").strip()[:32]
     if network_setup_done is not None:
         account.network_setup_done = bool(network_setup_done)
     if input_device is not _UNSET:
@@ -911,9 +958,11 @@ _NOTIFY_SOURCE_ATTRS = {
 
 
 def notification_allowed(account: Any, source: str = "t2t") -> bool:
-    """Whether notifications are enabled globally and for ``source``."""
+    """Whether notifications are enabled globally, not muted by DND, and allowed for ``source``."""
     if account is None:
         return True
+    if bool(getattr(account, "dnd_mode", False)):
+        return False
     if not bool(getattr(account, "notify_enabled", True)):
         return False
     attr = _NOTIFY_SOURCE_ATTRS.get(str(source or "t2t").strip().lower(), "")

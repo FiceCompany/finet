@@ -881,12 +881,18 @@ class Database:
         )
         return [self._outbox_out(row) for row in await cur.fetchall()]
 
-    async def outbox_list(self, limit: int = 200) -> List[Dict[str, Any]]:
+    async def outbox_list(self, limit: int = 200, contact_id: Optional[str] = None) -> List[Dict[str, Any]]:
         """Every unsettled message plus recent delivered ones, newest first."""
-        cur = await self.db.execute(
-            "SELECT * FROM outbox ORDER BY created_ts DESC, rowid DESC LIMIT ?",
-            (max(1, int(limit)),),
-        )
+        if contact_id:
+            cur = await self.db.execute(
+                "SELECT * FROM outbox WHERE contact_id=? ORDER BY created_ts DESC, rowid DESC LIMIT ?",
+                (str(contact_id), max(1, int(limit))),
+            )
+        else:
+            cur = await self.db.execute(
+                "SELECT * FROM outbox ORDER BY created_ts DESC, rowid DESC LIMIT ?",
+                (max(1, int(limit)),),
+            )
         return [self._outbox_out(row) for row in await cur.fetchall()]
 
     async def outbox_stats(self) -> Dict[str, int]:

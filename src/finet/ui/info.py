@@ -156,6 +156,9 @@ class AboutDialog(QDialog):
         )
         lay.addWidget(self.text_label)
         row = QHBoxLayout()
+        self.btn_whats_new = QPushButton(T("whats_new_btn"))
+        self.btn_whats_new.clicked.connect(self._open_whats_new)
+        row.addWidget(self.btn_whats_new)
         row.addStretch(1)
         btn = QPushButton(T("close"))
         btn.setDefault(True)
@@ -163,3 +166,8 @@ class AboutDialog(QDialog):
         btn.clicked.connect(self.accept)
         row.addWidget(btn)
         lay.addLayout(row)
+
+    def _open_whats_new(self) -> None:
+        from finet.ui.whats_new import WhatsNewDialog
+
+        WhatsNewDialog(lang=current_lang(), parent=self).exec()

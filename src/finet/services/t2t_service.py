@@ -81,6 +81,9 @@ class T2TService:
         self._key_pins: Dict[str, Dict[str, str]] = self._load_key_pins()
         self._replay: "OrderedDict[str, float]" = OrderedDict()
         self._replay_ttl = float(replay_ttl if replay_ttl is not None else self.REPLAY_TTL)
+        self._cancelled_uploads: set[str] = set()
+        self._blocked_notice_sent: Dict[str, float] = {}
+        self._typing_last_sent: Dict[Tuple[str, str], float] = {}
 
     def _default_key_pins_path(self) -> Optional[Path]:
         nid = str(getattr(self.account, "nid", "") or "").strip()
@@ -734,9 +737,74 @@ class T2TService:
                 "mode": mode,
                 "target": target,
                 "packet_factory": make_packet,
+                "is_cancelled": lambda fid=file_id: fid in self._cancelled_uploads,
             }
         )
         return file_id
+
+    def send_typing(self, mode: str, target: str, active: bool = True) -> Optional[Dict[str, Any]]:
+        if not target or not self.has_key(mode, target):
+            return None
+        now = time.monotonic()
+        if active and now - self._typing_last_sent.get((mode, target), 0.0) < 2.2:
+            return None
+        self._typing_last_sent[(mode, target)] = now if active else 0.0
+        pkt = self.protect_packet(
+            t2t_proto.make_typing(self.account.public_profile(), active=bool(active), transport=mode),
+            mode,
+            target,
+        )
+        if mode == "locals":
+            self.submit({"op": "send_linklocal", "linklocal": target, "packet": pkt})
+        else:
+            self.submit({"op": "send_nid", "nid": target, "packet": pkt})
+        return pkt
+
+    def send_delete_msg(self, mode: str, target: str, msg_id: str) -> Optional[Dict[str, Any]]:
+        if not target or not msg_id or not self.has_key(mode, target):
+            return None
+        pkt = self.protect_packet(
+            t2t_proto.make_delete_msg(msg_id, self.account.public_profile(), transport=mode),
+            mode,
+            target,
+        )
+        if mode == "locals":
+            self.submit({"op": "send_linklocal", "linklocal": target, "packet": pkt})
+        else:
+            self.submit({"op": "send_nid", "nid": target, "packet": pkt})
+        return pkt
+
+    def cancel_file_upload(self, mode: str, target: str, file_id: str) -> Optional[Dict[str, Any]]:
+        fid = str(file_id or "").strip()
+        if not fid:
+            return None
+        self._cancelled_uploads.add(fid)
+        if not target or not self.has_key(mode, target):
+            return None
+        pkt = self.protect_packet(
+            t2t_proto.make_file_cancel(fid, self.account.public_profile(), transport=mode),
+            mode,
+            target,
+        )
+        if mode == "locals":
+            self.submit({"op": "send_linklocal", "linklocal": target, "packet": pkt})
+        else:
+            self.submit({"op": "send_nid", "nid": target, "packet": pkt})
+        return pkt
+
+    def send_blocked_notice(self, mode: str, target: str) -> Optional[Dict[str, Any]]:
+        if not target or not self.has_key(mode, target):
+            return None
+        pkt = self.protect_packet(
+            t2t_proto.make_blocked_notice(self.account.public_profile(), transport=mode),
+            mode,
+            target,
+        )
+        if mode == "locals":
+            self.submit({"op": "send_linklocal", "linklocal": target, "packet": pkt})
+        else:
+            self.submit({"op": "send_nid", "nid": target, "packet": pkt})
+        return pkt
 
     def send_reaction(
         self,
@@ -793,7 +861,19 @@ class T2TService:
             self.submit({"op": "send_nid", "nid": target, "packet": pkt})
         return pkt
 
-    ENCRYPTED_ACTIONS = frozenset({"msg", "file_chunk", "receipt", "pin_msg", "reaction"})
+    ENCRYPTED_ACTIONS = frozenset(
+        {
+            "msg",
+            "file_chunk",
+            "receipt",
+            "pin_msg",
+            "reaction",
+            "typing",
+            "delete_msg",
+            "file_cancel",
+            "blocked_notice",
+        }
+    )
 
     MAX_INCOMING_TRANSFERS = 32
 
@@ -833,6 +913,20 @@ class T2TService:
                     logger.warning("Dropped replayed t2t %s from %s", action, peer_id)
                     return None
         sender = payload.get("sender") or {}
+        sender_nid = str(sender.get("nid") or "").strip()
+        blocked = set(str(x).strip() for x in (getattr(self.account, "blocked_nids", None) or []) if str(x).strip())
+        if sender_nid and sender_nid in blocked and action not in ("blocked_notice", "presence"):
+            if action in ("msg", "file_chunk", "call_offer"):
+                now = time.monotonic()
+                if now - self._blocked_notice_sent.get(sender_nid, 0.0) >= 4.0:
+                    self._blocked_notice_sent[sender_nid] = now
+                    tr = payload.get("transport", "enet")
+                    tgt = sender.get("linklocal") if tr == "locals" else sender_nid
+                    try:
+                        self.send_blocked_notice(tr, str(tgt or ""))
+                    except Exception:
+                        pass
+            return None
         self.remember_profile(sender)
         if action == "msg":
             return {
@@ -869,6 +963,53 @@ class T2TService:
                 return None
             return {
                 "kind": "reaction",
+                "payload": payload,
+                "sender": sender,
+                "peer_id": peer_id,
+                "transport": payload.get("transport", "enet"),
+            }
+        if action == "typing":
+            return {
+                "kind": "typing",
+                "active": bool(payload.get("active", True)),
+                "payload": payload,
+                "sender": sender,
+                "peer_id": peer_id,
+                "transport": payload.get("transport", "enet"),
+            }
+        if action == "delete_msg":
+            mid = str(payload.get("msg_id") or "").strip()
+            if not mid:
+                return None
+            return {
+                "kind": "delete_msg",
+                "msg_id": mid,
+                "payload": payload,
+                "sender": sender,
+                "peer_id": peer_id,
+                "transport": payload.get("transport", "enet"),
+            }
+        if action == "file_cancel":
+            fid = str(payload.get("file_id") or "").strip()
+            if not fid:
+                return None
+            entry = self._incoming_files.pop(fid, None)
+            if entry:
+                try:
+                    entry["part_path"].unlink(missing_ok=True)
+                except OSError:
+                    pass
+            return {
+                "kind": "file_cancel",
+                "file_id": fid,
+                "payload": payload,
+                "sender": sender,
+                "peer_id": peer_id,
+                "transport": payload.get("transport", "enet"),
+            }
+        if action == "blocked_notice":
+            return {
+                "kind": "blocked_notice",
                 "payload": payload,
                 "sender": sender,
                 "peer_id": peer_id,

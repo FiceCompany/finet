@@ -7,6 +7,7 @@ from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import (
     QAbstractItemView,
+    QCheckBox,
     QComboBox,
     QDialog,
     QHBoxLayout,
@@ -58,6 +59,7 @@ class OutboxDialog(QDialog):
         self.view = view
         self._all_rows: list[dict] = []
         self._rows: list[dict] = []
+        self._filter_contact_id: str = ""
         self.setModal(False)
         self.setMinimumSize(680, 380)
 
@@ -83,6 +85,11 @@ class OutboxDialog(QDialog):
         ctrl.addSpacing(12)
         ctrl.addWidget(self.period_label)
         ctrl.addWidget(self.period_combo)
+        ctrl.addSpacing(12)
+        self.chk_current_chat = QCheckBox(T("outbox_only_current_chat"))
+        self.chk_current_chat.setChecked(False)
+        self.chk_current_chat.toggled.connect(lambda _on: self._render_rows())
+        ctrl.addWidget(self.chk_current_chat)
         ctrl.addStretch(1)
         lay.addLayout(ctrl)
 
@@ -155,6 +162,12 @@ class OutboxDialog(QDialog):
         self.btn_retry_all.setText(T("t2t_outbox_retry_all"))
         self.btn_drop.setText(T("t2t_outbox_drop"))
         self.btn_close.setText(T("t2t_outbox_close"))
+        self.chk_current_chat.setText(T("outbox_only_current_chat"))
+        self._render_rows()
+
+    def set_chat_filter(self, contact_id: str, only_current: bool = True) -> None:
+        self._filter_contact_id = str(contact_id or "")
+        self.chk_current_chat.setChecked(bool(only_current and self._filter_contact_id))
         self._render_rows()
 
     def _chat_label(self, row: dict) -> str:
@@ -169,10 +182,12 @@ class OutboxDialog(QDialog):
         days = int(self.period_combo.currentData() or 0)
         mode = str(self.sort_combo.currentData() or "newest")
         cutoff = (time.time() - days * 86400.0) if days > 0 else 0.0
+        cid_filter = self._filter_contact_id if self.chk_current_chat.isChecked() else ""
         filtered = [
             dict(r)
             for r in self._all_rows
-            if not cutoff or float(r.get("created_ts") or 0.0) >= cutoff
+            if (not cutoff or float(r.get("created_ts") or 0.0) >= cutoff)
+            and (not cid_filter or str(r.get("contact_id") or "") == cid_filter)
         ]
         if mode == "oldest":
             filtered.sort(key=lambda r: float(r.get("created_ts") or 0.0))

@@ -3,17 +3,21 @@ from __future__ import annotations
 
 import base64
 import html
+import time
 from pathlib import Path
 from urllib.parse import unquote
 
-from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtCore import QEvent, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QDesktopServices, QKeySequence
 from PyQt6.QtWidgets import (
+    QApplication,
     QFileDialog,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMenu,
     QMessageBox,
     QTextBrowser,
     QVBoxLayout,
@@ -22,8 +26,23 @@ from PyQt6.QtWidgets import (
 
 from finet.core.config import BAYEVERY_MAX_ATTACHMENT_BYTES, BAYEVERY_MAX_CHARS
 from finet.ui.attachments import attachment_from_url, render_attachment_html
-from finet.ui import emoji_pack
-from finet.ui.chat_menu import show_copy_menu
+from finet.ui import emoji_pack, icons as finet_icons
+from finet.ui.attach_preview import (
+    AttachPreviewBar,
+    PHOTO_SUFFIXES,
+    extract_clipboard_files,
+    has_droppable_content,
+)
+from finet.ui.chat_helpers import (
+    ScrollDownButton,
+    date_key_for_ts,
+    date_separator_html,
+    extract_drop_code,
+    format_date_separator,
+    linkify_html,
+)
+from finet.ui.chat_menu import block_text_at, selected_text
+from finet.ui.clipboard_history import record_clipboard_text
 from finet.ui.composer import Composer
 from finet.ui.i18n import T
 from finet.ui.network_scope import network_badge
@@ -36,12 +55,17 @@ from finet.ui.widgets import (
 
 
 class BayEveryView(QWidget):
+    drop_link_clicked = pyqtSignal(str)
+
     def __init__(self, account, bay_service, parent=None):
         super().__init__(parent)
         self.account = account
         self.svc = bay_service
         self._pending_attach = None
         self._attachments = {}
+        self.on_forward_to_t2t = None
+        self._last_date_key = ""
+        self.setAcceptDrops(True)
 
         root = QHBoxLayout(self)
         left = QVBoxLayout()
@@ -51,9 +75,14 @@ class BayEveryView(QWidget):
         self.chat.anchorClicked.connect(self._handle_file_click)
         self.chat.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.chat.customContextMenuRequested.connect(self._chat_menu)
+        self.scroll_down_btn = ScrollDownButton(self.chat, getattr(account, "theme", ""))
+        self.scroll_down_btn.set_feature_enabled(bool(getattr(account, "show_scroll_down_btn", True)))
         self.input = QLineEdit()
         self.input.setMaxLength(BAYEVERY_MAX_CHARS)
         self.input.returnPressed.connect(self._send)
+        self.input.installEventFilter(self)
+        self.attach_bar = AttachPreviewBar(getattr(account, "theme", ""))
+        self.attach_bar.send_requested.connect(self._send_staged_attach)
         self.composer = Composer(self.input, actions=("attach", "photo"))
         self.btn_send = self.composer.btn_send
         self.btn_send.clicked.connect(self._send)
@@ -76,6 +105,7 @@ class BayEveryView(QWidget):
         left.addWidget(self.chat, 1)
         self.refresh_network_label()
         left.addWidget(self.attach_chip)
+        left.addWidget(self.attach_bar)
         left.addWidget(self.composer)
 
         right = QVBoxLayout()
@@ -94,8 +124,95 @@ class BayEveryView(QWidget):
         self._prune_timer.start()
 
     def _chat_menu(self, pos) -> None:
-        """Copy the BayEvery line under the cursor."""
-        show_copy_menu(self.chat, pos, self)
+        """Copy or forward the BayEvery line under the cursor."""
+        sel = selected_text(self.chat)
+        txt = sel or block_text_at(self.chat, pos)
+        if not txt:
+            return
+        theme = getattr(self.account, "theme", "")
+        menu = QMenu(self)
+
+        def _copy() -> None:
+            cb = QApplication.clipboard()
+            if cb is not None:
+                cb.setText(txt)
+            record_clipboard_text(txt, source="copy")
+
+        menu.addAction(finet_icons.theme_icon("copy", theme, size=15), T("t2t_copy_message"), _copy)
+        if callable(self.on_forward_to_t2t):
+            menu.addAction(
+                finet_icons.theme_icon("forward", theme, size=15),
+                T("t2t_forward_msg"),
+                lambda: self.on_forward_to_t2t(txt, "Fi.BayEvery"),
+            )
+        menu.exec(self.chat.mapToGlobal(pos))
+
+    def eventFilter(self, obj, event) -> bool:
+        if obj is self.input and event.type() == QEvent.Type.KeyPress and event.matches(QKeySequence.StandardKey.Paste):
+            cb = QApplication.clipboard()
+            mime = cb.mimeData() if cb is not None else None
+            files = extract_clipboard_files(mime)
+            if files:
+                self.attach_bar.add_paths([files[0]])
+                return True
+            if mime is not None and mime.hasText():
+                record_clipboard_text(mime.text(), source="paste")
+        return super().eventFilter(obj, event)
+
+    def dragEnterEvent(self, event) -> None:
+        if has_droppable_content(event.mimeData()):
+            event.acceptProposedAction()
+
+    def dropEvent(self, event) -> None:
+        data = event.mimeData()
+        files = [Path(u.toLocalFile()) for u in data.urls() if u.isLocalFile()] if data.hasUrls() else []
+        valid = [p for p in files if p.is_file()]
+        if valid:
+            event.acceptProposedAction()
+            self.attach_bar.add_paths([valid[0]])
+            return
+        if data.hasText():
+            event.acceptProposedAction()
+            self.input.insert(data.text())
+            self.input.setFocus()
+
+    def refresh_settings(self) -> None:
+        theme = getattr(self.account, "theme", "")
+        self.scroll_down_btn.set_theme(theme)
+        self.scroll_down_btn.set_feature_enabled(bool(getattr(self.account, "show_scroll_down_btn", True)))
+        self.attach_bar.set_theme(theme)
+
+    def _stage_file_path(self, file_path: Path, is_photo: bool | None = None) -> bool:
+        try:
+            if file_path.stat().st_size > BAYEVERY_MAX_ATTACHMENT_BYTES:
+                QMessageBox.warning(self, T("msg_err"), T("bay_attach_limit"))
+                return False
+            data = file_path.read_bytes()
+        except OSError as exc:
+            QMessageBox.warning(self, T("msg_err"), str(exc))
+            return False
+        if is_photo is None:
+            is_photo = file_path.suffix.lower() in PHOTO_SUFFIXES
+        self._pending_attach = {
+            "name": file_path.name,
+            "size": len(data),
+            "data_b64": base64.b64encode(data).decode("ascii"),
+            "is_photo": bool(is_photo),
+        }
+        return True
+
+    def _send_staged_attach(self) -> None:
+        paths = self.attach_bar.take_all()
+        if paths and self._stage_file_path(paths[0]):
+            self._send()
+
+    def _maybe_append_date_separator(self, ts: float | None = None) -> None:
+        stamp = float(ts or time.time())
+        key = date_key_for_ts(stamp)
+        if self._last_date_key == key:
+            return
+        self._last_date_key = key
+        self.chat.append(date_separator_html(format_date_separator(stamp)))
 
     def _prune_tick(self) -> None:
         if self.svc.prune_inactive():
@@ -117,6 +234,9 @@ class BayEveryView(QWidget):
         self.btn_attach.setText(T("attach"))
         self.btn_photo.setText(T("photo"))
         self.peers_label.setText(T("online_peers"))
+        self.scroll_down_btn.setToolTip(T("scroll_down_tip"))
+        self.scroll_down_btn.set_theme(getattr(self.account, "theme", ""))
+        self.attach_bar.set_theme(getattr(self.account, "theme", ""))
         self.refresh_network_label()
 
     def refresh_network_label(self) -> None:
@@ -171,6 +291,10 @@ class BayEveryView(QWidget):
         self._show_pending(file_path.name)
 
     def _send(self) -> None:
+        if not self._pending_attach and self.attach_bar.has_items():
+            paths = self.attach_bar.take_all()
+            if paths and not self._stage_file_path(paths[0]):
+                return
         text = str(self.input.text() or "").strip()
         if not text and not self._pending_attach:
             return
@@ -191,7 +315,12 @@ class BayEveryView(QWidget):
         self.input.clear()
         self._pending_attach = None
         self._show_pending("")
-        self.chat.append(nick_html(self.account.name, self.account.color, self.account.n_font, self.account.snpid) + f": {emoji_pack.render_for(self.account, text)}")
+        self._maybe_append_date_separator()
+        rendered = linkify_html(emoji_pack.render_for(self.account, text))
+        self.chat.append(
+            nick_html(self.account.name, self.account.color, self.account.n_font, self.account.snpid)
+            + f": {rendered}"
+        )
         if pending_attach:
             self._render_attachment(pending_attach)
 
@@ -215,6 +344,8 @@ class BayEveryView(QWidget):
             color = p.get("color", "#fff")
             font = p.get("n_font", "Verdana")
             text = str(p.get("text") or "")
+            self._maybe_append_date_separator(p.get("ts"))
+            rendered = linkify_html(emoji_pack.render_for(self.account, text))
             self.chat.append(
                 nick_html(
                     name,
@@ -223,7 +354,7 @@ class BayEveryView(QWidget):
                     p.get("sender_snpid", ""),
                     nid=str(p.get("sender_nid") or ""),
                 )
-                + f": {emoji_pack.render_for(self.account, text)}"
+                + f": {rendered}"
             )
             att = p.get("attachment")
             if att:
@@ -270,10 +401,17 @@ class BayEveryView(QWidget):
             self._open_profile(nid)
 
     def _handle_file_click(self, url) -> None:
-        """Handle profile and file clicks in chat."""
+        """Handle profile, Drop codes, HTTP links, and file clicks in chat."""
         url_str = url.toString()
+        drop_code = extract_drop_code(url_str)
+        if drop_code is not None:
+            self.drop_link_clicked.emit(drop_code)
+            return
         if url_str.startswith(PROFILE_HREF_PREFIX):
             self._open_profile_link(url_str)
+            return
+        if url.scheme() in ("http", "https"):
+            QDesktopServices.openUrl(url)
             return
         if url_str.startswith(("finet-file:", "file:")):
             try:

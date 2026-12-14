@@ -63,6 +63,8 @@ class NetworkThread(QThread):
     drop_history_changed = pyqtSignal(list)
     t2t_pin_changed = pyqtSignal(str, object)
     t2t_reaction_changed = pyqtSignal(str, str)
+    t2t_msg_deleted = pyqtSignal(str, str)
+    t2t_chat_cleared = pyqtSignal(str)
     device_revoked_self = pyqtSignal(str)
     device_sync = pyqtSignal(dict)
 
@@ -1103,6 +1105,19 @@ class NetworkThread(QThread):
             cid = str(cmd.get("contact_id") or "")
             if cid:
                 self.t2t_pin_changed.emit(cid, await self.db.t2t_pin_get(cid))
+        elif op == "delete_t2t_msg":
+            mid = str(cmd.get("msg_id") or "")
+            cid = str(cmd.get("contact_id") or "")
+            if mid:
+                await self.db.delete_message(mid)
+                await self.db.outbox_remove(mid)
+                if cid:
+                    self.t2t_msg_deleted.emit(cid, mid)
+        elif op == "clear_t2t_chat":
+            cid = str(cmd.get("contact_id") or "")
+            if cid:
+                await self.db.clear_messages(cid)
+                self.t2t_chat_cleared.emit(cid)
 
     async def _stream_t2t_file(self, cmd: Dict[str, Any]) -> None:
         """Read/send a transfer incrementally; never queue an entire file in RAM."""
@@ -1119,6 +1134,13 @@ class NetworkThread(QThread):
             with open(path, "rb") as stream:
                 sent_any = False
                 while chunk := stream.read(chunk_size):
+                    is_cancelled = cmd.get("is_cancelled")
+                    if callable(is_cancelled) and is_cancelled():
+                        self.t2t_file_progress.emit({
+                            "file_id": fid, "contact_id": contact_id, "name": name,
+                            "got": offset, "total": total or offset, "state": "cancelled",
+                        })
+                        return
                     t0 = time.monotonic()
                     sent_any = True
                     packet = cmd["packet_factory"](offset, chunk)

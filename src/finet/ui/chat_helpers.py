@@ -1,0 +1,184 @@
+"""Shared chat formatting, date separators, Drop linkification, and scroll-to-bottom button."""
+from __future__ import annotations
+
+import datetime
+import html
+import re
+import time
+from typing import Optional
+
+from PyQt6.QtCore import QEvent, QObject, QSize, Qt
+from PyQt6.QtWidgets import QTextBrowser, QToolButton, QWidget
+
+from finet.ui.i18n import T
+from finet.ui.icons import theme_icon
+
+_URL_RE = re.compile(
+    r"(?P<url>(?:https?://[^\s<>'\"`]+)|(?:finet://drop/[A-Za-z0-9_.\-:=+/?&%#]+))",
+    re.IGNORECASE,
+)
+
+
+def date_key_for_ts(ts: float) -> str:
+    """Return local YYYY-MM-DD key for grouping messages by calendar day."""
+    try:
+        dt = datetime.datetime.fromtimestamp(float(ts or time.time()))
+    except (OSError, ValueError, TypeError, OverflowError):
+        dt = datetime.datetime.now()
+    return dt.strftime("%Y-%m-%d")
+
+
+def format_date_separator(ts: float, now: Optional[float] = None) -> str:
+    """Return 'Сегодня'/'Today' if today, otherwise DD.MM.YYYY (never 'Yesterday')."""
+    try:
+        dt = datetime.datetime.fromtimestamp(float(ts or time.time())).date()
+    except (OSError, ValueError, TypeError, OverflowError):
+        dt = datetime.date.today()
+    ref = (
+        datetime.datetime.fromtimestamp(float(now)).date()
+        if now is not None
+        else datetime.date.today()
+    )
+    if dt == ref:
+        return T("date_today")
+    return dt.strftime("%d.%m.%Y")
+
+
+def date_separator_html(label: str) -> str:
+    """Render a subtle centered calendar date divider for QTextBrowser feeds."""
+    safe = html.escape(str(label or ""))
+    return (
+        f"<div align='center' style='margin:8px 0 6px 0;'>"
+        f"<span style='color:#8b8f98;font-size:11px;padding:2px 10px;"
+        f"border-radius:8px;background:rgba(128,128,128,0.14);'>{safe}</span>"
+        f"</div>"
+    )
+
+
+def linkify_html(escaped_text: str) -> str:
+    """Convert http(s):// and finet://drop/... substrings outside HTML tags/anchors."""
+    raw = str(escaped_text or "")
+
+    def _sub(match: re.Match) -> str:
+        url = match.group("url")
+        trimmed = url.rstrip(".,;:!?)")
+        tail = url[len(trimmed) :]
+        href = html.escape(html.unescape(trimmed), quote=True)
+        return f"<a href='{href}'>{trimmed}</a>{tail}"
+
+    parts = re.split(r"(<[^>]+>)", raw)
+    in_anchor = False
+    out = []
+    for part in parts:
+        if not part:
+            continue
+        if part.startswith("<") and part.endswith(">"):
+            low = part.lower()
+            if low.startswith("<a ") or low == "<a>":
+                in_anchor = True
+            elif low.startswith("</a"):
+                in_anchor = False
+            out.append(part)
+        elif in_anchor:
+            out.append(part)
+        else:
+            out.append(_URL_RE.sub(_sub, part))
+    return "".join(out)
+
+
+def extract_drop_code(url_str: str) -> Optional[str]:
+    """Return the Fi.Drop code from a ``finet://drop/<code>`` URI, or None."""
+    s = str(url_str or "").strip()
+    if s.lower().startswith("finet://drop/"):
+        return s[len("finet://drop/") :].strip("/")
+    return None
+
+
+class ScrollDownButton(QToolButton):
+    """Floating circular scroll-to-bottom button anchored inside a QTextBrowser."""
+
+    def __init__(self, browser: QTextBrowser, theme: str = "", parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent or browser)
+        self._browser = browser
+        self._theme = theme
+        self._enabled = True
+        self._unread = 0
+        self.setFixedSize(36, 36)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip(T("scroll_down_tip"))
+        self.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self._apply_icon()
+        self.clicked.connect(self.scroll_to_bottom)
+        self._browser.verticalScrollBar().valueChanged.connect(lambda _v: self.sync_visibility())
+        self._browser.verticalScrollBar().rangeChanged.connect(lambda _a, _b: self.sync_visibility())
+        self._browser.installEventFilter(self)
+        self._reposition()
+        self.sync_visibility()
+
+    def set_theme(self, theme: str) -> None:
+        self._theme = theme
+        self._apply_icon()
+
+    def _apply_icon(self) -> None:
+        self.setIcon(theme_icon("scroll_down", self._theme, size=18))
+        self.setIconSize(QSize(18, 18))
+        if self._unread > 0:
+            self.setText(str(min(99, self._unread)))
+            self.setFixedSize(52, 36)
+        else:
+            self.setText("")
+            self.setFixedSize(36, 36)
+        self.setStyleSheet(
+            "QToolButton{border-radius:18px;border:1px solid rgba(255,255,255,0.22);"
+            "background:rgba(24,28,36,0.88);color:#f8fafc;font-weight:700;padding:4px;}"
+            "QToolButton:hover{background:rgba(34,211,238,0.28);}"
+        )
+        self._reposition()
+
+    def set_feature_enabled(self, enabled: bool) -> None:
+        self._enabled = bool(enabled)
+        self.sync_visibility()
+
+    def bump_unread(self) -> None:
+        if not self.is_at_bottom():
+            self._unread += 1
+            self._apply_icon()
+            self.sync_visibility()
+
+    def clear_unread(self) -> None:
+        if self._unread:
+            self._unread = 0
+            self._apply_icon()
+
+    def is_at_bottom(self) -> bool:
+        sb = self._browser.verticalScrollBar()
+        return sb.value() >= max(0, sb.maximum() - 24)
+
+    def scroll_to_bottom(self) -> None:
+        sb = self._browser.verticalScrollBar()
+        sb.setValue(sb.maximum())
+        self.clear_unread()
+        self.sync_visibility()
+
+    def _reposition(self) -> None:
+        bw = self._browser.viewport().width() if self._browser.viewport() else self._browser.width()
+        bh = self._browser.viewport().height() if self._browser.viewport() else self._browser.height()
+        self.move(max(4, bw - self.width() - 14), max(4, bh - self.height() - 14))
+        self.raise_()
+
+    def sync_visibility(self) -> None:
+        if not self._enabled:
+            self.setVisible(False)
+            return
+        at_bottom = self.is_at_bottom()
+        if at_bottom:
+            self._unread = 0
+            self.setText("")
+            self.setFixedSize(36, 36)
+        self._reposition()
+        self.setVisible(not at_bottom)
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:
+        if obj is self._browser and event.type() == QEvent.Type.Resize:
+            self._reposition()
+        return super().eventFilter(obj, event)

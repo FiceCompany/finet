@@ -1,29 +1,35 @@
 """Main hub after authentication."""
 from __future__ import annotations
 
+import json
 import logging
+import os
 import time
 from pathlib import Path
 
 from typing import List
 
 from PyQt6.QtCore import QSize, Qt, QEvent, QTimer, pyqtSignal
-from PyQt6.QtGui import QColor, QCursor, QIcon, QPainter, QPixmap
+from PyQt6.QtGui import QColor, QCursor, QIcon, QKeySequence, QPainter, QPixmap, QShortcut
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
     QColorDialog,
     QComboBox,
+    QDialog,
     QFileDialog,
     QFontComboBox,
     QFormLayout,
     QFrame,
     QGroupBox,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
+    QListWidget,
     QMenu,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QScrollArea,
     QSystemTrayIcon,
@@ -43,6 +49,7 @@ from finet.core.account import (
     clean_mood_label,
     clean_status,
     notification_allowed,
+    save_account,
     unlock_peer_private,
     update_mutable_profile,
 )
@@ -55,6 +62,12 @@ from finet.core.audio import (
     sounds_in,
     validate_sound,
 )
+from finet.core.backup import (
+    build_backup_payload,
+    create_backup,
+    read_backup_json,
+    restore_backup,
+)
 from finet.core.config import (
     DOWNLOADS_DIR,
     ICONS_DIR,
@@ -66,6 +79,7 @@ from finet.core.config import (
     TRANSPORT_SERVER,
     set_custom_ice_servers,
 )
+from finet.version import VERSION as APP_VERSION
 from finet.network.thread import NetworkThread
 from finet.services.bayevery_service import BayEveryService
 from finet.services.board_service import BoardService
@@ -117,8 +131,11 @@ from finet.ui.themes import (
 )
 from finet.ui import emoji_pack
 from finet.ui import icons as finet_icons
+from finet.ui.clipboard_history import ClipboardHistoryDialog, ClipboardHistoryManager
 from finet.ui.games import FavoriteGamesEditor
+from finet.ui.lock_screen import LockDialog
 from finet.ui.unsaved import UnsavedBar, confirm_unsaved
+from finet.ui.whats_new import WhatsNewDialog
 from finet.ui.widgets import AvatarWidget, BannerWidget, ProfileHeader, display_color
 from finet.ui.widgets.audio import play_audio_file
 
@@ -142,18 +159,37 @@ class SettingsTab(QWidget):
         super().__init__(parent)
         self.account = account
         self.password = password
+        self.network = network
         self.on_language_changed = on_language_changed
         self.on_connections_tab_changed = on_connections_tab_changed
-        self._scroll = QScrollArea(self)
-        self._scroll.setWidgetResizable(True)
-        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self._content = QWidget()
-        self._layout = QFormLayout(self._content)
-        self._scroll.setWidget(self._content)
+        self.settings_tabs = QTabWidget(self)
+        self._label_keys = []
+
+        def _make_subtab():
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            scroll.setFrameShape(QFrame.Shape.NoFrame)
+            page = QWidget()
+            form = QFormLayout(page)
+            scroll.setWidget(page)
+            return scroll, form
+
+        self._tab_general_scroll, self._layout_general = _make_subtab()
+        self._tab_notify_scroll, self._layout_notify = _make_subtab()
+        self._tab_chats_scroll, self._layout_chats = _make_subtab()
+        self._tab_privacy_scroll, self._layout_privacy = _make_subtab()
+        self._tab_recovery_scroll, self._layout_recovery = _make_subtab()
+        self._layout = self._layout_general
+
+        self.settings_tabs.addTab(self._tab_general_scroll, T("settings_tab_general"))
+        self.settings_tabs.addTab(self._tab_notify_scroll, T("settings_tab_notify_keys"))
+        self.settings_tabs.addTab(self._tab_chats_scroll, T("settings_tab_chats_emoji"))
+        self.settings_tabs.addTab(self._tab_privacy_scroll, T("settings_tab_privacy_devices"))
+        self.settings_tabs.addTab(self._tab_recovery_scroll, T("settings_tab_recovery"))
+
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
-        outer.addWidget(self._scroll)
-        self._label_keys = []
+        outer.addWidget(self.settings_tabs, 1)
 
         self.theme = QComboBox()
         self._reload_theme_choices(select=str(getattr(account, "theme", "") or ""))
@@ -182,8 +218,18 @@ class SettingsTab(QWidget):
         self.chk_t2t_status_tabs.setChecked(bool(getattr(account, "t2t_status_tabs", True)))
         self.chk_compacted_mode = QCheckBox(T("compacted_mode_toggle"))
         self.chk_compacted_mode.setChecked(bool(getattr(account, "compacted_mode", False)))
+        self.chk_scroll_down_btn = QCheckBox(T("show_scroll_down_toggle"))
+        self.chk_scroll_down_btn.setChecked(bool(getattr(account, "show_scroll_down_btn", True)))
         self.voice_note_key = QLineEdit(str(getattr(account, "voice_note_key", "V") or "V"))
         self.voice_note_key.setMaxLength(12)
+        self.chk_lock_hotkey = QCheckBox(T("lock_hotkey_enable"))
+        self.chk_lock_hotkey.setChecked(bool(getattr(account, "lock_hotkey_enabled", True)))
+        self.lock_hotkey_edit = QLineEdit(str(getattr(account, "lock_hotkey", "Ctrl+L") or "Ctrl+L"))
+        self.lock_hotkey_edit.setMaxLength(32)
+        self.chk_clip_hotkey = QCheckBox(T("clip_hotkey_enable"))
+        self.chk_clip_hotkey.setChecked(bool(getattr(account, "clipboard_history_enabled", True)))
+        self.clip_hotkey_edit = QLineEdit(str(getattr(account, "clipboard_hotkey", "Ctrl+Shift+V") or "Ctrl+Shift+V"))
+        self.clip_hotkey_edit.setMaxLength(32)
         self.app_icon = QComboBox()
         self.app_icon.setIconSize(QSize(20, 20))
         self.btn_icon = QPushButton(T("app_icon_add"))
@@ -231,37 +277,58 @@ class SettingsTab(QWidget):
         self._build_gif_group(account)
         self._build_emoji_group(account)
         self._build_devices_group(account)
+        self._build_blocked_group()
+        self._build_recovery_group()
         self.account_devices = AccountDevicesBox(account, password, network=network)
         self.unsaved = UnsavedBar(self._save)
 
-        self._add_row("nid_label", self.nid)
-        self._add_row("linklocal_label", self.linklocal)
-        self._add_row("theme", theme_row)
-        self._add_row("lang", self.lang)
-        self._add_row("interface_font", self.interface_font)
-        self._add_row("app_icon", icon_row)
-        self._layout.addRow(self.connections_tab)
-        self._layout.addRow(self.chk_minimize_to_tray)
-        self._layout.addRow(self.chk_show_media_history)
-        self._layout.addRow(self.chk_t2t_status_tabs)
-        self._layout.addRow(self.chk_compacted_mode)
-        self._add_row("voice_note_key_label", self.voice_note_key)
-        self._add_row("notify_sound", notify_row)
-        self._add_row("call_sound", call_row)
-        self._layout.addRow(self.notify_box)
-        self._add_row("downloads_dir", downloads_row)
-        self._layout.addRow(self.gif_box)
-        self._layout.addRow(self.emoji_box)
-        self._layout.addRow(self.devices_box)
-        self._layout.addRow(self.account_devices)
-        self._layout.addRow(info_row)
-        self._layout.addRow(self.unsaved)
-        self._layout.addRow(self.btn_save)
+        # Sub-tab 0: General
+        self._add_row("nid_label", self.nid, form=self._layout_general)
+        self._add_row("linklocal_label", self.linklocal, form=self._layout_general)
+        self._add_row("theme", theme_row, form=self._layout_general)
+        self._add_row("lang", self.lang, form=self._layout_general)
+        self._add_row("interface_font", self.interface_font, form=self._layout_general)
+        self._add_row("app_icon", icon_row, form=self._layout_general)
+        self._layout_general.addRow(self.connections_tab)
+        self._layout_general.addRow(self.chk_minimize_to_tray)
+        self._layout_general.addRow(self.chk_show_media_history)
+        self._layout_general.addRow(self.chk_t2t_status_tabs)
+        self._layout_general.addRow(self.chk_compacted_mode)
+        self._layout_general.addRow(self.chk_scroll_down_btn)
+        self._layout_general.addRow(info_row)
+
+        # Sub-tab 1: Notifications & Keys
+        self._layout_notify.addRow(self.notify_box)
+        self._add_row("notify_sound", notify_row, form=self._layout_notify)
+        self._add_row("call_sound", call_row, form=self._layout_notify)
+        self._add_row("voice_note_key_label", self.voice_note_key, form=self._layout_notify)
+        self._layout_notify.addRow(self.chk_lock_hotkey)
+        self._add_row("lock_hotkey_label", self.lock_hotkey_edit, form=self._layout_notify)
+        self._layout_notify.addRow(self.chk_clip_hotkey)
+        self._add_row("clip_hotkey_label", self.clip_hotkey_edit, form=self._layout_notify)
+
+        # Sub-tab 2: Chats & Emoji
+        self._add_row("downloads_dir", downloads_row, form=self._layout_chats)
+        self._layout_chats.addRow(self.gif_box)
+        self._layout_chats.addRow(self.emoji_box)
+
+        # Sub-tab 3: Privacy & Devices
+        self._layout_privacy.addRow(self.devices_box)
+        self._layout_privacy.addRow(self.account_devices)
+        self._layout_privacy.addRow(self.blocked_group)
+
+        # Sub-tab 4: Recovery (.fibackup)
+        self._layout_recovery.addRow(self.backup_group)
+
+        outer.addWidget(self.unsaved)
+        outer.addWidget(self.btn_save)
 
         self.unsaved.watch(
             self.theme, self.lang, self.interface_font, self.app_icon,
             self.chk_minimize_to_tray, self.chk_show_media_history,
-            self.chk_t2t_status_tabs, self.chk_compacted_mode, self.voice_note_key,
+            self.chk_t2t_status_tabs, self.chk_compacted_mode, self.chk_scroll_down_btn,
+            self.voice_note_key, self.chk_lock_hotkey, self.lock_hotkey_edit,
+            self.chk_clip_hotkey, self.clip_hotkey_edit,
             self.notify, self.call_sound,
             self.chk_notify_enabled, self.chk_notify_t2t, self.chk_notify_calls,
             self.chk_notify_servers, self.chk_notify_fields,
@@ -619,12 +686,164 @@ class SettingsTab(QWidget):
                 original(event)
         return handler
 
-    def _add_row(self, key: str, field, fallback: str = "") -> None:
+    def _add_row(self, key: str, field, fallback: str = "", form: QFormLayout | None = None) -> None:
         label = QLabel(T(key))
         if label.text() == key and fallback:
             label.setText(fallback)
         self._label_keys.append((key, label, fallback))
-        self._layout.addRow(label, field)
+        (form or self._layout).addRow(label, field)
+
+    def _build_blocked_group(self) -> None:
+        self.blocked_group = QGroupBox(T("blocked_list_label"))
+        lay = QVBoxLayout(self.blocked_group)
+        self.blocked_list = QListWidget()
+        self.blocked_list.setMaximumHeight(110)
+        self.btn_unblock_contact = QPushButton(T("t2t_unblock_user"))
+        self.btn_unblock_contact.setIcon(
+            finet_icons.theme_icon("block", getattr(self.account, "theme", ""), size=14)
+        )
+        self.btn_unblock_contact.clicked.connect(self._unblock_selected)
+        lay.addWidget(self.blocked_list)
+        lay.addWidget(self.btn_unblock_contact)
+        self.refresh_blocked_list()
+
+    def refresh_blocked_list(self) -> None:
+        if not hasattr(self, "blocked_list"):
+            return
+        self.blocked_list.clear()
+        blocked = [str(x).strip() for x in (getattr(self.account, "blocked_nids", None) or []) if str(x).strip()]
+        if not blocked:
+            self.blocked_list.addItem(T("blocked_none"))
+            self.btn_unblock_contact.setEnabled(False)
+            return
+        self.btn_unblock_contact.setEnabled(True)
+        for nid in blocked:
+            self.blocked_list.addItem(nid)
+
+    def _unblock_selected(self) -> None:
+        item = self.blocked_list.currentItem()
+        if item is None:
+            return
+        nid = str(item.text() or "").strip()
+        blocked = [str(x).strip() for x in (getattr(self.account, "blocked_nids", None) or []) if str(x).strip()]
+        if nid not in blocked:
+            return
+        self.account.blocked_nids = [x for x in blocked if x != nid]
+        try:
+            save_account(self.account, self.password)
+        except Exception:
+            logger.debug("save_account on unblock failed", exc_info=True)
+        self.refresh_blocked_list()
+
+    def _build_recovery_group(self) -> None:
+        theme = getattr(self.account, "theme", "")
+        self.backup_group = QGroupBox(T("backup_title"))
+        lay = QVBoxLayout(self.backup_group)
+        self.backup_hint = QLabel(T("backup_hint"))
+        self.backup_hint.setWordWrap(True)
+        self.backup_hint.setStyleSheet("color: palette(mid);")
+        lay.addWidget(self.backup_hint)
+        row = QHBoxLayout()
+        self.btn_backup_create = QPushButton(T("backup_create_btn"))
+        self.btn_backup_create.setIcon(finet_icons.theme_icon("backup", theme, size=15))
+        self.btn_backup_create.clicked.connect(self._create_fibackup)
+        self.btn_backup_restore = QPushButton(T("backup_restore_btn"))
+        self.btn_backup_restore.setIcon(finet_icons.theme_icon("refresh", theme, size=15))
+        self.btn_backup_restore.clicked.connect(self._restore_fibackup)
+        self.btn_backup_read_json = QPushButton(T("backup_read_json_btn"))
+        self.btn_backup_read_json.setIcon(finet_icons.theme_icon("eye", theme, size=15))
+        self.btn_backup_read_json.clicked.connect(self._read_fibackup_json)
+        for btn in (self.btn_backup_create, self.btn_backup_restore, self.btn_backup_read_json):
+            row.addWidget(btn)
+        row.addStretch(1)
+        lay.addLayout(row)
+
+    def _ask_backup_password(self) -> str:
+        pw, ok = QInputDialog.getText(
+            self,
+            T("backup_title"),
+            T("backup_pw_prompt"),
+            QLineEdit.EchoMode.Password,
+        )
+        return pw if ok and pw else ""
+
+    def _create_fibackup(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(
+            self, T("backup_create_btn"), f"{self.account.name}.fibackup", "FiBackup (*.fibackup)"
+        )
+        if not path:
+            return
+        pw = self._ask_backup_password()
+        if not pw:
+            return
+        try:
+            payload = build_backup_payload(self.account)
+            out = create_backup(Path(path), payload, pw)
+            QMessageBox.information(self, T("backup_title"), T("backup_saved_ok", path=str(out)))
+        except Exception as exc:
+            QMessageBox.warning(self, T("msg_err"), T("backup_err", err=str(exc)))
+
+    def _restore_fibackup(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, T("backup_restore_btn"), "", "FiBackup (*.fibackup);;All files (*)"
+        )
+        if not path:
+            return
+        pw = self._ask_backup_password()
+        if not pw:
+            return
+        try:
+            payload = read_backup_json(Path(path), pw)
+            restore_backup(self.account, payload, self.password)
+            self.refresh_blocked_list()
+            QMessageBox.information(self, T("backup_title"), T("backup_restored_ok"))
+            self.settings_saved.emit()
+        except Exception as exc:
+            QMessageBox.warning(self, T("msg_err"), T("backup_err", err=str(exc)))
+
+    def _read_fibackup_json(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, T("backup_read_json_btn"), "", "FiBackup (*.fibackup);;All files (*)"
+        )
+        if not path:
+            return
+        pw = self._ask_backup_password()
+        if not pw:
+            return
+        try:
+            payload = read_backup_json(Path(path), pw)
+        except Exception as exc:
+            QMessageBox.warning(self, T("msg_err"), T("backup_err", err=str(exc)))
+            return
+        pretty = json.dumps(payload, ensure_ascii=False, indent=2)
+        dlg = QDialog(self)
+        dlg.setWindowTitle(T("backup_json_title"))
+        dlg.resize(620, 460)
+        lay = QVBoxLayout(dlg)
+        view = QPlainTextEdit()
+        view.setReadOnly(True)
+        view.setPlainText(pretty)
+        lay.addWidget(view, 1)
+        btns = QHBoxLayout()
+        btn_dl = QPushButton(T("backup_download_json"))
+        btn_dl.setIcon(finet_icons.theme_icon("backup", getattr(self.account, "theme", ""), size=14))
+
+        def _save_json() -> None:
+            out, _ = QFileDialog.getSaveFileName(
+                dlg, T("backup_download_json"), f"{self.account.name}.fibackup.json", "JSON (*.json)"
+            )
+            if out:
+                Path(out).write_text(pretty, encoding="utf-8")
+                QMessageBox.information(dlg, T("backup_title"), T("backup_json_saved", path=out))
+
+        btn_dl.clicked.connect(_save_json)
+        btn_close = QPushButton(T("btn_close"))
+        btn_close.clicked.connect(dlg.accept)
+        btns.addWidget(btn_dl)
+        btns.addStretch(1)
+        btns.addWidget(btn_close)
+        lay.addLayout(btns)
+        dlg.exec()
 
     @staticmethod
     def _row_with_button(field, button) -> QWidget:
@@ -693,6 +912,22 @@ class SettingsTab(QWidget):
         self.chk_show_media_history.setText(T("show_media_history_toggle"))
         self.chk_t2t_status_tabs.setText(T("t2t_status_tabs_toggle"))
         self.chk_compacted_mode.setText(T("compacted_mode_toggle"))
+        self.chk_scroll_down_btn.setText(T("show_scroll_down_toggle"))
+        self.chk_lock_hotkey.setText(T("lock_hotkey_enable"))
+        self.chk_clip_hotkey.setText(T("clip_hotkey_enable"))
+        self.settings_tabs.setTabText(0, T("settings_tab_general"))
+        self.settings_tabs.setTabText(1, T("settings_tab_notify_keys"))
+        self.settings_tabs.setTabText(2, T("settings_tab_chats_emoji"))
+        self.settings_tabs.setTabText(3, T("settings_tab_privacy_devices"))
+        self.settings_tabs.setTabText(4, T("settings_tab_recovery"))
+        self.blocked_group.setTitle(T("blocked_list_label"))
+        self.btn_unblock_contact.setText(T("t2t_unblock_user"))
+        self.refresh_blocked_list()
+        self.backup_group.setTitle(T("backup_title"))
+        self.backup_hint.setText(T("backup_hint"))
+        self.btn_backup_create.setText(T("backup_create_btn"))
+        self.btn_backup_restore.setText(T("backup_restore_btn"))
+        self.btn_backup_read_json.setText(T("backup_read_json_btn"))
         self.notify_box.setTitle(T("notify_group"))
         self.chk_notify_enabled.setText(T("notify_enable_all"))
         self.chk_notify_t2t.setText(T("notify_src_t2t"))
@@ -898,7 +1133,12 @@ class SettingsTab(QWidget):
                 show_media_history=self.chk_show_media_history.isChecked(),
                 t2t_status_tabs=self.chk_t2t_status_tabs.isChecked(),
                 compacted_mode=self.chk_compacted_mode.isChecked(),
+                show_scroll_down_btn=self.chk_scroll_down_btn.isChecked(),
                 voice_note_key=(self.voice_note_key.text().strip() or "V").upper(),
+                lock_hotkey_enabled=self.chk_lock_hotkey.isChecked(),
+                lock_hotkey=(self.lock_hotkey_edit.text().strip() or "Ctrl+L"),
+                clipboard_history_enabled=self.chk_clip_hotkey.isChecked(),
+                clipboard_hotkey=(self.clip_hotkey_edit.text().strip() or "Ctrl+Shift+V"),
                 downloads_dir=self.downloads_dir.text().strip(),
                 emoji_pack=str(self.emoji_pack.currentData() or ""),
                 connections_tab=self.connections_tab.isChecked(),
@@ -1441,7 +1681,19 @@ class MainHub(QWidget):
         head.addWidget(self.profile, 1)
         head.addWidget(self.net_pulse)
         head.addWidget(self.net_status)
+        theme_name = getattr(account, "theme", "")
+        self.btn_dnd = QPushButton(T("dnd_btn"))
+        self.btn_dnd.setCheckable(True)
+        self.btn_dnd.setChecked(bool(getattr(account, "dnd_mode", False)))
+        self.btn_dnd.setIcon(finet_icons.theme_icon("dnd", theme_name, size=15))
+        self.btn_dnd.toggled.connect(self._set_dnd_mode)
+        head.addWidget(self.btn_dnd)
+        self.btn_lock = QPushButton(T("lock_btn"))
+        self.btn_lock.setIcon(finet_icons.theme_icon("lock", theme_name, size=15))
+        self.btn_lock.clicked.connect(self.lock_window)
+        head.addWidget(self.btn_lock)
         self.btn_media_history = QPushButton(T("media_history_btn"))
+        self.btn_media_history.setIcon(finet_icons.theme_icon("history", theme_name, size=15))
         self.btn_media_history.clicked.connect(self._open_media_history)
         self.btn_media_history.setVisible(bool(getattr(account, "show_media_history", True)))
         head.addWidget(self.btn_media_history)
@@ -1505,7 +1757,7 @@ class MainHub(QWidget):
             password=self.password,
         )
 
-        self.t2t_view = T2TView(account, self.network, self.t2t_svc)
+        self.t2t_view = T2TView(account, self.network, self.t2t_svc, password=self.password)
         self.bay_view = BayEveryView(account, self.bay_svc)
         self.servers_view = ServersView(
             account, self.network, self.server_svc, self.board_svc, password=self.password
@@ -1524,6 +1776,14 @@ class MainHub(QWidget):
             on_connections_tab_changed=self._set_connections_tab_visible,
             network=self.network,
         )
+        self.t2t_view._on_blocked_changed = self.settings.refresh_blocked_list
+        self.servers_view.on_forward_to_t2t = self._forward_to_t2t
+        self.bay_view.on_forward_to_t2t = self._forward_to_t2t
+        self.t2t_view.drop_link_clicked.connect(self._open_drop_code)
+        self.servers_view.drop_link_clicked.connect(self._open_drop_code)
+        self.bay_view.drop_link_clicked.connect(self._open_drop_code)
+        self.clipboard_manager = ClipboardHistoryManager.install_global(self)
+        self.clipboard_manager.set_enabled(bool(getattr(account, "clipboard_history_enabled", True)))
         self.profile_settings = ProfileSettingsTab(
             account, password, on_profile_saved=self._on_profile_saved
         )
@@ -1572,6 +1832,11 @@ class MainHub(QWidget):
         self.t2t_view.call_activity_changed.connect(self._on_call_activity)
         self.servers_view.media_activity_changed.connect(self._refresh_active_bar)
         self.server_svc.notifier = self._notify_tray
+        self._tab_shortcuts: list[QShortcut] = []
+        self._lock_shortcut: QShortcut | None = None
+        self._clip_shortcut: QShortcut | None = None
+        self._setup_shortcuts()
+        QTimer.singleShot(500, self._maybe_show_whats_new)
 
     def _on_tab_changed(self, index: int) -> None:
         """Landing on the chat tab is looking at the conversation."""
@@ -1630,6 +1895,12 @@ class MainHub(QWidget):
         act_notify.setChecked(bool(getattr(self.account, "notify_enabled", True)))
         act_notify.toggled.connect(self._toggle_notifications_from_tray)
         self._tray_notify_action = act_notify
+        act_dnd = menu.addAction(T("dnd_tray"))
+        act_dnd.setCheckable(True)
+        act_dnd.setChecked(bool(getattr(self.account, "dnd_mode", False)))
+        act_dnd.toggled.connect(getattr(self, "_set_dnd_mode", lambda *_: None))
+        self._tray_dnd_action = act_dnd
+        act_lock = menu.addAction(T("lock_btn"), getattr(self, "lock_window", lambda: None))
         menu.addSeparator()
         act_quit = menu.addAction(T("tray_quit"), self._quit_from_tray)
         self._tray_menu = menu
@@ -1643,6 +1914,8 @@ class MainHub(QWidget):
             (act_net, "tab_network"),
             (act_copy_nid, "tray_copy_nid"),
             (act_notify, "tray_notifications"),
+            (act_dnd, "dnd_tray"),
+            (act_lock, "lock_btn"),
             (act_quit, "tray_quit"),
         )
         tray.setContextMenu(menu)
@@ -1894,8 +2167,10 @@ class MainHub(QWidget):
         src = str(source or "t2t").strip().lower()
         key = "notify_from_call" if src == "calls" else "notify_from_message"
         line = T(key, who=str(who or T("member_unknown")))
+        if src == "mention":
+            line = f"@{T('mention_self_badge')}: {line}"
         MainHub._show_toast(self, line, src)
-        if src in ("servers", "fields", "local"):
+        if src in ("servers", "fields", "local", "mention"):
             try:
                 name = str(getattr(self.account, "notify_sound", "") or "")
                 path = SOUNDS_DIR / (name or DEFAULT_NOTIFY_SOUND)
@@ -1942,6 +2217,7 @@ class MainHub(QWidget):
             "calls": getattr(self, "t2t_view", None),
             "servers": getattr(self, "servers_view", None),
             "fields": getattr(self, "fields_view", None),
+            "mention": getattr(self, "servers_view", None),
         }.get(source)
         if target is None:
             return
@@ -2239,7 +2515,13 @@ class MainHub(QWidget):
             if index >= 0:
                 self.tabs.setTabText(index, T(key))
         self._apply_tab_icons()
+        theme_name = getattr(self.account, "theme", "")
+        self.btn_dnd.setText(T("dnd_btn"))
+        self.btn_dnd.setIcon(finet_icons.theme_icon("dnd", theme_name, size=15))
+        self.btn_lock.setText(T("lock_btn"))
+        self.btn_lock.setIcon(finet_icons.theme_icon("lock", theme_name, size=15))
         self.btn_media_history.setText(T("media_history_btn"))
+        self.btn_media_history.setIcon(finet_icons.theme_icon("history", theme_name, size=15))
         self.btn_about.setText(T("about_us"))
         self.settings.retranslate()
         self.profile_settings.retranslate()
@@ -2332,9 +2614,134 @@ class MainHub(QWidget):
     def _on_settings_saved(self) -> None:
         self.btn_media_history.setVisible(bool(getattr(self.account, "show_media_history", True)))
         self._refresh_tray_unread()
-        refresh = getattr(self.t2t_view, "refresh_settings", None)
-        if refresh:
-            refresh()
+        self._rebind_dynamic_shortcuts()
+        if hasattr(self, "clipboard_manager"):
+            self.clipboard_manager.set_enabled(
+                bool(getattr(self.account, "clipboard_history_enabled", True))
+            )
+        theme_name = getattr(self.account, "theme", "")
+        self.btn_dnd.setIcon(finet_icons.theme_icon("dnd", theme_name, size=15))
+        self.btn_lock.setIcon(finet_icons.theme_icon("lock", theme_name, size=15))
+        self.btn_media_history.setIcon(finet_icons.theme_icon("history", theme_name, size=15))
+        for view in (self.t2t_view, self.bay_view):
+            refresh = getattr(view, "refresh_settings", None)
+            if refresh:
+                refresh()
+
+    def _setup_shortcuts(self) -> None:
+        for num in range(1, 9):
+            sc = QShortcut(QKeySequence(f"Ctrl+Alt+{num}"), self)
+            sc.setContext(Qt.ShortcutContext.WindowShortcut)
+            sc.activated.connect(lambda n=num: self._switch_tab_by_number(n))
+            self._tab_shortcuts.append(sc)
+        self._rebind_dynamic_shortcuts()
+
+    def _rebind_dynamic_shortcuts(self) -> None:
+        for attr in ("_lock_shortcut", "_clip_shortcut"):
+            old = getattr(self, attr, None)
+            if old is not None:
+                old.setEnabled(False)
+                old.deleteLater()
+                setattr(self, attr, None)
+        if bool(getattr(self.account, "lock_hotkey_enabled", True)):
+            seq = str(getattr(self.account, "lock_hotkey", "Ctrl+L") or "Ctrl+L").strip() or "Ctrl+L"
+            sc_lock = QShortcut(QKeySequence(seq), self)
+            sc_lock.setContext(Qt.ShortcutContext.WindowShortcut)
+            sc_lock.activated.connect(self.lock_window)
+            self._lock_shortcut = sc_lock
+        if bool(getattr(self.account, "clipboard_history_enabled", True)):
+            seq_c = str(getattr(self.account, "clipboard_hotkey", "Ctrl+Shift+V") or "Ctrl+Shift+V").strip() or "Ctrl+Shift+V"
+            sc_clip = QShortcut(QKeySequence(seq_c), self)
+            sc_clip.setContext(Qt.ShortcutContext.WindowShortcut)
+            sc_clip.activated.connect(self.open_clipboard_history)
+            self._clip_shortcut = sc_clip
+
+    def _switch_tab_by_number(self, number: int) -> None:
+        order = (
+            self.t2t_view,
+            self.bay_view,
+            self.servers_view,
+            self.fields_view,
+            self.drop_view,
+            self.network_tab,
+            self.settings,
+            self.profile_settings,
+        )
+        idx = int(number) - 1
+        if 0 <= idx < len(order):
+            tab_index = self.tabs.indexOf(order[idx])
+            if tab_index >= 0:
+                self.tabs.setCurrentIndex(tab_index)
+
+    def _set_dnd_mode(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        self.account.dnd_mode = enabled
+        if self.btn_dnd.isChecked() != enabled:
+            self.btn_dnd.blockSignals(True)
+            self.btn_dnd.setChecked(enabled)
+            self.btn_dnd.blockSignals(False)
+        tray_act = getattr(self, "_tray_dnd_action", None)
+        if tray_act is not None and tray_act.isChecked() != enabled:
+            tray_act.blockSignals(True)
+            tray_act.setChecked(enabled)
+            tray_act.blockSignals(False)
+        try:
+            update_mutable_profile(self.account, self.password, dnd_mode=enabled)
+        except Exception:
+            logger.debug("saving dnd_mode failed", exc_info=True)
+
+    def lock_window(self) -> None:
+        dlg = LockDialog(self.account, self.password, theme=getattr(self.account, "theme", ""), parent=self)
+        dlg.exec()
+
+    def open_clipboard_history(self) -> None:
+        if not hasattr(self, "clipboard_manager"):
+            return
+
+        def _insert(text: str) -> None:
+            w = self.tabs.currentWidget()
+            inp = getattr(w, "input", None)
+            if inp is not None and hasattr(inp, "insert"):
+                inp.insert(text)
+                inp.setFocus()
+
+        dlg = ClipboardHistoryDialog(
+            self.clipboard_manager,
+            theme=getattr(self.account, "theme", ""),
+            on_insert=_insert,
+            parent=self,
+        )
+        dlg.exec()
+
+    def _open_drop_code(self, code: str) -> None:
+        idx = self.tabs.indexOf(self.drop_view)
+        if idx >= 0:
+            self.tabs.setCurrentIndex(idx)
+        self.drop_view.prefill_receive_code(code)
+
+    def _forward_to_t2t(self, text: str, source_label: str = "") -> None:
+        idx = self.tabs.indexOf(self.t2t_view)
+        if idx >= 0:
+            self.tabs.setCurrentIndex(idx)
+        self.t2t_view.forward_text_to_contact(text, source_label=source_label)
+
+    def _maybe_show_whats_new(self) -> None:
+        if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+            return
+        if not self.isVisible():
+            return
+        if str(getattr(self.account, "last_seen_whats_new", "") or "") == APP_VERSION:
+            return
+        self.account.last_seen_whats_new = APP_VERSION
+        try:
+            update_mutable_profile(self.account, self.password, last_seen_whats_new=APP_VERSION)
+        except Exception:
+            logger.debug("saving last_seen_whats_new failed", exc_info=True)
+        WhatsNewDialog(
+            lang=getattr(self.account, "lang", "RU"),
+            theme=getattr(self.account, "theme", ""),
+            parent=self,
+        ).exec()
 
     def _open_media_history(self) -> None:
         from finet.ui.media_history import MediaHistoryDialog

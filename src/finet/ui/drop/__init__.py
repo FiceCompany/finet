@@ -37,6 +37,8 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from finet.ui import icons as finet_icons
+from finet.ui.attach_preview import has_droppable_content
 from finet.ui.i18n import T
 
 logger = logging.getLogger("finet.drop_ui")
@@ -243,6 +245,7 @@ class DropView(QWidget):
             logger.debug("drop signals are unavailable on this network object")
 
         root = QVBoxLayout(self)
+        self.setAcceptDrops(True)
         self.lbl_hint = QLabel(T("drop_hint"))
         self.lbl_hint.setWordWrap(True)
         self.lbl_hint.setStyleSheet("color:#8b8f98;")
@@ -260,12 +263,16 @@ class DropView(QWidget):
 
         row = QHBoxLayout()
         self.btn_file = QPushButton(T("drop_send_file"))
+        self.btn_file.setIcon(finet_icons.theme_icon("paperclip", getattr(self.account, "theme", ""), size=15))
         self.btn_file.clicked.connect(self._pick_file)
         self.btn_folder = QPushButton(T("drop_send_folder"))
+        self.btn_folder.setIcon(finet_icons.theme_icon("backup", getattr(self.account, "theme", ""), size=15))
         self.btn_folder.clicked.connect(self._pick_folder)
         self.btn_text = QPushButton(T("drop_send_text"))
+        self.btn_text.setIcon(finet_icons.theme_icon("send", getattr(self.account, "theme", ""), size=15))
         self.btn_text.clicked.connect(self._send_text)
         self.btn_history = QPushButton(T("drop_history_btn"))
+        self.btn_history.setIcon(finet_icons.theme_icon("history", getattr(self.account, "theme", ""), size=15))
         self.btn_history.clicked.connect(self.open_history)
         row.addWidget(self.btn_file)
         row.addWidget(self.btn_folder)
@@ -542,6 +549,31 @@ class DropView(QWidget):
         text = QApplication.clipboard().text().strip()
         if text:
             self.code_edit.setText(text)
+
+    def prefill_receive_code(self, code: str) -> None:
+        cleaned = str(code or "").strip()
+        if cleaned:
+            self.code_edit.setText(cleaned)
+            self.code_edit.setFocus()
+
+    def dragEnterEvent(self, event) -> None:
+        if has_droppable_content(event.mimeData()):
+            event.acceptProposedAction()
+
+    def dropEvent(self, event) -> None:
+        data = event.mimeData()
+        if data.hasUrls():
+            for u in data.urls():
+                if u.isLocalFile():
+                    p = u.toLocalFile()
+                    if p:
+                        event.acceptProposedAction()
+                        self._start_share(path=p)
+                        return
+        if data.hasText():
+            event.acceptProposedAction()
+            self.text_edit.setPlainText(data.text())
+            self.text_edit.setFocus()
 
     def _choose_dest(self) -> None:
         path = QFileDialog.getExistingDirectory(self, T("drop_choose_dest"), self._receive_dir)

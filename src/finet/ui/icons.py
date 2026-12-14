@@ -153,6 +153,69 @@ ICONS = {
         "<path d='M13.7 20a2 2 0 0 1-3.4 0'/>"
     ),
     "activity": "<path d='M3 12h4l2.5-6 4 12 2.5-6h5'/>",
+    "scroll_down": (
+        "<path d='M12 5v12'/><path d='M6.5 11.5 12 17l5.5-5.5'/>"
+        "<path d='M6 20h12'/>"
+    ),
+    "dnd": (
+        "<path d='M18 8a6 6 0 0 0-9.3-5M6.3 7.1C5.9 12.2 3 15.5 3 15.5h12.5'/>"
+        "<path d='M13.7 20a2 2 0 0 1-3.4 0'/><path d='M3.5 3.5l17 17'/>"
+    ),
+    "lock": (
+        "<rect x='5' y='11' width='14' height='9' rx='2'/>"
+        "<path d='M8 11V7.5a4 4 0 0 1 8 0V11'/>"
+        "<circle cx='12' cy='15.5' r='1.1' fill='{c}' stroke='none'/>"
+    ),
+    "clipboard": (
+        "<rect x='5' y='4.5' width='14' height='16' rx='2'/>"
+        "<rect x='9' y='2.5' width='6' height='3.5' rx='1'/>"
+        "<path d='M8.5 10h7M8.5 13.5h7M8.5 17h4.5'/>"
+    ),
+    "forward": (
+        "<path d='M15 7l5 5-5 5'/>"
+        "<path d='M4 18v-2a4 4 0 0 1 4-4h12'/>"
+    ),
+    "delete": (
+        "<path d='M4 6.5h16'/><path d='M9 6.5V4.5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2'/>"
+        "<path d='M6.5 6.5l1 13a1.5 1.5 0 0 0 1.5 1.5h6a1.5 1.5 0 0 0 1.5-1.5l1-13'/>"
+        "<path d='M10 10.5v6M14 10.5v6'/>"
+    ),
+    "clear": (
+        "<path d='M4 7h12M4 12h16M4 17h9'/>"
+        "<path d='M17 14l4 4M21 14l-4 4'/>"
+    ),
+    "block": (
+        "<circle cx='12' cy='12' r='8.5'/>"
+        "<path d='M6 6l12 12'/>"
+    ),
+    "backup": (
+        "<rect x='4' y='4' width='16' height='16' rx='2.5'/>"
+        "<path d='M8 4v6h8V4'/><path d='M8 20v-5h8v5'/>"
+    ),
+    "pin": (
+        "<path d='M9 4h6l-1 5 3 3v2H7v-2l3-3z'/>"
+        "<path d='M12 14v7'/>"
+    ),
+    "saved": (
+        "<path d='M6.5 4h11a1.5 1.5 0 0 1 1.5 1.5V20l-7-4-7 4V5.5A1.5 1.5 0 0 1 6.5 4z'/>"
+    ),
+    "cancel": "<path d='M6 6l12 12M18 6 6 18'/>",
+    "history": (
+        "<path d='M4 12a8 8 0 1 0 2.3-5.6L4 8.5'/><path d='M4 4v4.5h4.5'/>"
+        "<path d='M12 8v4.5l3 2'/>"
+    ),
+    "copy": (
+        "<rect x='8' y='8' width='12' height='12' rx='2'/>"
+        "<path d='M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2'/>"
+    ),
+    "eye": (
+        "<path d='M2.5 12s3.5-6 9.5-6 9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6z'/>"
+        "<circle cx='12' cy='12' r='2.5'/>"
+    ),
+    "broadcast": (
+        "<path d='M5 17a7 7 0 0 1 0-10M19 7a7 7 0 0 1 0 10'/>"
+        "<circle cx='12' cy='12' r='2' fill='{c}' stroke='none'/>"
+    ),
 }
 
 TAB_ICON_BY_KEY = {
@@ -284,6 +347,70 @@ SOLID_ICONS = {
         "<path stroke='{c}' stroke-width='.9' stroke-linejoin='round' d='"
         "M7.5 4.5 10 8l-1.7 2.2a8.5 8.5 0 0 0 5.5 5.5L16 14l3.5 2.5"
         "-1.4 2.4a2 2 0 0 1-2 .9A14.5 14.5 0 0 1 4.2 7.9a2 2 0 0 1 .9-2z'/>"
+    ),
+    "scroll_down": (
+        "<path d='M9.5 3.5h5v7.5h3.5L12 18 6 11h3.5z'/>"
+        "<rect x='5' y='19' width='14' height='2.2' rx='1'/>"
+    ),
+    "dnd": (
+        "<path d='M12 3a6 6 0 0 0-6 6v4l-2 2.5h16L18 13V9a6 6 0 0 0-6-6z'/>"
+        "<path d='M10 17.5a2 2 0 0 0 4 0'/>"
+        "<path fill='none' stroke='{c}' stroke-width='2.3' stroke-linecap='round' d='M4 4l16 16'/>"
+    ),
+    "lock": (
+        "<path fill-rule='evenodd' d='M7 10V7.5a5 5 0 0 1 10 0V10h1.5A2 2 0 0 1 20.5 12v7.5"
+        "a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2V12a2 2 0 0 1 2-2zm2.5 0h5V7.5a2.5 2.5 0 0 0-5 0z"
+        "M12 13.8a1.6 1.6 0 1 0 0 3.2 1.6 1.6 0 0 0 0-3.2z'/>"
+    ),
+    "clipboard": (
+        "<path fill-rule='evenodd' d='M9 2.5h6a1.5 1.5 0 0 1 1.5 1.5h2A2 2 0 0 1 20.5 6v13.5"
+        "a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2A1.5 1.5 0 0 1 9 2.5z"
+        "M8 9.5v1.8h8V9.5zm0 4v1.8h8v-1.8z'/>"
+    ),
+    "forward": (
+        "<path d='M14 5l7 6.5-7 6.5v-4.2c-4.8 0-8 1.5-10 4.7.8-5.3 4.2-8.7 10-9.3z'/>"
+    ),
+    "delete": (
+        "<path d='M8.5 3.5h7l1 2H20v2H4v-2h3.5z'/>"
+        "<path fill-rule='evenodd' d='M6 8.5h12l-1 11.5a1.8 1.8 0 0 1-1.8 1.6H8.8A1.8 1.8 0 0 1 7 20z"
+        "M9.5 11v7.5h1.6V11zm3.4 0v7.5h1.6V11z'/>"
+    ),
+    "clear": (
+        "<rect x='3.5' y='5' width='12' height='2.6' rx='1.2'/>"
+        "<rect x='3.5' y='10.5' width='16' height='2.6' rx='1.2'/>"
+        "<rect x='3.5' y='16' width='9' height='2.6' rx='1.2'/>"
+        "<path fill='none' stroke='{c}' stroke-width='2.2' stroke-linecap='round' d='M16 14l4.5 4.5M20.5 14 16 18.5'/>"
+    ),
+    "block": (
+        "<path fill-rule='evenodd' d='M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z"
+        "M7 5.6 18.4 17a6.6 6.6 0 0 0-11.4-11.4zM5.6 7A6.6 6.6 0 0 0 17 18.4z'/>"
+    ),
+    "backup": (
+        "<path fill-rule='evenodd' d='M5 3.5h14A2 2 0 0 1 21 5.5v13a2 2 0 0 1-2 2H5"
+        "a2 2 0 0 1-2-2v-13a2 2 0 0 1 2-2zm3 2.5v4.5h8V6zm0 8.5v4h8v-4z'/>"
+    ),
+    "pin": "<path d='M8 3.5h8l-1.2 5.5 2.8 2.8v2H13v6.7h-2v-6.7H6.4v-2L9.2 9z'/>",
+    "saved": "<path d='M6 3.5h12a1.5 1.5 0 0 1 1.5 1.5V21l-7.5-4.3L4.5 21V5A1.5 1.5 0 0 1 6 3.5z'/>",
+    "cancel": "<path fill='none' stroke='{c}' stroke-width='2.6' stroke-linecap='round' d='M6 6l12 12M18 6 6 18'/>",
+    "history": (
+        "<path fill-rule='evenodd' d='M12 3.5a8.5 8.5 0 1 0 8.5 8.5 8.5 8.5 0 0 0-8.5-8.5z"
+        "M11 7.5h2v4.3l3.2 2-.9 1.6-4.3-2.6z'/>"
+    ),
+    "copy": (
+        "<rect x='8' y='8' width='12' height='12' rx='2'/>"
+        "<path d='M5 15V5a1.5 1.5 0 0 1 1.5-1.5H16V6H7.5v9z'/>"
+    ),
+    "eye": (
+        "<path fill-rule='evenodd' d='M12 5.5C6.2 5.5 2 12 2 12s4.2 6.5 10 6.5S22 12 22 12s-4.2-6.5-10-6.5z"
+        "M12 8.8a3.2 3.2 0 1 0 0 6.4 3.2 3.2 0 0 0 0-6.4z'/>"
+    ),
+    "search": (
+        "<path fill-rule='evenodd' d='M10.5 4a6.5 6.5 0 1 0 3.9 11.7l4.7 4.7 1.7-1.7-4.7-4.7A6.5 6.5 0 0 0 10.5 4z"
+        "M10.5 6.8a3.7 3.7 0 1 1 0 7.4 3.7 3.7 0 0 1 0-7.4z'/>"
+    ),
+    "bell": (
+        "<path d='M12 3a6 6 0 0 0-6 6v4l-2 2.5h16L18 13V9a6 6 0 0 0-6-6z'/>"
+        "<path d='M9.8 17.5a2.2 2.2 0 0 0 4.4 0'/>"
     ),
 }
 
@@ -456,6 +583,89 @@ CHINATOWN_ICONS = {
         "<path d='M14.6 9.4a3.6 3.6 0 0 1 0 5.2M17 7a7 7 0 0 1 0 10'/>"
         "<circle cx='12' cy='12' r='.75' fill='{c}' stroke='none'/>"
     ),
+    "scroll_down": (
+        "<path d='M12 4.8v11.5M6.8 11.3 12 16.5l5.2-5.2'/>"
+        "<path d='M6 19.6h12'/>"
+        "<circle cx='12' cy='4.8' r='.75' fill='{c}' stroke='none'/>"
+    ),
+    "dnd": (
+        "<path d='M17.5 8.2a5.5 5.5 0 0 0-8.8-4.4M6.5 7.4C6 12.2 3.5 15.2 3.5 15.2h11.8'/>"
+        "<path d='M13.5 19.4a1.8 1.8 0 0 1-3 0'/><path d='M4 4l16 16'/>"
+        "<circle cx='17.5' cy='8.2' r='.7' fill='{c}' stroke='none'/>"
+    ),
+    "lock": (
+        "<rect x='5.2' y='10.8' width='13.6' height='9' rx='2.6'/>"
+        "<path d='M8.2 10.8V7.6a3.8 3.8 0 0 1 7.6 0v3.2'/>"
+        "<circle cx='12' cy='15.3' r='.95' fill='{c}' stroke='none'/>"
+    ),
+    "clipboard": (
+        "<rect x='5.2' y='4.6' width='13.6' height='15.6' rx='2.4'/>"
+        "<rect x='9' y='2.8' width='6' height='3.2' rx='1.2'/>"
+        "<path d='M8.6 10h6.8M8.6 13.4h6.8M8.6 16.8h4.2'/>"
+        "<circle cx='15.4' cy='16.8' r='.7' fill='{c}' stroke='none'/>"
+    ),
+    "forward": (
+        "<path d='M14.8 7.2 19.6 12l-4.8 4.8'/>"
+        "<path d='M4.4 17.8c0-3.6 2.2-5.8 6-5.8h9.2'/>"
+        "<circle cx='4.4' cy='17.8' r='.75' fill='{c}' stroke='none'/>"
+    ),
+    "delete": (
+        "<path d='M4.5 6.8h15'/><path d='M9 6.8V4.8a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2'/>"
+        "<path d='M6.8 6.8l.9 12.5a1.5 1.5 0 0 0 1.5 1.4h5.6a1.5 1.5 0 0 0 1.5-1.4l.9-12.5'/>"
+        "<path d='M10.2 10.6v5.8M13.8 10.6v5.8'/>"
+        "<circle cx='4.5' cy='6.8' r='.65' fill='{c}' stroke='none'/>"
+    ),
+    "clear": (
+        "<path d='M4.5 7.2h11M4.5 12h15M4.5 16.8h8.5'/>"
+        "<path d='M16.8 14l3.8 3.8M20.6 14l-3.8 3.8'/>"
+        "<circle cx='4.5' cy='7.2' r='.7' fill='{c}' stroke='none'/>"
+    ),
+    "block": (
+        "<circle cx='12' cy='12' r='8.2'/>"
+        "<path d='M6.2 6.2l11.6 11.6'/>"
+        "<circle cx='12' cy='12' r='.85' fill='{c}' stroke='none'/>"
+    ),
+    "backup": (
+        "<rect x='4.4' y='4.4' width='15.2' height='15.2' rx='2.8'/>"
+        "<path d='M8.2 4.4v5.6h7.6V4.4'/><path d='M8.2 19.6v-4.8h7.6v4.8'/>"
+        "<circle cx='12' cy='12.4' r='.75' fill='{c}' stroke='none'/>"
+    ),
+    "pin": (
+        "<path d='M9 4.4h6l-1 4.8 2.8 2.8v1.8H7.2V12L10 9.2z'/>"
+        "<path d='M12 13.8v6.2'/>"
+        "<circle cx='12' cy='20' r='.75' fill='{c}' stroke='none'/>"
+    ),
+    "saved": (
+        "<path d='M6.6 4.2h10.8a1.4 1.4 0 0 1 1.4 1.4V19.6l-6.8-3.8-6.8 3.8V5.6a1.4 1.4 0 0 1 1.4-1.4z'/>"
+        "<circle cx='12' cy='9.2' r='.85' fill='{c}' stroke='none'/>"
+    ),
+    "cancel": (
+        "<path d='M6.4 6.4l11.2 11.2M17.6 6.4 6.4 17.6'/>"
+        "<circle cx='12' cy='12' r='.85' fill='{c}' stroke='none'/>"
+    ),
+    "history": (
+        "<path d='M4.6 12a7.4 7.4 0 1 0 2.1-5.2L4.6 8.8'/><path d='M4.6 4.6v4.2h4.2'/>"
+        "<path d='M12 8.2v4.2l2.8 1.8'/>"
+        "<circle cx='12' cy='12.4' r='.75' fill='{c}' stroke='none'/>"
+    ),
+    "copy": (
+        "<rect x='8.2' y='8.2' width='11.4' height='11.4' rx='2.2'/>"
+        "<path d='M15.8 8.2V6.2a1.8 1.8 0 0 0-1.8-1.8H6.2a1.8 1.8 0 0 0-1.8 1.8V14a1.8 1.8 0 0 0 1.8 1.8h2'/>"
+        "<circle cx='13.9' cy='13.9' r='.75' fill='{c}' stroke='none'/>"
+    ),
+    "eye": (
+        "<path d='M3 12c2.2-3.7 5.2-5.6 9-5.6s6.8 1.9 9 5.6c-2.2 3.7-5.2 5.6-9 5.6S5.2 15.7 3 12z'/>"
+        "<circle cx='12' cy='12' r='2.4'/><circle cx='12' cy='12' r='.85' fill='{c}' stroke='none'/>"
+    ),
+    "search": (
+        "<circle cx='10.6' cy='10.6' r='5.4'/><path d='M14.6 14.6 19.6 19.6'/>"
+        "<circle cx='19.6' cy='19.6' r='.75' fill='{c}' stroke='none'/>"
+    ),
+    "bell": (
+        "<path d='M17.5 8.2a5.5 5.5 0 0 0-11 0c0 6.2-2.6 7.5-2.6 7.5h16.2s-2.6-1.3-2.6-7.5z'/>"
+        "<path d='M13.5 19.4a1.8 1.8 0 0 1-3 0'/>"
+        "<circle cx='12' cy='2.8' r='.7' fill='{c}' stroke='none'/>"
+    ),
 }
 
 CHINATOWN_TAB_ICON_BY_KEY = {
@@ -513,3 +723,23 @@ def chinatown_pixmap(name: str, color: str = NEUTRAL, size: int = 20) -> QPixmap
 
 def chinatown_icon(name: str, color: str = NEUTRAL, size: int = 20) -> QIcon:
     return QIcon(chinatown_pixmap(name, color, size))
+
+
+def theme_pixmap(name: str, theme: str = "", color: str = NEUTRAL, size: int = 20) -> QPixmap:
+    """Render ``name`` in the glyph family matching ``theme``."""
+    from finet.ui import themes as _themes
+
+    if _themes.is_chinatown_theme(theme):
+        if name in CHINATOWN_ICONS:
+            return chinatown_pixmap(name, color, size)
+        return pixmap(name, color, size)
+    if _themes.is_dark10_theme(theme):
+        if name in SOLID_ICONS:
+            return solid_pixmap(name, color, size)
+        return pixmap(name, color, size)
+    return pixmap(name, color, size)
+
+
+def theme_icon(name: str, theme: str = "", color: str = NEUTRAL, size: int = 20) -> QIcon:
+    """Return a QIcon matching ``theme`` ('Chinatown', 'Dark10's', or classic/Modern-like)."""
+    return QIcon(theme_pixmap(name, theme, color, size))

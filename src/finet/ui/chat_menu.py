@@ -15,6 +15,7 @@ from typing import Optional
 from PyQt6.QtGui import QTextCursor
 from PyQt6.QtWidgets import QApplication, QMenu, QTextBrowser, QWidget
 
+from finet.ui.clipboard_history import record_clipboard_text
 from finet.ui.i18n import T
 
 
@@ -42,9 +43,12 @@ def show_copy_menu(
     text = selected or str(preferred or "").strip() or block_text_at(browser, pos)
     if not text:
         return
+    def _copy() -> None:
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(text)
+        record_clipboard_text(text, source="copy")
+
     menu = QMenu(parent or browser)
-    menu.addAction(
-        T("t2t_copy_message"),
-        lambda: QApplication.clipboard().setText(text),
-    )
+    menu.addAction(T("t2t_copy_message"), _copy)
     menu.exec(browser.mapToGlobal(pos))
