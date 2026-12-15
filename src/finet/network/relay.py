@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import ipaddress
 import json
 import logging
 import time
@@ -71,28 +72,54 @@ def relay_path_key(nid: str) -> str:
     return f"{RELAY_PATH_KEY_PREFIX}{nid}"
 
 
+def _is_global_routable_ip(host: str) -> bool:
+    """True when ``host`` is a global routable IP (excluding RFC1918, loopback, CGNAT 100.64/10)."""
+    text = str(host or "").strip()
+    if not text:
+        return False
+    try:
+        addr = ipaddress.ip_address(text.split("%", 1)[0])
+    except ValueError:
+        return False
+    if not addr.is_global or addr.is_private or addr.is_loopback or addr.is_link_local:
+        return False
+    if isinstance(addr, ipaddress.IPv4Address) and addr in ipaddress.ip_network("100.64.0.0/10"):
+        return False
+    return True
+
+
 def classify_role(
     *,
     nat_state: str = "",
     public_ip: str = "",
     local_ip: str = "",
     inbound_confirmed: bool = False,
+    nat_external_ip: str = "",
 ) -> str:
     """Decide whether this node can accept inbound connections.
 
     ``inbound_confirmed`` is the only *proof* — it means a real peer managed to
     open a connection to us.  Everything else is inference, so it is trusted in
-    descending order of strength: a router that accepted a port mapping, then a
-    public address that is also our local address (no NAT at all).
+    descending order of strength: a router that accepted a port mapping on a
+    real public IP matching STUN, then a public address that is also our local
+    address (no NAT at all).
 
-    A node that cannot establish any of those is assumed to be a hard-NAT client
-    and is offered a relay instead.
+    A node behind carrier-grade NAT (``100.64.0.0/10``), private double-NAT, or
+    a router whose external IP differs from STUN cannot accept inbound
+    connections even when UPnP says ``mapped``, so it is classified as
+    ``ROLE_RELAYED``.
     """
     if inbound_confirmed:
         return ROLE_DIRECT
     if nat_state == "mapped":
+        ext = str(nat_external_ip or "").strip()
+        pub = str(public_ip or "").strip()
+        if ext and not _is_global_routable_ip(ext):
+            return ROLE_RELAYED
+        if ext and pub and ext != pub:
+            return ROLE_RELAYED
         return ROLE_DIRECT
-    if public_ip and local_ip and public_ip == local_ip:
+    if public_ip and local_ip and public_ip == local_ip and _is_global_routable_ip(public_ip):
         return ROLE_DIRECT
     if nat_state in ("unavailable", "disabled"):
         return ROLE_RELAYED

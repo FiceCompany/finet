@@ -683,6 +683,18 @@ class FinetNode:
                 return external
         return self.port
 
+    def dht_announce_port(self) -> int:
+        """Port to announce under Mainline DHT peers: UPnP port if direct, else STUN UDP port."""
+        if self.is_reachable():
+            return self.announced_port()
+        try:
+            stun_port = int(self.stun_mapping.get("port") or 0)
+        except (TypeError, ValueError):
+            stun_port = 0
+        if 1 <= stun_port <= 65535:
+            return stun_port
+        return self.announced_port()
+
     def _advertised_addresses(self, public_ip: str = "") -> List[str]:
         addresses: List[str] = []
 
@@ -719,6 +731,10 @@ class FinetNode:
                 continue
             if (host, port) not in endpoints:
                 endpoints.append((host, port))
+        if public_ip:
+            stun_pair = (public_ip, self.dht_announce_port())
+            if stun_pair not in endpoints:
+                endpoints.append(stun_pair)
         return endpoints
 
     async def _start_udp_transport(self) -> None:
@@ -1129,6 +1145,12 @@ class FinetNode:
             }
             if mapping.ok:
                 logger.info("Router accepted a port mapping: %s", mapping.summary())
+                if mapping.external_ip and not self._is_public_ip(mapping.external_ip):
+                    self.nat_status["cgnat"] = True
+                    logger.info(
+                        "Router external IP %s is behind CGNAT/double-NAT; using relay fallback",
+                        mapping.external_ip,
+                    )
                 try:
                     udp_map = await asyncio.to_thread(
                         nat_mod.open_port, self.port, "UDP", NAT_MAPPING_LIFETIME
@@ -1175,6 +1197,7 @@ class FinetNode:
         connection, which is the only evidence that is not an inference.
         """
         public_ip = str(self.stun_mapping.get("address") or "")
+        nat_ext = str(self.nat_status.get("external_ip") or "")
         local_ip = self._local_ipv4()
         if self.dedicated:
             role = ROLE_DIRECT
@@ -1184,11 +1207,12 @@ class FinetNode:
                 public_ip=public_ip,
                 local_ip=local_ip,
                 inbound_confirmed=self.inbound_confirmed,
+                nat_external_ip=nat_ext,
             )
         if role != self.role:
             logger.info(
-                "Reachability role: %s (nat=%s public=%s local=%s confirmed=%s)",
-                role, self.nat_status.get("state"), public_ip or "-", local_ip or "-",
+                "Reachability role: %s (nat=%s nat_ext=%s public=%s local=%s confirmed=%s)",
+                role, self.nat_status.get("state"), nat_ext or "-", public_ip or "-", local_ip or "-",
                 self.inbound_confirmed,
             )
             self.role = role
@@ -1278,7 +1302,7 @@ class FinetNode:
                     self._relay_hints.append(key)
             del self._relay_hints[8:]
 
-    async def _dial_relay_hints(self) -> bool:
+    async def _dial_relay_hints(self, force: bool = False) -> bool:
         """Dial the relays the DHT advertised, most promising first.
 
         Concurrent and bounded.  Sequentially, three stale hints would cost the
@@ -1286,7 +1310,7 @@ class FinetNode:
         "everything feels frozen" came from — and a hint that just failed is
         not retried for a while, so one dead relay cannot stall every round.
         """
-        if self.is_reachable():
+        if self.is_reachable() and not force:
             return False
         now = time.time()
         with self._relay_hints_lock:
@@ -1327,7 +1351,7 @@ class FinetNode:
             out.append(p)
         return out
 
-    async def ensure_relay(self) -> bool:
+    async def ensure_relay(self, force: bool = False) -> bool:
         """Make sure we have a relay, picking one if we do not.
 
         Candidates are tried in order of how cheap they are to reach: a peer we
@@ -1337,7 +1361,7 @@ class FinetNode:
         """
         if self.transport_mode == TRANSPORT_SERVER and not self.dedicated:
             return bool(self._relay_conn is not None and self._relay_conn.alive)
-        if self.is_reachable():
+        if self.is_reachable() and not force:
             return False
         if self._relay_conn is not None and self._relay_conn.alive:
             return True
@@ -1352,7 +1376,7 @@ class FinetNode:
             if await self._register_with_relay(peer):
                 return True
 
-        if await self._dial_relay_hints():
+        if await self._dial_relay_hints(force=force):
             return True
 
         for candidate in self.relay_candidates():
@@ -1733,7 +1757,7 @@ class FinetNode:
             auto = TRANSPORT_AUTO in scopes
             if hasattr(rendezvous, "set_auto"):
                 rendezvous.set_auto(auto)
-            port = self.announced_port()
+            port = self.dht_announce_port()
             if scopes & {TRANSPORT_DHT, TRANSPORT_AUTO}:
                 rendezvous.register(mesh_infohash(), port)
                 rendezvous.register(nid_infohash(self.account.nid), port)
@@ -3382,8 +3406,6 @@ class FinetNode:
         if protocol == PROTOCOL_T2T:
             if not self._remember_packet(self._packet_id(pkt)):
                 return
-            if pkt.get("action") == "file_chunk":
-                self._rate_credit(conn, 1.0)
             if not self._is_t2t_targeted_to_me(payload):
                 delivered = False
                 if payload.get("to_nid"):
@@ -4134,9 +4156,9 @@ class FinetNode:
                         pass
                 for host, port in self._recent_dial_targets(8):
                     self._spawn_bg(self._safe_dial(host, port))
-                if not self.is_reachable() and self._relay_conn is None:
+                if (not self.is_reachable() or not self.inbound_confirmed) and self._relay_conn is None:
                     try:
-                        await self.ensure_relay()
+                        await self.ensure_relay(force=not self.inbound_confirmed)
                     except Exception:
                         logger.debug("relay ensure failed", exc_info=True)
                 logger.debug(
@@ -4523,8 +4545,6 @@ class FinetNode:
         if protocol == PROTOCOL_T2T:
             if not self._remember_packet(self._packet_id(pkt)):
                 return
-            if pkt.get("action") == "file_chunk":
-                self._rate_credit(conn, 1.0)
             if not self._is_t2t_targeted_to_me(payload):
                 delivered = False
                 if payload.get("to_nid"):

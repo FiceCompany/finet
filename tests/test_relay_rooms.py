@@ -344,8 +344,71 @@ async def test_relayed_room() -> None:
         await node_r.stop()
 
 
+def test_cgnat_classify_role() -> None:
+    print("\n-- Reachability role under CGNAT & double-NAT --")
+    from finet.network.relay import ROLE_DIRECT, ROLE_RELAYED, classify_role
+
+    check(
+        "UPnP mapped on CGNAT 100.96.x.x classifies as ROLE_RELAYED",
+        classify_role(
+            nat_state="mapped",
+            nat_external_ip="100.96.193.247",
+            public_ip="85.121.148.189",
+            local_ip="172.18.0.1",
+            inbound_confirmed=False,
+        ) == ROLE_RELAYED,
+    )
+    check(
+        "UPnP mapped on private WAN 192.168.x.x classifies as ROLE_RELAYED",
+        classify_role(
+            nat_state="mapped",
+            nat_external_ip="192.168.1.50",
+            public_ip="85.121.148.189",
+            local_ip="192.168.0.10",
+            inbound_confirmed=False,
+        ) == ROLE_RELAYED,
+    )
+    check(
+        "UPnP mapped with matching public IP classifies as ROLE_DIRECT",
+        classify_role(
+            nat_state="mapped",
+            nat_external_ip="85.121.148.189",
+            public_ip="85.121.148.189",
+            local_ip="192.168.0.10",
+            inbound_confirmed=False,
+        ) == ROLE_DIRECT,
+    )
+    check(
+        "Confirmed inbound overrides inferred CGNAT to ROLE_DIRECT",
+        classify_role(
+            nat_state="mapped",
+            nat_external_ip="100.96.193.247",
+            public_ip="85.121.148.189",
+            local_ip="172.18.0.1",
+            inbound_confirmed=True,
+        ) == ROLE_DIRECT,
+    )
+    relayed_acc, relayed_sec = make_account("stun_relayed")
+    relayed_node = FinetNode(relayed_acc, port=9400, identity_secret=relayed_sec)
+    relayed_node.role = ROLE_RELAYED
+    relayed_node.stun_mapping = {"address": "85.121.148.189", "port": 54516}
+    check(
+        "ROLE_RELAYED announces STUN external UDP port on Mainline DHT",
+        relayed_node.dht_announce_port() == 54516,
+    )
+    direct_acc, direct_sec = make_account("stun_direct")
+    direct_node = FinetNode(direct_acc, port=9400, identity_secret=direct_sec)
+    direct_node.role = ROLE_DIRECT
+    direct_node.stun_mapping = {"address": "85.121.148.189", "port": 54516}
+    check(
+        "ROLE_DIRECT announces TCP port on Mainline DHT",
+        direct_node.dht_announce_port() == direct_node.announced_port(),
+    )
+
+
 async def main() -> int:
     test_join_code_carries_host_nid()
+    test_cgnat_classify_role()
     await test_relayed_room()
 
     print()
