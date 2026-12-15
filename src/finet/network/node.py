@@ -1058,6 +1058,16 @@ class FinetNode:
             return
         if infohash and infohash == relay_infohash():
             self._note_relay_hints(peers)
+            if (
+                loop
+                and self._running
+                and (not self.is_reachable() or not self.inbound_confirmed)
+                and self._relay_conn is None
+            ):
+                force_relay = not self.inbound_confirmed
+                loop.call_soon_threadsafe(
+                    lambda: self._running and self._spawn_bg(self.ensure_relay(force=force_relay))
+                )
         if not loop or not self._running:
             return
         own: Set[Tuple[str, int]] = set(self._own_tcp_endpoints())
@@ -1758,6 +1768,8 @@ class FinetNode:
             if hasattr(rendezvous, "set_auto"):
                 rendezvous.set_auto(auto)
             port = self.dht_announce_port()
+            if not self.is_reachable():
+                self._sync_relay_announce(rendezvous)
             if scopes & {TRANSPORT_DHT, TRANSPORT_AUTO}:
                 rendezvous.register(mesh_infohash(), port)
                 rendezvous.register(nid_infohash(self.account.nid), port)
@@ -1768,7 +1780,8 @@ class FinetNode:
             if scopes & {TRANSPORT_DHT, TRANSPORT_AUTO, TRANSPORT_CONNECTIONS}:
                 for net_id in list(self.networks.keys()):
                     rendezvous.register(network_infohash(net_id), port)
-            self._sync_relay_announce(rendezvous)
+            if self.is_reachable():
+                self._sync_relay_announce(rendezvous)
             rendezvous.start()
             self._rendezvous = rendezvous
             if auto:
@@ -2541,7 +2554,16 @@ class FinetNode:
                 rendezvous.update(self._rendezvous.status())
             except Exception:
                 pass
-        counts = presence_counts(self.peers, rendezvous, self.account.nid)
+        live_table: Dict[str, Any] = dict(self.peers)
+        now_mono = time.monotonic()
+        for idx, (u_key, sess) in enumerate(list(self._udp_sessions.items())):
+            if not isinstance(sess, dict):
+                continue
+            unid = str(sess.get("nid") or "").strip()
+            if not unid or now_mono - float(sess.get("last") or 0.0) > self.PUNCH_TTL:
+                continue
+            live_table.setdefault(f"udp:{u_key[0]}:{u_key[1]}:{idx}", {"nid": unid, "alive": True})
+        counts = presence_counts(live_table, rendezvous, self.account.nid)
         relay_snap = self.relay_status()
         return {
             "finet_nodes": counts["nodes"],
@@ -4147,7 +4169,7 @@ class FinetNode:
         while self._running:
             try:
                 if self.peers or not self._running:
-                    await asyncio.sleep(self.CONNECTIVITY_INTERVAL)
+                    await asyncio.sleep(15.0 if not self.peers else self.CONNECTIVITY_INTERVAL)
                     continue
                 if self._rendezvous is not None:
                     try:
@@ -4171,7 +4193,7 @@ class FinetNode:
                 raise
             except Exception:
                 logger.debug("connectivity loop pass failed", exc_info=True)
-            await asyncio.sleep(self.CONNECTIVITY_INTERVAL)
+            await asyncio.sleep(15.0 if not self.peers else self.CONNECTIVITY_INTERVAL)
 
     def _rate_allow(self, conn: PeerConnection) -> bool:
         """Token-bucket one inbound packet.  ``False`` means "flooding".

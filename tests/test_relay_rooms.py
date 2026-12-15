@@ -404,6 +404,12 @@ def test_cgnat_classify_role() -> None:
         "ROLE_DIRECT announces TCP port on Mainline DHT",
         direct_node.dht_announce_port() == direct_node.announced_port(),
     )
+    relayed_node._udp_sessions[("1.2.3.4", 9400)] = {"nid": "UDP_PEER_1", "last": time.monotonic()}
+    relayed_node._udp_sessions[("1.2.3.4", 9401)] = {"nid": "UDP_PEER_1", "last": time.monotonic()}
+    check(
+        "network_status counts unique fresh authenticated UDP sessions in finet_nodes",
+        relayed_node.network_status()["finet_nodes"] == 1,
+    )
 
 
 async def main() -> int:
