@@ -681,6 +681,7 @@ class MainlineRendezvous:
                 if resp.get(b"t") == tid:
                     with self._lock:
                         self._remember_good_node(ip, port)
+                        self._note_observed_ip(resp)
                         self._note_observed_ip(resp.get(b"r") or {})
                     return resp
                 continue
@@ -762,6 +763,7 @@ class MainlineRendezvous:
                     idx, ip, port = entry
                     with self._lock:
                         self._remember_good_node(ip, port)
+                        self._note_observed_ip(resp)
                         self._note_observed_ip(resp.get(b"r") or {})
                     results[idx] = resp
                     if on_reply is not None:
@@ -1009,14 +1011,14 @@ class MainlineRendezvous:
         queried: Set[bytes] = set()
         peers: Set[Tuple[str, int]] = set()
         tokens: Dict[bytes, bytes] = {}
-        for _round in range(5):
+        for _round in range(6):
             if not self._running:
                 break
             unqueried = sorted(
                 ((_xor_distance(nid, target), nid) for nid in candidates if nid not in queried),
                 key=lambda pair: pair[0],
             )
-            batch = [nid for _dist, nid in unqueried[:3]]
+            batch = [nid for _dist, nid in unqueried[:4]]
             if not batch:
                 break
             batch_reqs = []

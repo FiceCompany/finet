@@ -346,6 +346,82 @@ def test_status_snapshot_lists_failed_dials() -> None:
     assert rows[0]["retry_in"] > 0
 
 
+def test_relay_hints_prioritize_9400_and_evict_non_finet() -> None:
+    node = _make("NID_RELAY_HINTS_9400", 59894)
+    bt_crawlers = [(f"100.0.{i}.1", 6881) for i in range(1, 14)]
+    real_relay = ("198.51.100.99", 9400)
+    node._note_relay_hints(bt_crawlers + [real_relay])
+    assert node._relay_hints[0] == real_relay, node._relay_hints
+    assert len(node._relay_hints) <= 32
+
+    bad_crawler = bt_crawlers[0]
+    node._remember_punch_targets([bad_crawler, real_relay], now=time.monotonic())
+    node._remember_dial_error(bad_crawler, "not a Fi.Net peer")
+    assert bad_crawler not in node._relay_hints
+    assert bad_crawler not in node._recent_dht_peers
+    # Even if re-advertised before NON_FINET_TTL expires, it stays skipped.
+    node._note_relay_hints([bad_crawler])
+    assert bad_crawler not in node._relay_hints
+
+
+def test_dial_relay_hints_rotates_failed_candidates() -> None:
+    async def scenario() -> None:
+        node = _make("NID_RELAY_ROTATE", 59895)
+        node.role = "relayed"
+        hints = [(f"198.51.100.{i}", 9400) for i in range(1, 10)]
+        node._relay_hints = list(hints)
+        dialed: list[tuple[str, int]] = []
+
+        async def _fake_dial(host: str, port: int):
+            dialed.append((host, port))
+            return None
+
+        node.dial = _fake_dial  # type: ignore[method-assign]
+        ok = await node._dial_relay_hints(force=True)
+        assert ok is False
+        assert dialed == hints[:6]
+        # The failed 6 candidates rotated to the back; hints[6:] moved to the front.
+        assert node._relay_hints[:3] == hints[6:]
+        assert node._relay_hints[3:] == hints[:6]
+        dialed.clear()
+        ok2 = await node._dial_relay_hints(force=True)
+        assert ok2 is False
+        assert dialed == hints[6:]
+
+    asyncio.run(scenario())
+
+
+def test_rendezvous_and_recent_targets_prioritize_9400_and_skip_non_finet() -> None:
+    node = _make("NID_PRIO_9400", 59896)
+    now = time.monotonic()
+    bad_peer = ("198.51.100.10", 6881)
+    bt_peer = ("198.51.100.11", 6881)
+    custom_peer = ("198.51.100.12", 45036)
+    default_peer = ("198.51.100.13", 9400)
+
+    node._remember_dial_error(bad_peer, "not a Fi.Net peer")
+    node._remember_punch_targets([bt_peer, custom_peer, default_peer], now=now)
+    # Port 9400 comes first, then other non-BT port, then BT noise port.
+    assert node._recent_dial_targets(5, now=now) == [default_peer, custom_peer, bt_peer]
+
+    dialed: list[tuple[str, int]] = []
+
+    async def _fake_dial(host: str, port: int):
+        dialed.append((host, port))
+        return None
+
+    async def scenario() -> None:
+        node._running = True
+        node._loop = asyncio.get_running_loop()
+        node.dial = _fake_dial  # type: ignore[method-assign]
+        node._on_rendezvous_peers([bad_peer, bt_peer, custom_peer, default_peer])
+        await asyncio.sleep(0.05)
+
+    asyncio.run(scenario())
+    assert bad_peer not in dialed
+    assert dialed and dialed[0] == default_peer
+
+
 if __name__ == "__main__":
     # The suite is real-assert based, but until now it had no entry point:
     # `python tests/test_punch_connectivity.py` executed nothing at all.
@@ -363,6 +439,9 @@ if __name__ == "__main__":
         test_dial_target_and_error_tables_are_bounded,
         test_mesh_expand_skips_known_dead_records,
         test_status_snapshot_lists_failed_dials,
+        test_relay_hints_prioritize_9400_and_evict_non_finet,
+        test_dial_relay_hints_rotates_failed_candidates,
+        test_rendezvous_and_recent_targets_prioritize_9400_and_skip_non_finet,
     ]
     _failed = 0
     for _fn in _tests:

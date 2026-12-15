@@ -330,6 +330,9 @@ class FinetNode:
     DIAL_BACKOFF_BASE = 20.0
     DIAL_BACKOFF_MAX = 300.0
     MAX_DIAL_STATE = 512
+    NON_FINET_TTL = 1800.0
+    MAX_NON_FINET_ENDPOINTS = 512
+    _BT_NOISE_PORTS = frozenset({6881, 6882, 6883, 6884, 6885, 6886, 6887, 6888, 6889, 6969, 51413})
 
     PUBLIC_SERVERS_REFRESH_WAIT = 0.8
 
@@ -387,6 +390,7 @@ class FinetNode:
         self._dial_error: Dict[tuple[str, int], str] = {}
         self._dial_failures: Dict[tuple[str, int], int] = {}
         self._dial_backoff: Dict[tuple[str, int], float] = {}
+        self._non_finet_endpoints: Dict[Tuple[str, int], float] = {}
         self._bootstrap_task: Optional[Any] = None
         self._bootstrap_wake = asyncio.Event()
         self.nat_mapping: Optional[Any] = None
@@ -1059,11 +1063,13 @@ class FinetNode:
         for host, port in peers:
             if not host or not port or host in ("0.0.0.0", "::", "127.0.0.1"):
                 continue
-            if (host, port) in own:
+            port_num = int(port)
+            if (host, port_num) in own or self._is_non_finet_endpoint(host, port_num):
                 continue
-            targets.append((host, port))
+            targets.append((host, port_num))
         if not targets:
             return
+        targets.sort(key=self._endpoint_priority)
 
         async def dial_batch() -> None:
             now = time.monotonic()
@@ -1080,7 +1086,7 @@ class FinetNode:
             if self._udp_transport is not None:
                 punch_now = time.monotonic()
                 punched_initial = 0
-                for h, p in targets[:8]:
+                for h, p in targets[:16]:
                     key = (h, p)
                     if key in self._udp_punched:
                         continue
@@ -1289,12 +1295,16 @@ class FinetNode:
             for host, port in peers:
                 if not host or not port or host in ("0.0.0.0", "::", "127.0.0.1"):
                     continue
-                if host == public_ip and int(port) == own_port:
+                port_num = int(port)
+                if host == public_ip and port_num == own_port:
                     continue
-                key = (host, int(port))
+                if self._is_non_finet_endpoint(host, port_num):
+                    continue
+                key = (host, port_num)
                 if key not in self._relay_hints:
                     self._relay_hints.append(key)
-            del self._relay_hints[8:]
+            self._relay_hints.sort(key=self._endpoint_priority)
+            del self._relay_hints[32:]
 
     async def _dial_relay_hints(self, force: bool = False) -> bool:
         """Dial the relays the DHT advertised, most promising first.
@@ -1308,17 +1318,21 @@ class FinetNode:
             return False
         now = time.time()
         with self._relay_hints_lock:
+            self._relay_hints = [
+                (h, p) for h, p in self._relay_hints if not self._is_non_finet_endpoint(h, p)
+            ]
             hints = list(self._relay_hints)
         fresh = [
             (host, port)
             for host, port in hints
             if now - self._relay_hint_attempts.get((host, port), 0.0) >= 60.0
-        ][:3]
+            and not self._is_non_finet_endpoint(host, port)
+        ][:6]
         if not fresh:
             return False
         for key in fresh:
             self._relay_hint_attempts[key] = now
-        gate = asyncio.Semaphore(3)
+        gate = asyncio.Semaphore(6)
 
         async def one(host: str, port: int) -> Optional[PeerConnection]:
             async with gate:
@@ -1327,10 +1341,22 @@ class FinetNode:
                 except Exception:
                     return None
 
-        for conn in await asyncio.gather(*(one(h, p) for h, p in fresh)):
+        results = await asyncio.gather(*(one(h, p) for h, p in fresh))
+        succeeded_key: Optional[Tuple[str, int]] = None
+        for idx, conn in enumerate(results):
             if conn is not None and await self._register_with_relay(conn):
-                return True
-        return False
+                succeeded_key = fresh[idx]
+                break
+        failed_keys = [key for key in fresh if key != succeeded_key]
+        if failed_keys:
+            with self._relay_hints_lock:
+                remaining = [k for k in self._relay_hints if k not in failed_keys]
+                rotated = [
+                    k for k in failed_keys
+                    if not self._is_non_finet_endpoint(k[0], k[1])
+                ]
+                self._relay_hints = remaining + rotated
+        return succeeded_key is not None
 
     def _relay_candidate_conns(self) -> List[PeerConnection]:
         """Connected peers that said they can accept inbound connections and are not on cooldown."""
@@ -3016,6 +3042,14 @@ class FinetNode:
         peer_nid = str((conn.profile or {}).get("nid") or "")
         if peer_nid:
             self._spawn_bg(self.relay_service.flush_offline(peer_nid, conn))
+        if (
+            getattr(conn, "reachable", False)
+            and (not self.is_reachable() or not self.inbound_confirmed)
+            and self._relay_conn is None
+            and conn.peer_id != self.peer_id
+            and (self.transport_mode != TRANSPORT_SERVER or self.dedicated)
+        ):
+            self._spawn_bg(self._register_with_relay(conn))
         cdev = str(getattr(conn, "device_id", "") or "").strip()
         own_dev = str(getattr(self.account, "device_id", "") or "").strip()
         if (
@@ -3199,9 +3233,37 @@ class FinetNode:
         self._dial_backoff[key] = time.monotonic() + delay
         self._cap_dial_state()
 
+    def _is_non_finet_endpoint(
+        self, host: str, port: int, now: Optional[float] = None
+    ) -> bool:
+        key = (str(host or ""), int(port))
+        seen = self._non_finet_endpoints.get(key)
+        if seen is None:
+            return False
+        cur = time.monotonic() if now is None else now
+        if cur - seen > self.NON_FINET_TTL:
+            self._non_finet_endpoints.pop(key, None)
+            return False
+        return True
+
+    def _mark_non_finet_endpoint(self, host: str, port: int) -> None:
+        key = (str(host or ""), int(port))
+        self._non_finet_endpoints.pop(key, None)
+        self._non_finet_endpoints[key] = time.monotonic()
+        while len(self._non_finet_endpoints) > self.MAX_NON_FINET_ENDPOINTS:
+            self._non_finet_endpoints.pop(next(iter(self._non_finet_endpoints)))
+        self._recent_dht_peers.pop(key, None)
+        with self._relay_hints_lock:
+            self._relay_hints = [item for item in self._relay_hints if item != key]
+
+    def _endpoint_priority(self, key: Tuple[str, int]) -> Tuple[int, int, str, int]:
+        host, port = str(key[0] or ""), int(key[1])
+        port_rank = 0 if port == DEFAULT_TCP_PORT else (2 if port in self._BT_NOISE_PORTS else 1)
+        return (port_rank, int(self._dial_failures.get((host, port), 0) or 0), host, port)
+
     def _note_dial_success(self, host: str, port: int) -> None:
         key = (host, port)
-        for table in (self._dial_error, self._dial_failures, self._dial_backoff):
+        for table in (self._dial_error, self._dial_failures, self._dial_backoff, self._non_finet_endpoints):
             table.pop(key, None)
 
     def _dial_failure_rows(self, limit: int = 8) -> List[Dict[str, Any]]:
@@ -3231,6 +3293,8 @@ class FinetNode:
         self._dial_error.pop(key, None)
         self._dial_error[key] = reason
         self._note_dial_failure(*key)
+        if reason == "not a Fi.Net peer":
+            self._mark_non_finet_endpoint(*key)
 
     async def _dial_once(self, host: str, port: int) -> Optional[PeerConnection]:
         key = (host, port)
@@ -3480,12 +3544,18 @@ class FinetNode:
         out: List[Tuple[str, int]] = []
         ordered = sorted(
             self._recent_dht_peers.items(),
-            key=lambda item: float(item[1] or 0.0),
+            key=lambda item: (
+                item[0][1] == DEFAULT_TCP_PORT,
+                item[0][1] not in self._BT_NOISE_PORTS,
+                float(item[1] or 0.0),
+            ),
             reverse=True,
         )
         for key, _ts in ordered:
             if len(out) >= limit:
                 break
+            if self._is_non_finet_endpoint(key[0], key[1], now):
+                continue
             if not ignore_backoff and not self._dial_ready(key[0], key[1], now):
                 continue
             out.append(key)
@@ -4099,12 +4169,14 @@ class FinetNode:
                     self._recent_dht_peers.items(),
                     key=lambda item: (
                         item[0] in self._udp_punched,
+                        item[0][1] == DEFAULT_TCP_PORT,
+                        item[0][1] not in self._BT_NOISE_PORTS,
                         float(item[1] or 0.0),
                     ),
                     reverse=True,
                 )[:32]
                 for key, _seen in ordered:
-                    if key in own:
+                    if key in own or self._is_non_finet_endpoint(key[0], key[1], now):
                         continue
                     state = self._punch_state.setdefault(key, {})
                     if key in self._udp_punched:
@@ -4119,7 +4191,7 @@ class FinetNode:
                     for _ in range(self.PUNCH_PER_TARGET):
                         if not self._send_udp_datagram(key, self._punch_packet("punch")):
                             break
-                        await asyncio.sleep(0.4)
+                        await asyncio.sleep(0.15)
                         if not self._running:
                             return
                     knocked += 1
@@ -6970,6 +7042,7 @@ class FinetNode:
         except Exception:
             logger.debug("refresh hello broadcast failed", exc_info=True)
         member_dials = await self._dial_network_members(limit=16, ignore_backoff=True)
+        self._non_finet_endpoints.clear()
         mesh_dials = 0
         for host, port in self._recent_dial_targets(8, ignore_backoff=True):
             self._spawn_bg(self._safe_dial(host, port))
