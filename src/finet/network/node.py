@@ -683,18 +683,6 @@ class FinetNode:
                 return external
         return self.port
 
-    def dht_announce_port(self) -> int:
-        """Port to announce under Mainline DHT peers: UPnP port if direct, else STUN UDP port."""
-        if self.is_reachable():
-            return self.announced_port()
-        try:
-            stun_port = int(self.stun_mapping.get("port") or 0)
-        except (TypeError, ValueError):
-            stun_port = 0
-        if 1 <= stun_port <= 65535:
-            return stun_port
-        return self.announced_port()
-
     def _advertised_addresses(self, public_ip: str = "") -> List[str]:
         addresses: List[str] = []
 
@@ -731,10 +719,6 @@ class FinetNode:
                 continue
             if (host, port) not in endpoints:
                 endpoints.append((host, port))
-        if public_ip:
-            stun_pair = (public_ip, self.dht_announce_port())
-            if stun_pair not in endpoints:
-                endpoints.append(stun_pair)
         return endpoints
 
     async def _start_udp_transport(self) -> None:
@@ -1767,7 +1751,7 @@ class FinetNode:
             auto = TRANSPORT_AUTO in scopes
             if hasattr(rendezvous, "set_auto"):
                 rendezvous.set_auto(auto)
-            port = self.dht_announce_port()
+            port = self.announced_port()
             if not self.is_reachable():
                 self._sync_relay_announce(rendezvous)
             if scopes & {TRANSPORT_DHT, TRANSPORT_AUTO}:
@@ -6990,6 +6974,10 @@ class FinetNode:
         for host, port in self._recent_dial_targets(8, ignore_backoff=True):
             self._spawn_bg(self._safe_dial(host, port))
             mesh_dials += 1
+        if (not self.is_reachable() or not self.inbound_confirmed) and self._relay_conn is None:
+            self._relay_hint_attempts.clear()
+            self._relay_attempts.clear()
+            self._spawn_bg(self.ensure_relay(force=not self.inbound_confirmed))
         logger.info(
             "Manual discovery refresh: %d overlay(s), rendezvous=%s, %d member dial(s), %d mesh dial(s)",
             announced,

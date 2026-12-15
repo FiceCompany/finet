@@ -393,16 +393,8 @@ def test_cgnat_classify_role() -> None:
     relayed_node.role = ROLE_RELAYED
     relayed_node.stun_mapping = {"address": "85.121.148.189", "port": 54516}
     check(
-        "ROLE_RELAYED announces STUN external UDP port on Mainline DHT",
-        relayed_node.dht_announce_port() == 54516,
-    )
-    direct_acc, direct_sec = make_account("stun_direct")
-    direct_node = FinetNode(direct_acc, port=9400, identity_secret=direct_sec)
-    direct_node.role = ROLE_DIRECT
-    direct_node.stun_mapping = {"address": "85.121.148.189", "port": 54516}
-    check(
-        "ROLE_DIRECT announces TCP port on Mainline DHT",
-        direct_node.dht_announce_port() == direct_node.announced_port(),
+        "ROLE_RELAYED keeps listening port 9400 for announced_port even with ephemeral STUN port",
+        relayed_node.announced_port() == 9400,
     )
     relayed_node._udp_sessions[("1.2.3.4", 9400)] = {"nid": "UDP_PEER_1", "last": time.monotonic()}
     relayed_node._udp_sessions[("1.2.3.4", 9401)] = {"nid": "UDP_PEER_1", "last": time.monotonic()}
