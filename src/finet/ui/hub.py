@@ -9,8 +9,8 @@ from pathlib import Path
 
 from typing import List
 
-from PyQt6.QtCore import QSize, Qt, QEvent, QTimer, pyqtSignal
-from PyQt6.QtGui import QColor, QCursor, QIcon, QKeySequence, QPainter, QPixmap, QShortcut
+from PyQt6.QtCore import QObject, QSize, Qt, QEvent, QTimer, QUrl, pyqtSignal
+from PyQt6.QtGui import QColor, QCursor, QDesktopServices, QIcon, QKeySequence, QPainter, QPixmap, QShortcut
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -32,6 +32,8 @@ from PyQt6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
+    QSlider,
+    QSpinBox,
     QSystemTrayIcon,
     QTabWidget,
     QTextEdit,
@@ -72,6 +74,7 @@ from finet.core.config import (
     DOWNLOADS_DIR,
     ICONS_DIR,
     SOUNDS_DIR,
+    TEMP_DIR,
     TRANSPORT_AUTO,
     TRANSPORT_BOOTSTRAP,
     TRANSPORT_CONNECTIONS,
@@ -133,6 +136,7 @@ from finet.ui import emoji_pack
 from finet.ui import icons as finet_icons
 from finet.ui.clipboard_history import ClipboardHistoryDialog, ClipboardHistoryManager
 from finet.ui.games import FavoriteGamesEditor
+from finet.ui.global_search import GlobalSearchDialog
 from finet.ui.lock_screen import LockDialog
 from finet.ui.unsaved import UnsavedBar, confirm_unsaved
 from finet.ui.vu_meter import MicLevelMeter
@@ -178,18 +182,22 @@ class SettingsTab(QWidget):
         self._tab_general_scroll, self._layout_general = _make_subtab()
         self._tab_t2t_scroll, self._layout_t2t = _make_subtab()
         self._tab_notify_scroll, self._layout_notify = _make_subtab()
-        self._tab_voice_scroll, self._layout_voice = _make_subtab()
+        self._tab_sound_scroll, self._layout_sound = _make_subtab()
+        self._tab_hotkeys_scroll, self._layout_hotkeys = _make_subtab()
         self._tab_automation_scroll, self._layout_automation = _make_subtab()
         self._tab_privacy_scroll, self._layout_privacy = _make_subtab()
         self._tab_recovery_scroll, self._layout_recovery = _make_subtab()
+        self._tab_voice_scroll = self._tab_sound_scroll
+        self._layout_voice = self._layout_sound
         self._tab_chats_scroll = self._tab_t2t_scroll
         self._layout_chats = self._layout_t2t
         self._layout = self._layout_general
 
         self.settings_tabs.addTab(self._tab_general_scroll, T("settings_tab_general"))
         self.settings_tabs.addTab(self._tab_t2t_scroll, T("settings_tab_t2t"))
-        self.settings_tabs.addTab(self._tab_notify_scroll, T("settings_tab_notify_keys"))
-        self.settings_tabs.addTab(self._tab_voice_scroll, T("settings_tab_voice_boards"))
+        self.settings_tabs.addTab(self._tab_notify_scroll, T("settings_notify_tab"))
+        self.settings_tabs.addTab(self._tab_sound_scroll, T("settings_tab_sound"))
+        self.settings_tabs.addTab(self._tab_hotkeys_scroll, T("settings_tab_hotkeys"))
         self.settings_tabs.addTab(self._tab_automation_scroll, T("settings_tab_automation"))
         self.settings_tabs.addTab(self._tab_privacy_scroll, T("settings_tab_privacy_devices"))
         self.settings_tabs.addTab(self._tab_recovery_scroll, T("settings_tab_recovery"))
@@ -236,6 +244,10 @@ class SettingsTab(QWidget):
         self.lbl_ghost_hint.setStyleSheet("color: palette(mid);")
         self.voice_note_key = QLineEdit(str(getattr(account, "voice_note_key", "V") or "V"))
         self.voice_note_key.setMaxLength(12)
+        self.chk_global_search_hotkey = QCheckBox(T("global_search_hotkey_label"))
+        self.chk_global_search_hotkey.setChecked(bool(getattr(account, "global_search_hotkey_enabled", True)))
+        self.global_search_hotkey_edit = QLineEdit(str(getattr(account, "global_search_hotkey", "Ctrl+K") or "Ctrl+K"))
+        self.global_search_hotkey_edit.setMaxLength(32)
         self.chk_lock_hotkey = QCheckBox(T("lock_hotkey_enable"))
         self.chk_lock_hotkey.setChecked(bool(getattr(account, "lock_hotkey_enabled", True)))
         self.lock_hotkey_edit = QLineEdit(str(getattr(account, "lock_hotkey", "Ctrl+L") or "Ctrl+L"))
@@ -244,6 +256,9 @@ class SettingsTab(QWidget):
         self.chk_clip_hotkey.setChecked(bool(getattr(account, "clipboard_history_enabled", True)))
         self.clip_hotkey_edit = QLineEdit(str(getattr(account, "clipboard_hotkey", "Ctrl+Shift+V") or "Ctrl+Shift+V"))
         self.clip_hotkey_edit.setMaxLength(32)
+        self.lbl_tab_switch_hotkeys_hint = QLabel(T("tab_switch_hotkeys_hint"))
+        self.lbl_tab_switch_hotkeys_hint.setWordWrap(True)
+        self.lbl_tab_switch_hotkeys_hint.setStyleSheet("color: palette(mid);")
         self.app_icon = QComboBox()
         self.app_icon.setIconSize(QSize(20, 20))
         self.btn_icon = QPushButton(T("app_icon_add"))
@@ -292,6 +307,7 @@ class SettingsTab(QWidget):
         self._build_emoji_group(account)
         self._build_devices_group(account)
         self._build_automation_group(account)
+        self._build_privacy_security_group(account)
         self._build_blocked_group()
         self._build_recovery_group()
         self.account_devices = AccountDevicesBox(account, password, network=network)
@@ -315,32 +331,37 @@ class SettingsTab(QWidget):
         self._layout_t2t.addRow(self.chk_t2t_status_tabs)
         self._layout_t2t.addRow(self.chk_scroll_down_btn)
         self._layout_t2t.addRow(self.chk_t2t_formatting)
-        self._add_row("voice_note_key_label", self.voice_note_key, form=self._layout_t2t)
         self._layout_t2t.addRow(self.emoji_box)
 
-        # Sub-tab 2: Notifications & Keys
+        # Sub-tab 2: Notifications & GIF
         self._layout_notify.addRow(self.notify_box)
-        self._add_row("notify_sound", notify_row, form=self._layout_notify)
-        self._add_row("call_sound", call_row, form=self._layout_notify)
-        self._layout_notify.addRow(self.chk_lock_hotkey)
-        self._add_row("lock_hotkey_label", self.lock_hotkey_edit, form=self._layout_notify)
-        self._layout_notify.addRow(self.chk_clip_hotkey)
-        self._add_row("clip_hotkey_label", self.clip_hotkey_edit, form=self._layout_notify)
+        self._layout_notify.addRow(self.gif_box)
 
-        # Sub-tab 3: Voice, Boards, Panels
-        self._layout_voice.addRow(self.devices_box)
-        self._layout_voice.addRow(self.gif_box)
+        # Sub-tab 3: Sound (audio/video devices, Noise Gate, notification & call sounds)
+        self._layout_sound.addRow(self.devices_box)
+        self._add_row("notify_sound", notify_row, form=self._layout_sound)
+        self._add_row("call_sound", call_row, form=self._layout_sound)
 
-        # Sub-tab 4: Automation
+        # Sub-tab 4: Hotkeys
+        self._layout_hotkeys.addRow(self.chk_global_search_hotkey, self.global_search_hotkey_edit)
+        self._layout_hotkeys.addRow(self.chk_lock_hotkey, self.lock_hotkey_edit)
+        self._layout_hotkeys.addRow(self.chk_clip_hotkey, self.clip_hotkey_edit)
+        self._add_row("voice_note_key_label", self.voice_note_key, form=self._layout_hotkeys)
+        self._layout_hotkeys.addRow(self.lbl_tab_switch_hotkeys_hint)
+
+        # Sub-tab 5: Automation
         self._layout_automation.addRow(self.automation_box)
 
-        # Sub-tab 5: Privacy & Devices
+        # Sub-tab 6: Privacy & Devices
         self._layout_privacy.addRow(self.chk_ghost_mode)
         self._layout_privacy.addRow(self.lbl_ghost_hint)
+        self._layout_privacy.addRow(self.chk_verify_sha256)
+        self._add_row("auto_lock_label", self.auto_lock_spin, form=self._layout_privacy)
+        self._layout_privacy.addRow(self.panic_box)
         self._layout_privacy.addRow(self.account_devices)
         self._layout_privacy.addRow(self.blocked_group)
 
-        # Sub-tab 6: Recovery (.fibackup)
+        # Sub-tab 7: Recovery (.fibackup)
         self._layout_recovery.addRow(self.backup_group)
 
         outer.addWidget(self.unsaved)
@@ -350,14 +371,16 @@ class SettingsTab(QWidget):
             self.theme, self.lang, self.interface_font, self.app_icon,
             self.chk_minimize_to_tray, self.chk_show_media_history,
             self.chk_t2t_status_tabs, self.chk_compacted_mode, self.chk_scroll_down_btn,
-            self.chk_t2t_formatting, self.chk_ghost_mode,
+            self.chk_t2t_formatting, self.chk_ghost_mode, self.chk_verify_sha256,
+            self.auto_lock_spin, self.panic_pin_edit, self.panic_action_combo,
+            self.chk_global_search_hotkey, self.global_search_hotkey_edit,
             self.voice_note_key, self.chk_lock_hotkey, self.lock_hotkey_edit,
             self.chk_clip_hotkey, self.clip_hotkey_edit,
             self.notify, self.call_sound,
             self.chk_notify_enabled, self.chk_notify_t2t, self.chk_notify_calls,
             self.chk_notify_servers, self.chk_notify_fields,
             self.downloads_dir, self.emoji_pack, self.device_input, self.device_output,
-            self.device_camera,
+            self.device_camera, self.mic_noise_gate_slider,
         )
         self._applied_theme = self._theme_token(account.theme)
         self._applied_font = str(getattr(account, "interface_font", "") or "")
@@ -452,6 +475,22 @@ class SettingsTab(QWidget):
 
         self.mic_level_meter = MicLevelMeter(box)
         form.addRow("", self.mic_level_meter)
+
+        self.mic_noise_gate_slider = QSlider(Qt.Orientation.Horizontal)
+        self.mic_noise_gate_slider.setRange(0, 100)
+        gate_val = max(0, min(100, int(getattr(account, "mic_noise_gate", 0) or 0)))
+        self.mic_noise_gate_slider.setValue(gate_val)
+        self.lbl_noise_gate_val = QLabel(f"{gate_val}%")
+        self.mic_noise_gate_slider.valueChanged.connect(
+            lambda v: self.lbl_noise_gate_val.setText(f"{int(v)}%")
+        )
+        gate_row = QHBoxLayout()
+        gate_row.setContentsMargins(0, 0, 0, 0)
+        gate_row.addWidget(self.mic_noise_gate_slider, 1)
+        gate_row.addWidget(self.lbl_noise_gate_val)
+        gate_wrap = QWidget()
+        gate_wrap.setLayout(gate_row)
+        self._box_row(form, "mic_noise_gate_label", gate_wrap)
 
         hint = QLabel(T("devices_group_hint"))
         hint.setWordWrap(True)
@@ -787,6 +826,47 @@ class SettingsTab(QWidget):
         self._label_keys.append((key, label, fallback))
         (form or self._layout).addRow(label, field)
 
+    def _build_privacy_security_group(self, account) -> None:
+        self.chk_verify_sha256 = QCheckBox(T("verify_sha256_label"))
+        self.chk_verify_sha256.setChecked(bool(getattr(account, "verify_file_sha256", False)))
+        self.auto_lock_spin = QSpinBox()
+        self.auto_lock_spin.setRange(0, 1440)
+        self.auto_lock_spin.setValue(max(0, min(1440, int(getattr(account, "auto_lock_minutes", 0) or 0))))
+
+        self.panic_box = QGroupBox(T("panic_pin_group"))
+        pform = QFormLayout(self.panic_box)
+        self.panic_pin_edit = QLineEdit()
+        self.panic_pin_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.panic_pin_edit.setMaxLength(32)
+        has_pin = bool(getattr(account, "panic_pin_hash", ""))
+        self.panic_pin_edit.setPlaceholderText(T("panic_pin_set_ph") if has_pin else T("panic_pin_ph"))
+        self._clear_panic_pin_requested = False
+        self.btn_clear_panic_pin = QPushButton(T("panic_pin_clear"))
+        self.btn_clear_panic_pin.setEnabled(has_pin)
+        self.btn_clear_panic_pin.clicked.connect(self._request_clear_panic_pin)
+        pin_row = self._row_with_button(self.panic_pin_edit, self.btn_clear_panic_pin)
+        self.panic_action_combo = QComboBox()
+        self._refill_panic_actions(str(getattr(account, "panic_action", "clear_cache") or "clear_cache"))
+        self._box_row(pform, "panic_pin_label", pin_row)
+        self._box_row(pform, "panic_action_label", self.panic_action_combo)
+
+    def _refill_panic_actions(self, selected: str = "") -> None:
+        cur = selected or str(self.panic_action_combo.currentData() or getattr(self.account, "panic_action", "clear_cache") or "clear_cache")
+        self.panic_action_combo.blockSignals(True)
+        self.panic_action_combo.clear()
+        self.panic_action_combo.addItem(T("panic_action_clear_cache"), "clear_cache")
+        self.panic_action_combo.addItem(T("panic_action_hide_chats"), "hide_chats")
+        idx = self.panic_action_combo.findData(cur)
+        self.panic_action_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self.panic_action_combo.blockSignals(False)
+
+    def _request_clear_panic_pin(self) -> None:
+        self._clear_panic_pin_requested = True
+        self.panic_pin_edit.clear()
+        self.panic_pin_edit.setPlaceholderText(T("panic_pin_ph"))
+        self.btn_clear_panic_pin.setEnabled(False)
+        self.unsaved.set_dirty()
+
     def _build_blocked_group(self) -> None:
         self.blocked_group = QGroupBox(T("blocked_list_label"))
         lay = QVBoxLayout(self.blocked_group)
@@ -1013,13 +1093,22 @@ class SettingsTab(QWidget):
         self.lbl_ghost_hint.setText(T("ghost_mode_hint"))
         self.chk_lock_hotkey.setText(T("lock_hotkey_enable"))
         self.chk_clip_hotkey.setText(T("clip_hotkey_enable"))
+        self.chk_global_search_hotkey.setText(T("global_search_hotkey_label"))
+        self.lbl_tab_switch_hotkeys_hint.setText(T("tab_switch_hotkeys_hint"))
+        self.chk_verify_sha256.setText(T("verify_sha256_label"))
+        self.panic_box.setTitle(T("panic_pin_group"))
+        self.btn_clear_panic_pin.setText(T("panic_pin_clear"))
+        has_pin = bool(getattr(self.account, "panic_pin_hash", "")) and not getattr(self, "_clear_panic_pin_requested", False)
+        self.panic_pin_edit.setPlaceholderText(T("panic_pin_set_ph") if has_pin else T("panic_pin_ph"))
+        self._refill_panic_actions()
         self.settings_tabs.setTabText(0, T("settings_tab_general"))
         self.settings_tabs.setTabText(1, T("settings_tab_t2t"))
-        self.settings_tabs.setTabText(2, T("settings_tab_notify_keys"))
-        self.settings_tabs.setTabText(3, T("settings_tab_voice_boards"))
-        self.settings_tabs.setTabText(4, T("settings_tab_automation"))
-        self.settings_tabs.setTabText(5, T("settings_tab_privacy_devices"))
-        self.settings_tabs.setTabText(6, T("settings_tab_recovery"))
+        self.settings_tabs.setTabText(2, T("settings_notify_tab"))
+        self.settings_tabs.setTabText(3, T("settings_tab_sound"))
+        self.settings_tabs.setTabText(4, T("settings_tab_hotkeys"))
+        self.settings_tabs.setTabText(5, T("settings_tab_automation"))
+        self.settings_tabs.setTabText(6, T("settings_tab_privacy_devices"))
+        self.settings_tabs.setTabText(7, T("settings_tab_recovery"))
         self.automation_box.setTitle(T("automation_title"))
         self.lbl_automation_hint.setText(T("automation_hint"))
         self.edit_snippet_cmd.setPlaceholderText(T("automation_cmd_ph"))
@@ -1226,6 +1315,12 @@ class SettingsTab(QWidget):
             extra_theme = (
                 {"custom_theme": custom_spec} if theme_changed else {}
             )
+            extra_panic = {}
+            new_pin = self.panic_pin_edit.text().strip()
+            if new_pin:
+                extra_panic["panic_pin"] = new_pin
+            elif getattr(self, "_clear_panic_pin_requested", False):
+                extra_panic["panic_pin"] = ""
             update_mutable_profile(
                 self.account,
                 self.password,
@@ -1247,8 +1342,14 @@ class SettingsTab(QWidget):
                 show_scroll_down_btn=self.chk_scroll_down_btn.isChecked(),
                 t2t_formatting_enabled=self.chk_t2t_formatting.isChecked(),
                 ghost_mode=self.chk_ghost_mode.isChecked(),
+                verify_file_sha256=self.chk_verify_sha256.isChecked(),
+                auto_lock_minutes=int(self.auto_lock_spin.value()),
+                panic_action=str(self.panic_action_combo.currentData() or "clear_cache"),
+                mic_noise_gate=int(self.mic_noise_gate_slider.value()),
                 t2t_snippets=dict(self._snippets),
                 voice_note_key=(self.voice_note_key.text().strip() or "V").upper(),
+                global_search_hotkey_enabled=self.chk_global_search_hotkey.isChecked(),
+                global_search_hotkey=(self.global_search_hotkey_edit.text().strip() or "Ctrl+K"),
                 lock_hotkey_enabled=self.chk_lock_hotkey.isChecked(),
                 lock_hotkey=(self.lock_hotkey_edit.text().strip() or "Ctrl+L"),
                 clipboard_history_enabled=self.chk_clip_hotkey.isChecked(),
@@ -1265,8 +1366,14 @@ class SettingsTab(QWidget):
                     if self._cameras_ready
                     else {}
                 ),
+                **extra_panic,
                 **extra_theme,
             )
+            self._clear_panic_pin_requested = False
+            self.panic_pin_edit.clear()
+            has_pin = bool(getattr(self.account, "panic_pin_hash", ""))
+            self.panic_pin_edit.setPlaceholderText(T("panic_pin_set_ph") if has_pin else T("panic_pin_ph"))
+            self.btn_clear_panic_pin.setEnabled(has_pin)
             self.unsaved.set_saved()
             from finet.services import gif_service
 
@@ -1811,6 +1918,10 @@ class MainHub(QWidget):
         self.btn_media_history.clicked.connect(self._open_media_history)
         self.btn_media_history.setVisible(bool(getattr(account, "show_media_history", True)))
         head.addWidget(self.btn_media_history)
+        self.btn_global_search = QPushButton(T("global_search_btn"))
+        self.btn_global_search.setIcon(finet_icons.theme_icon("search", theme_name, size=15))
+        self.btn_global_search.clicked.connect(self.open_global_search)
+        head.addWidget(self.btn_global_search)
         self.btn_about = QPushButton(T("about_us"))
         self.btn_about.setObjectName("AppAbout")
         self.btn_about.clicked.connect(lambda: AboutDialog(self).exec())
@@ -1952,7 +2063,11 @@ class MainHub(QWidget):
         self._tab_shortcuts: list[QShortcut] = []
         self._lock_shortcut: QShortcut | None = None
         self._clip_shortcut: QShortcut | None = None
+        self._search_shortcut: QShortcut | None = None
+        self._lock_open = False
+        self._last_activity_ts = time.monotonic()
         self._setup_shortcuts()
+        self._install_idle_watcher()
         QTimer.singleShot(500, self._maybe_show_whats_new)
 
     def _on_tab_changed(self, index: int) -> None:
@@ -2639,6 +2754,8 @@ class MainHub(QWidget):
         self.btn_lock.setIcon(finet_icons.theme_icon("lock", theme_name, size=15))
         self.btn_media_history.setText(T("media_history_btn"))
         self.btn_media_history.setIcon(finet_icons.theme_icon("history", theme_name, size=15))
+        self.btn_global_search.setText(T("global_search_btn"))
+        self.btn_global_search.setIcon(finet_icons.theme_icon("search", theme_name, size=15))
         self.btn_about.setText(T("about_us"))
         self.settings.retranslate()
         self.profile_settings.retranslate()
@@ -2740,10 +2857,16 @@ class MainHub(QWidget):
         self.btn_dnd.setIcon(finet_icons.theme_icon("dnd", theme_name, size=15))
         self.btn_lock.setIcon(finet_icons.theme_icon("lock", theme_name, size=15))
         self.btn_media_history.setIcon(finet_icons.theme_icon("history", theme_name, size=15))
+        self.btn_global_search.setIcon(finet_icons.theme_icon("search", theme_name, size=15))
         for view in (self.t2t_view, self.bay_view, self.servers_view):
             refresh = getattr(view, "refresh_settings", None)
             if refresh:
                 refresh()
+        self.network_tab.retranslate()
+        gate_val = int(getattr(self.account, "mic_noise_gate", 0) or 0)
+        voice_sess = getattr(self.t2t_view, "voice_session", None)
+        if voice_sess is not None and hasattr(voice_sess, "set_noise_gate"):
+            voice_sess.set_noise_gate(gate_val)
 
     def _setup_shortcuts(self) -> None:
         for num in range(1, 9):
@@ -2754,7 +2877,7 @@ class MainHub(QWidget):
         self._rebind_dynamic_shortcuts()
 
     def _rebind_dynamic_shortcuts(self) -> None:
-        for attr in ("_lock_shortcut", "_clip_shortcut"):
+        for attr in ("_lock_shortcut", "_clip_shortcut", "_search_shortcut"):
             old = getattr(self, attr, None)
             if old is not None:
                 old.setEnabled(False)
@@ -2772,6 +2895,124 @@ class MainHub(QWidget):
             sc_clip.setContext(Qt.ShortcutContext.WindowShortcut)
             sc_clip.activated.connect(self.open_clipboard_history)
             self._clip_shortcut = sc_clip
+        if bool(getattr(self.account, "global_search_hotkey_enabled", True)):
+            seq_s = str(getattr(self.account, "global_search_hotkey", "Ctrl+K") or "Ctrl+K").strip() or "Ctrl+K"
+            sc_search = QShortcut(QKeySequence(seq_s), self)
+            sc_search.setContext(Qt.ShortcutContext.WindowShortcut)
+            sc_search.activated.connect(self.open_global_search)
+            self._search_shortcut = sc_search
+
+    def _install_idle_watcher(self) -> None:
+        class _IdleWatcher(QObject):
+            def __init__(self, owner: "MainHub") -> None:
+                super().__init__(owner)
+                self._owner = owner
+
+            def eventFilter(self, _obj, ev) -> bool:  # noqa: N802
+                if ev.type() in (
+                    QEvent.Type.KeyPress,
+                    QEvent.Type.MouseButtonPress,
+                    QEvent.Type.MouseMove,
+                    QEvent.Type.Wheel,
+                ):
+                    self._owner._last_activity_ts = time.monotonic()
+                return False
+
+        self._idle_filter = _IdleWatcher(self)
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self._idle_filter)
+        self._idle_timer = QTimer(self)
+        self._idle_timer.setInterval(10_000)
+        self._idle_timer.timeout.connect(self._check_auto_lock)
+        self._idle_timer.start()
+
+    def _check_auto_lock(self) -> None:
+        if self._closing or getattr(self, "_lock_open", False):
+            return
+        mins = int(getattr(self.account, "auto_lock_minutes", 0) or 0)
+        if mins <= 0:
+            return
+        if (time.monotonic() - self._last_activity_ts) >= mins * 60:
+            self.lock_window()
+
+    def _execute_panic_action(self) -> None:
+        try:
+            if hasattr(self, "clipboard_manager"):
+                self.clipboard_manager.clear()
+        except Exception:
+            pass
+        try:
+            if TEMP_DIR.exists():
+                for child in TEMP_DIR.iterdir():
+                    try:
+                        if child.is_file():
+                            child.unlink()
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        if str(getattr(self.account, "panic_action", "clear_cache") or "") == "hide_chats":
+            try:
+                self.t2t_view.current_contact_id = ""
+                self.t2t_view.current_target = ""
+                self.t2t_view.chat.clear()
+                for win in list(getattr(self.t2t_view, "_detached_chats", {}).values()):
+                    try:
+                        win.close()
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+            try:
+                self.bay_view.chat.clear()
+            except Exception:
+                pass
+
+    def open_global_search(self) -> None:
+        def _jump(entry: dict) -> None:
+            tgt = entry.get("target") or {}
+            ttype = str(tgt.get("type") or "")
+            if ttype in ("t2t_contact", "t2t_msg"):
+                cid = str(tgt.get("contact_id") or "")
+                idx = self.tabs.indexOf(self.t2t_view)
+                if idx >= 0:
+                    self.tabs.setCurrentIndex(idx)
+                if cid and hasattr(self.t2t_view, "select_contact_by_id"):
+                    self.t2t_view.select_contact_by_id(cid)
+            elif ttype == "room":
+                sid = str(tgt.get("server_id") or "")
+                idx = self.tabs.indexOf(self.servers_view)
+                if idx >= 0:
+                    self.tabs.setCurrentIndex(idx)
+                if sid:
+                    self.servers_view.open_room(sid)
+            elif ttype == "bayevery":
+                idx = self.tabs.indexOf(self.bay_view)
+                if idx >= 0:
+                    self.tabs.setCurrentIndex(idx)
+            elif ttype == "file":
+                local = str(tgt.get("local_path") or "").strip()
+                if local:
+                    p = Path(local)
+                    if p.exists():
+                        from finet.ui.file_viewer import FilePreviewDialog, can_preview_file
+
+                        if can_preview_file(p):
+                            FilePreviewDialog(p, theme=getattr(self.account, "theme", ""), parent=self).exec()
+                        else:
+                            QDesktopServices.openUrl(QUrl.fromLocalFile(str(p)))
+
+        dlg = GlobalSearchDialog(
+            theme=getattr(self.account, "theme", ""),
+            network=self.network,
+            t2t_view=self.t2t_view,
+            bay_view=self.bay_view,
+            servers_view=self.servers_view,
+            on_activate=_jump,
+            parent=self,
+        )
+        dlg.exec()
 
     def _switch_tab_by_number(self, number: int) -> None:
         order = (
@@ -2808,8 +3049,17 @@ class MainHub(QWidget):
             logger.debug("saving dnd_mode failed", exc_info=True)
 
     def lock_window(self) -> None:
-        dlg = LockDialog(self.account, self.password, theme=getattr(self.account, "theme", ""), parent=self)
-        dlg.exec()
+        if getattr(self, "_lock_open", False):
+            return
+        self._lock_open = True
+        try:
+            dlg = LockDialog(self.account, self.password, theme=getattr(self.account, "theme", ""), parent=self)
+            dlg.exec()
+            self._last_activity_ts = time.monotonic()
+            if getattr(dlg, "panic_triggered", False):
+                self._execute_panic_action()
+        finally:
+            self._lock_open = False
 
     def open_clipboard_history(self) -> None:
         if not hasattr(self, "clipboard_manager"):
@@ -2904,6 +3154,14 @@ class MainHub(QWidget):
                 event.ignore()
                 return
             self._closing = True
+            try:
+                app = QApplication.instance()
+                if app is not None and hasattr(self, "_idle_filter"):
+                    app.removeEventFilter(self._idle_filter)
+                if hasattr(self, "_idle_timer"):
+                    self._idle_timer.stop()
+            except Exception:
+                pass
             try:
                 self.t2t_view.flush_draft()
                 self.t2t_view.close()

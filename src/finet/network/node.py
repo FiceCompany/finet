@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import ipaddress
 import json
 import logging
@@ -16,6 +17,8 @@ import uuid
 from collections import deque
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional, Set, Tuple
+
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from finet.core import devices_mesh, transport_crypto as tcrypto
 from finet.core.account import EMPTY_CLEARS_PROFILE_FIELDS, Account
@@ -354,6 +357,7 @@ class FinetNode:
                     secret = bytes.fromhex(raw_key)
                 except ValueError:
                     secret = b""
+        self._identity_secret = bytes(secret)
         self._sign_private, self._sign_public = tcrypto.signing_keypair(secret)
         if self._sign_private is None:
             logger.warning(
@@ -439,6 +443,8 @@ class FinetNode:
         self.on_peer_lost: Optional[Callable[[str], None]] = None
         self.on_status: Optional[Callable[[str], None]] = None
         self.on_self_revoked: Optional[Callable[[str], None]] = None
+        self.on_own_device_connected: Optional[Callable[[str], None]] = None
+        self.on_devices_changed: Optional[Callable[[List[Dict[str, Any]]], None]] = None
         self.hosted_servers: Dict[str, Dict[str, Any]] = {}
         self.server_members: Dict[str, Set[str]] = {}
         self.server_member_profiles: Dict[str, Dict[str, Dict[str, Any]]] = {}
@@ -2344,6 +2350,49 @@ class FinetNode:
             if self._loop is not None:
                 self._spawn_bg(self.stop())
 
+    def _sync_cipher_key(self) -> Optional[bytes]:
+        secret = getattr(self, "_identity_secret", b"")
+        if not secret:
+            return None
+        return hashlib.sha256(bytes(secret) + b"finet-sync-v1").digest()
+
+    def _seal_sync_packet(self, pkt: Dict[str, Any]) -> Dict[str, Any]:
+        key = self._sync_cipher_key()
+        if key is None:
+            return pkt
+        nonce = os.urandom(12)
+        aad = f"sync:{self.account.nid}".encode("utf-8")
+        plain = json.dumps(pkt, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        ct = AESGCM(key).encrypt(nonce, plain, aad)
+        return {
+            "protocol": PROTOCOL_SYNC,
+            "action": str(pkt.get("action") or "sync"),
+            "payload": {
+                "sealed": base64.b64encode(nonce + ct).decode("ascii"),
+                "from_dev": str(getattr(self.account, "device_id", "") or ""),
+            },
+        }
+
+    def _open_sync_packet(self, pkt: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        payload = pkt.get("payload")
+        if not isinstance(payload, dict) or not payload.get("sealed"):
+            return None
+        key = self._sync_cipher_key()
+        if key is None:
+            return None
+        try:
+            raw = base64.b64decode(str(payload["sealed"]).encode("ascii"))
+            if len(raw) <= 28:
+                return None
+            aad = f"sync:{self.account.nid}".encode("utf-8")
+            plain = AESGCM(key).decrypt(raw[:12], raw[12:], aad)
+            inner = json.loads(plain.decode("utf-8"))
+            if isinstance(inner, dict):
+                return inner
+        except Exception:
+            return None
+        return None
+
     def revoke_device(self, device_id: str) -> bool:
         """Revoke ``device_id`` locally, publish signed revocation to DHT, and kick live links."""
         dev_id = str(device_id or "").strip()
@@ -2367,6 +2416,18 @@ class FinetNode:
             if rec["sig"]:
                 self.dht.put(self._device_revoke_key(self.account.nid, dev_id), rec)
                 kick_pkt = {"action": "device_revoked", "protocol": "finet/control", "payload": rec}
+        sync_pkt = {
+            "protocol": PROTOCOL_SYNC,
+            "action": "sync_devices",
+            "payload": {"devices": devices_mesh.devices(self.account)},
+        }
+        if self._loop is not None:
+            self._spawn_bg(self.broadcast_own_devices(sync_pkt))
+        if callable(self.on_devices_changed):
+            try:
+                self.on_devices_changed(devices_mesh.devices(self.account))
+            except Exception:
+                logger.debug("on_devices_changed failed", exc_info=True)
         kicked: List[Tuple[str, PeerConnection]] = []
         for pid, conn in list(self.peers.items()):
             cdev = str(
@@ -2394,9 +2455,9 @@ class FinetNode:
     async def broadcast_own_devices(self, pkt: Dict[str, Any]) -> int:
         """Send an encrypted sync packet to other live devices of this account."""
         own_dev = str(getattr(self.account, "device_id", "") or "").strip()
-        targets = []
+        targets: List[Tuple[Any, bool]] = []
         for conn in list(self.peers.values()):
-            if not getattr(conn, "alive", True) or not getattr(conn, "encrypted", False):
+            if not getattr(conn, "alive", True):
                 continue
             if str(getattr(conn, "nid", "") or "") != str(self.account.nid):
                 continue
@@ -2405,10 +2466,23 @@ class FinetNode:
                 continue
             if self._is_device_revoked(self.account.nid, cdev, self._sign_public):
                 continue
-            targets.append(conn)
+            targets.append((conn, bool(getattr(conn, "encrypted", False))))
+        if not targets:
+            relay_peer = self._relay_peers.get(self.account.nid)
+            if relay_peer is not None and getattr(relay_peer, "alive", False):
+                targets.append((relay_peer, False))
         if not targets:
             return 0
-        results = await asyncio.gather(*(c.send(pkt) for c in targets), return_exceptions=True)
+        sealed_pkt = None
+        coros = []
+        for conn, is_enc in targets:
+            if is_enc:
+                coros.append(conn.send(pkt))
+            else:
+                if sealed_pkt is None:
+                    sealed_pkt = self._seal_sync_packet(pkt)
+                coros.append(conn.send(sealed_pkt))
+        results = await asyncio.gather(*coros, return_exceptions=True)
         return sum(1 for r in results if r is True)
 
     def network_status(self) -> Dict[str, Any]:
@@ -2444,6 +2518,7 @@ class FinetNode:
             except Exception:
                 pass
         counts = presence_counts(self.peers, rendezvous, self.account.nid)
+        relay_snap = self.relay_status()
         return {
             "finet_nodes": counts["nodes"],
             "finet_addresses": counts["addresses"],
@@ -2458,7 +2533,8 @@ class FinetNode:
             "bootstrap": self.bootstrap_status_snapshot(),
             "own_server": self.own_server_status(),
             "nat": dict(self.nat_status),
-            "relay": self.relay_status(),
+            "relay": relay_snap,
+            "topology": self._build_topology_snapshot(relay_snap),
             "port": self.port,
             "fw_ok": bool(getattr(self, "inbound_allowed", True)),
             "public_ip": str(self.stun_mapping.get("address") or ""),
@@ -2478,6 +2554,90 @@ class FinetNode:
                  "online": sum(1 for m in (n.get("members") or []) if m.get("online")),
                  "members": len(n.get("members") or [])}
                 for n in self.list_networks()
+            ],
+        }
+
+    def _build_topology_snapshot(self, relay_snap: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Real, live peer/relay/LAN topology for the Network Map view."""
+        relay_info = relay_snap if isinstance(relay_snap, dict) else self.relay_status()
+        lan_peers = self.list_lan_peers()
+        lan_nids = {str(lp.get("nid") or "") for lp in lan_peers if lp.get("nid")}
+        peer_rows: List[Dict[str, Any]] = []
+        seen_ids: Set[str] = set()
+        for pid, conn in list(self.peers.items()):
+            if not getattr(conn, "alive", False):
+                continue
+            prof = getattr(conn, "profile", None) or {}
+            nid = str(getattr(conn, "nid", "") or prof.get("nid") or "")
+            name = str(prof.get("name") or nid[:10] or pid[:10])
+            addr_tuple = None
+            try:
+                if getattr(conn, "writer", None) is not None:
+                    addr_tuple = conn.writer.get_extra_info("peername")
+            except Exception:
+                addr_tuple = None
+            host = str(addr_tuple[0]) if isinstance(addr_tuple, tuple) and addr_tuple else ""
+            port = int(addr_tuple[1]) if isinstance(addr_tuple, tuple) and len(addr_tuple) > 1 and str(addr_tuple[1]).isdigit() else 0
+            is_lan = bool(nid and nid in lan_nids)
+            if not is_lan and host:
+                try:
+                    ip_obj = ipaddress.ip_address(host.split("%")[0])
+                    is_lan = ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local
+                except ValueError:
+                    is_lan = False
+            route = "lan" if is_lan else ("relay" if getattr(conn, "relay_nid", "") else "direct")
+            peer_rows.append(
+                {
+                    "peer_id": pid,
+                    "nid": nid,
+                    "name": name,
+                    "route": route,
+                    "encrypted": bool(getattr(conn, "encrypted", False)),
+                    "outbound": bool(getattr(conn, "outbound", False)),
+                    "addr": f"{host}:{port}" if host and port else host,
+                }
+            )
+            if nid:
+                seen_ids.add(nid)
+        for nid, rpeer in list(self._relay_peers.items()):
+            if not getattr(rpeer, "alive", False) or nid in seen_ids:
+                continue
+            prof = getattr(rpeer, "profile", None) or {}
+            peer_rows.append(
+                {
+                    "peer_id": getattr(rpeer, "peer_id", f"relay:{nid[:16]}"),
+                    "nid": nid,
+                    "name": str(prof.get("name") or nid[:10]),
+                    "route": "relay",
+                    "encrypted": False,
+                    "outbound": True,
+                    "addr": f"relay:{str(relay_info.get('relay_nid') or '')[:8]}",
+                }
+            )
+            seen_ids.add(nid)
+        return {
+            "self": {
+                "nid": str(getattr(self.account, "nid", "") or ""),
+                "name": str(getattr(self.account, "name", "") or ""),
+                "port": int(self.port or 0),
+                "reachable": bool(getattr(self, "inbound_allowed", True)),
+                "public_ip": str(self.stun_mapping.get("address") or ""),
+            },
+            "relay": {
+                "connected": bool(relay_info.get("relay_connected")),
+                "nid": str(relay_info.get("relay_nid") or ""),
+                "role": str(relay_info.get("role") or ""),
+                "enabled": bool(relay_info.get("enabled", True)),
+            },
+            "peers": peer_rows,
+            "lan": [
+                {
+                    "nid": str(lp.get("nid") or ""),
+                    "name": str(lp.get("name") or ""),
+                    "host": str(lp.get("host") or ""),
+                    "port": int(lp.get("port") or 0),
+                }
+                for lp in lan_peers
             ],
         }
 
@@ -2743,6 +2903,8 @@ class FinetNode:
         payload = {
             "profile": self.profile(include_media=True), "peer_id": self.peer_id,
             "device_id": str(getattr(self.account, "device_id", "") or ""),
+            "device_name": str(getattr(self.account, "device_name", "") or ""),
+            "device_platform": str(getattr(self.account, "device_platform", "") or ""),
             "enc": self._enc_public,
             "enc_eph": eph_public,
             "enc_suite": tcrypto.ENC_SUITE,
@@ -2824,6 +2986,36 @@ class FinetNode:
         peer_nid = str((conn.profile or {}).get("nid") or "")
         if peer_nid:
             self._spawn_bg(self.relay_service.flush_offline(peer_nid, conn))
+        cdev = str(getattr(conn, "device_id", "") or "").strip()
+        own_dev = str(getattr(self.account, "device_id", "") or "").strip()
+        if (
+            peer_nid == str(self.account.nid)
+            and cdev
+            and cdev != own_dev
+            and not self._is_device_revoked(self.account.nid, cdev, self._sign_public)
+        ):
+            changed = devices_mesh.merge_devices(
+                self.account,
+                [
+                    {
+                        "device_id": cdev,
+                        "name": str(getattr(conn, "device_name", "") or (conn.profile or {}).get("name") or cdev[:12])[:60],
+                        "platform": str(getattr(conn, "device_platform", "") or "")[:32],
+                        "issued": int(time.time()),
+                        "revoked": False,
+                    }
+                ],
+            )
+            if changed and callable(self.on_devices_changed):
+                try:
+                    self.on_devices_changed(devices_mesh.devices(self.account))
+                except Exception:
+                    logger.debug("on_devices_changed failed", exc_info=True)
+            if callable(self.on_own_device_connected):
+                try:
+                    self.on_own_device_connected(cdev)
+                except Exception:
+                    logger.debug("on_own_device_connected failed", exc_info=True)
         return conn
 
     def _connection_from_hello(self, hello, reader, writer, outbound=False):
@@ -2904,6 +3096,8 @@ class FinetNode:
                 self._mark_pins_dirty()
         conn = PeerConnection(link_peer_id, reader, writer, profile)
         conn.device_id = remote_dev_id
+        conn.device_name = str(payload.get("device_name") or "")[:60]
+        conn.device_platform = str(payload.get("device_platform") or "")[:32]
         conn.outbound = outbound
         conn.listen_port = int(payload.get("port", 0))
         if not 1 <= conn.listen_port <= 65535:
@@ -4346,17 +4540,26 @@ class FinetNode:
             return
 
         if protocol == PROTOCOL_SYNC:
-            remote_dev = str(getattr(conn, "device_id", "") or "")
+            inner_pkt = pkt
+            payload_obj = pkt.get("payload") if isinstance(pkt.get("payload"), dict) else {}
+            if payload_obj.get("sealed"):
+                opened = self._open_sync_packet(pkt)
+                if opened is None:
+                    return
+                remote_dev = str(payload_obj.get("from_dev") or getattr(conn, "device_id", "") or "")
+                inner_pkt = opened
+            else:
+                remote_dev = str(getattr(conn, "device_id", "") or "")
+                if not getattr(conn, "encrypted", False) or str(getattr(conn, "nid", "") or "") != str(self.account.nid):
+                    return
             if (
-                not conn.encrypted
-                or str(conn.nid or "") != str(self.account.nid)
-                or not remote_dev
+                not remote_dev
                 or remote_dev == str(getattr(self.account, "device_id", "") or "")
                 or self._is_device_revoked(self.account.nid, remote_dev, self._sign_public)
             ):
                 return
             if self.on_packet:
-                self.on_packet(conn.peer_id, pkt)
+                self.on_packet(conn.peer_id, inner_pkt)
             return
 
         if protocol in (PROTOCOL_BOARD, PROTOCOL_SIGNALING) or action:
@@ -4724,6 +4927,12 @@ class FinetNode:
                     upd = payload.get("updates") or {}
                     if not isinstance(upd, dict) or not self._apply_creator_config(cfg, upd):
                         return True
+                    srv_proto.append_audit_log(
+                        cfg,
+                        str(profile.get("name") or profile.get("nid") or "creator"),
+                        "field_config",
+                        ", ".join(sorted(str(k) for k in upd.keys()))[:160],
+                    )
                     srv["config"] = cfg
                     admin_pkt = srv_proto.make_server_packet(
                         "admin",
@@ -4748,6 +4957,12 @@ class FinetNode:
                     return True
                 srv["config"] = cfg
                 notice = notice or {"key": "notice_channel_added", "args": {}}
+                srv_proto.append_audit_log(
+                    cfg,
+                    str(profile.get("name") or profile.get("nid") or "creator"),
+                    str(notice.get("key") or "channel_op"),
+                    str(payload.get("name") or payload.get("chan") or ""),
+                )
                 admin_pkt = srv_proto.make_server_packet(
                     "admin",
                     {"server_id": server_id, "config": cfg, "name": srv.get("name")},
@@ -4933,6 +5148,12 @@ class FinetNode:
                 if not pid:
                     return True
                 srv.setdefault("polls", {})[pid] = dict(poll)
+                srv_proto.append_audit_log(
+                    cfg,
+                    str(profile.get("name") or payload.get("sender") or ""),
+                    "poll_create",
+                    str(poll.get("question") or "")[:120],
+                )
                 srv_proto.append_history(srv, payload)
             if action == "poll_vote":
                 voter_nid = str(payload.get("voter_nid") or "")
@@ -5905,7 +6126,7 @@ class FinetNode:
                 conn = None
             if conn is None:
                 continue
-            if pid and conn.peer_id != pid:
+            if pid and not (conn.peer_id == pid or conn.peer_id.startswith(pid + ":")):
                 continue
             return await conn.send(packet)
         for addr in rec.get("udp_addrs") or []:
@@ -6095,7 +6316,9 @@ class FinetNode:
             payload["favorite_games"] = media.get("favorite_games", [])
         return payload
 
-    async def publish_bayevery(self, text: str, attachment: Optional[Dict] = None) -> Dict[str, Any]:
+    async def publish_bayevery(
+        self, text: str, attachment: Optional[Dict] = None, reply_to: Optional[Dict] = None
+    ) -> Dict[str, Any]:
         from finet.core.config import BAYEVERY_MAX_ATTACHMENT_BYTES, BAYEVERY_MAX_CHARS
 
         if self._is_ghost_mode():
@@ -6124,6 +6347,12 @@ class FinetNode:
             "attachment": attachment,
             "ts": time.time(),
         }
+        if isinstance(reply_to, dict) and reply_to.get("id"):
+            payload["reply_to"] = {
+                "id": str(reply_to.get("id") or "")[:64],
+                "name": str(reply_to.get("name") or "")[:48],
+                "text": str(reply_to.get("text") or "")[:300],
+            }
         env = self.gossip.make_envelope(MESH_TOPIC_BAYEVERY, payload, self.peer_id)
         if self._byte_size(env, self.GOSSIP_MAX_BYTES) > self.GOSSIP_MAX_BYTES:
             raise ValueError("BayEvery packet exceeds the gossip size limit")

@@ -467,8 +467,31 @@ def default_server_config(field: bool = False) -> Dict[str, Any]:
         "antiflood_limit": 0,
         "announce_text": "",
         "announce_interval_min": 0,
+        "audit_log": [],
     }
     return config
+
+
+def append_audit_log(
+    config: Dict[str, Any],
+    actor: str,
+    action: str,
+    detail: str = "",
+) -> List[Dict[str, Any]]:
+    """Append a structured admin audit entry into ``config['audit_log']`` (capped at 200)."""
+    log = list(config.get("audit_log") or []) if isinstance(config.get("audit_log"), list) else []
+    log.append(
+        {
+            "ts": time.time(),
+            "actor": str(actor or "")[:64],
+            "action": str(action or "")[:64],
+            "detail": str(detail or "")[:200],
+        }
+    )
+    if len(log) > 200:
+        log = log[-200:]
+    config["audit_log"] = log
+    return log
 
 
 def make_server_packet(action: str, payload: Optional[Dict] = None) -> Dict[str, Any]:

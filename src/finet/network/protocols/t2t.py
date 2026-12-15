@@ -45,6 +45,7 @@ def make_file_chunk(
     audio_title: str = "",
     duration: float = 0.0,
     is_voice: bool = False,
+    file_sha256: str = "",
 ) -> Dict[str, Any]:
     payload: Dict[str, Any] = {
         "file_id": file_id,
@@ -66,10 +67,31 @@ def make_file_chunk(
         payload["duration"] = float(duration)
     if is_voice:
         payload["is_voice"] = True
+    if file_sha256:
+        payload["file_sha256"] = str(file_sha256)[:128]
     return {
         "action": "file_chunk",
         "protocol": "/finet/t2t/1.0.0",
         "payload": payload,
+    }
+
+
+def make_file_resume_req(
+    file_id: str,
+    offset: int,
+    sender_profile: Dict[str, Any],
+    transport: str = "enet",
+) -> Dict[str, Any]:
+    return {
+        "action": "file_resume_req",
+        "protocol": "/finet/t2t/1.0.0",
+        "payload": {
+            "file_id": str(file_id or ""),
+            "offset": max(0, int(offset or 0)),
+            "sender": sender_profile,
+            "transport": transport,
+            "ts": time.time(),
+        },
     }
 
 
@@ -120,6 +142,7 @@ def make_call_signal(
     transport: str = "enet",
     muted: Optional[bool] = None,
     deafened: Optional[bool] = None,
+    recording: Optional[bool] = None,
 ) -> Dict[str, Any]:
     payload: Dict[str, Any] = {
         "call_id": call_id or str(uuid.uuid4()),
@@ -129,11 +152,13 @@ def make_call_signal(
         "transport": transport,
         "ts": time.time(),
     }
-    # Only call_state carries the flags; leaving them absent on offer/answer keeps the wire format for older peer...
+    # Only call_state carries the flags; leaving them absent on offer/answer keeps the wire format for older peers...
     if muted is not None:
         payload["muted"] = bool(muted)
     if deafened is not None:
         payload["deafened"] = bool(deafened)
+    if recording is not None:
+        payload["recording"] = bool(recording)
     return {
         "action": kind,
         "protocol": "/finet/t2t/1.0.0",

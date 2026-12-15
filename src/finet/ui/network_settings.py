@@ -56,6 +56,7 @@ from finet.core.config import (
 )
 from finet.network.relay import ROLE_DIRECT, ROLE_RELAYED
 from finet.ui.i18n import T
+from finet.ui.network_map import NetworkMapDialog
 from finet.ui.unsaved import UnsavedBar
 from finet.version import PRODUCT
 
@@ -251,6 +252,7 @@ class NetworkSettingsTab(QWidget):
         self._last_snapshot: dict = {}
         self._fw_pending_until = 0.0
         self._diag_dialog: NetworkDiagnosticsDialog | None = None
+        self._map_dialog: NetworkMapDialog | None = None
 
         mode = str(getattr(account, "transport_mode", "") or DEFAULT_TRANSPORT_MODE).lower()
         self._mode = mode if mode in (
@@ -274,6 +276,9 @@ class NetworkSettingsTab(QWidget):
         self.diag_button.setToolTip(T("net_diag_hint"))
         self.diag_button.clicked.connect(self._open_diagnostics)
         header.addWidget(self.diag_button)
+        self.map_button = QPushButton(T("network_map_btn"))
+        self.map_button.clicked.connect(self._open_network_map)
+        header.addWidget(self.map_button)
         self.switch_button = QPushButton(T("net_switch"))
         self.switch_button.clicked.connect(self.show_chooser)
         header.addWidget(self.switch_button)
@@ -950,6 +955,20 @@ class NetworkSettingsTab(QWidget):
         self._diag_dialog.raise_()
         self._diag_dialog.activateWindow()
 
+    def _open_network_map(self) -> None:
+        if self._map_dialog is None:
+            dlg = NetworkMapDialog(self._last_snapshot, parent=self)
+            dlg.finished.connect(self._on_map_closed)
+            self._map_dialog = dlg
+        else:
+            self._map_dialog.apply_snapshot(self._last_snapshot)
+        self._map_dialog.show()
+        self._map_dialog.raise_()
+        self._map_dialog.activateWindow()
+
+    def _on_map_closed(self) -> None:
+        self._map_dialog = None
+
     def _on_diag_closed(self, *_args) -> None:
         dlg = self._diag_dialog
         self._diag_dialog = None
@@ -996,6 +1015,8 @@ class NetworkSettingsTab(QWidget):
         if not isinstance(snapshot, dict):
             return
         self._last_snapshot = snapshot
+        if self._map_dialog is not None:
+            self._map_dialog.apply_snapshot(snapshot)
         dht = snapshot.get("dht") or {}
         state = str(dht.get("state") or "off")
         mark = "●" if state == "connected" else ("◐" if state in ("connecting", "searching") else "○")
@@ -1221,6 +1242,7 @@ class NetworkSettingsTab(QWidget):
         self.refresh_button.setToolTip(T("refresh_hint"))
         self.diag_button.setText(T("net_diag_btn"))
         self.diag_button.setToolTip(T("net_diag_hint"))
+        self.map_button.setText(T("network_map_btn"))
         self.switch_button.setText(T("net_switch"))
         if self._diag_dialog is not None:
             self._diag_dialog.retranslate()

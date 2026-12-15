@@ -24,6 +24,7 @@ from PyQt6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QHBoxLayout,
+    QHeaderView,
     QInputDialog,
     QLabel,
     QLineEdit,
@@ -35,6 +36,8 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSpinBox,
+    QTableWidget,
+    QTableWidgetItem,
     QTextBrowser,
     QVBoxLayout,
     QWidget,
@@ -87,16 +90,20 @@ from finet.ui.attach_preview import (
 )
 from finet.ui.chat_helpers import (
     ScrollDownButton,
+    anchor_id_at,
     attach_format_context_menu,
+    clean_reply_dict,
     date_key_for_ts,
     date_separator_html,
     extract_drop_code,
     format_chat_markup,
     format_date_separator,
     linkify_html,
+    quote_html,
 )
 from finet.ui.chat_menu import block_text_at, selected_text, show_copy_menu
 from finet.ui.clipboard_history import record_clipboard_text
+from finet.ui.file_viewer import FilePreviewDialog, can_preview_file
 from finet.ui.devices import (
     DeviceProbe,
     camera_probing_combo,
@@ -1376,6 +1383,48 @@ class VoiceDialog(QDialog):
         super().closeEvent(a0)
 
 
+class AuditLogDialog(QDialog):
+    """Admin-only view of persistent room audit actions."""
+
+    def __init__(self, server_data: dict, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(T("audit_log_title"))
+        self.resize(680, 440)
+        lay = QVBoxLayout(self)
+        cfg = (server_data or {}).get("config") or {}
+        entries = list(cfg.get("audit_log") or [])
+        entries.sort(key=lambda r: float((r or {}).get("ts") or 0.0), reverse=True)
+        if not entries:
+            lbl = QLabel(T("audit_log_empty"))
+            lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            lay.addWidget(lbl, 1)
+        else:
+            tbl = QTableWidget(len(entries), 4)
+            tbl.setHorizontalHeaderLabels([
+                T("audit_log_col_time"),
+                T("audit_log_col_actor"),
+                T("audit_log_col_action"),
+                T("audit_log_col_detail"),
+            ])
+            tbl.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+            tbl.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+            tbl.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+            tbl.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+            tbl.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+            for idx, entry in enumerate(entries):
+                ts = float(entry.get("ts") or 0.0)
+                stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts)) if ts else "—"
+                tbl.setItem(idx, 0, QTableWidgetItem(stamp))
+                tbl.setItem(idx, 1, QTableWidgetItem(str(entry.get("actor") or "")))
+                tbl.setItem(idx, 2, QTableWidgetItem(str(entry.get("action") or "")))
+                tbl.setItem(idx, 3, QTableWidgetItem(str(entry.get("detail") or "")))
+            self.table = tbl
+            lay.addWidget(tbl, 1)
+        close_btn = QPushButton(T("close"))
+        close_btn.clicked.connect(self.accept)
+        lay.addWidget(close_btn)
+
+
 class ServerWindow(QDialog):
     host_gone = pyqtSignal(str)
 
@@ -1408,6 +1457,8 @@ class ServerWindow(QDialog):
         self._attachments: Dict[str, dict] = {}
         self._rendered_msg_ids: set[str] = set()
         self._revealed_spoilers: set[str] = set()
+        self._lines: Dict[str, dict] = {}
+        self._reply: Optional[dict] = None
         self._gif_picker: Optional[GifPickerDialog] = None
         self._gif_fetcher: Optional[GifFetcher] = None
         self._gif_handler: Optional[GifObjectHandler] = None
@@ -1467,6 +1518,9 @@ class ServerWindow(QDialog):
         self.server_info = QLabel("")
         self.server_info.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.server_info.setWordWrap(True)
+        self.btn_audit_log = QPushButton(T("audit_log_btn"))
+        self.btn_audit_log.clicked.connect(lambda: AuditLogDialog(self.server_data, self).exec())
+        self.btn_audit_log.setVisible(self.is_admin or self._is_creator())
         self.btn_admin = QPushButton(T("admin"))
         self.btn_admin.clicked.connect(self._admin)
         self.btn_admin.setVisible(self.is_admin or self._is_creator())
@@ -1476,7 +1530,7 @@ class ServerWindow(QDialog):
         self.btn_voice.clicked.connect(self._toggle_voice)
         self.btn_screen = QPushButton(T("screen_share"))
         self.btn_screen.clicked.connect(self._toggle_screen_share)
-        for btn in (self.btn_admin, self.btn_boards, self.btn_voice, self.btn_screen):
+        for btn in (self.btn_audit_log, self.btn_admin, self.btn_boards, self.btn_voice, self.btn_screen):
             btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             btn.setAutoDefault(False)
             btn.setDefault(False)
@@ -1485,6 +1539,7 @@ class ServerWindow(QDialog):
         if not self._is_field:
             top.addWidget(self.btn_voice)
             top.addWidget(self.btn_screen)
+        top.addWidget(self.btn_audit_log)
         top.addWidget(self.btn_admin)
         layout.addLayout(top)
 
@@ -1627,7 +1682,20 @@ class ServerWindow(QDialog):
             (self.btn_poll, "poll_btn"),
         ):
             btn.setText(T(key))
+        self.reply_bar = QWidget()
+        rep_row = QHBoxLayout(self.reply_bar)
+        rep_row.setContentsMargins(0, 0, 0, 0)
+        self.reply_label = QLabel("")
+        self.reply_label.setTextFormat(Qt.TextFormat.RichText)
+        self.btn_reply_clear = QPushButton("")
+        self.btn_reply_clear.setIcon(finet_icons.theme_icon("cancel", getattr(account, "theme", ""), size=14))
+        self.btn_reply_clear.setFixedWidth(28)
+        self.btn_reply_clear.clicked.connect(self._clear_reply)
+        rep_row.addWidget(self.reply_label, 1)
+        rep_row.addWidget(self.btn_reply_clear)
+        self.reply_bar.setVisible(False)
         layout.addWidget(self.mention_popup)
+        layout.addWidget(self.reply_bar)
         layout.addWidget(self.attach_bar)
         layout.addWidget(self.composer)
 
@@ -1712,6 +1780,7 @@ class ServerWindow(QDialog):
         """
         self.lbl_screen_live.setText(T("screen_live"))
         self.lbl_members.setText(T("members"))
+        self.btn_audit_log.setText(T("audit_log_btn"))
         self.btn_admin.setText(T("admin"))
         self.btn_boards.setText(T("boards"))
         self.btn_screen.setText(T("screen_share"))
@@ -3334,11 +3403,37 @@ class ServerWindow(QDialog):
             return
         self._render_msg(res, is_own=True)
 
+    def _start_reply(self, msg_id: str) -> None:
+        line = self._lines.get(str(msg_id or ""))
+        if not line:
+            return
+        self._reply = {
+            "id": str(msg_id),
+            "name": str(line.get("name") or "")[:48],
+            "text": str(line.get("text") or "")[:300],
+        }
+        who = html.escape(self._reply["name"] or T("member_unknown"))
+        snippet = html.escape(self._reply["text"][:100])
+        self.reply_label.setText(
+            f"<b>{html.escape(T('t2t_replying_to'))}</b> <span style='color:#808080'>{who}: {snippet}</span>"
+        )
+        self.reply_bar.setVisible(True)
+        self.input.setFocus()
+
+    def _clear_reply(self) -> None:
+        self._reply = None
+        self.reply_label.clear()
+        self.reply_bar.setVisible(False)
+
     def _send(self) -> None:
         if self._actions_open():
             return
         if bool(getattr(self.account, "ghost_mode", False)):
             self.chat.append(system_html(T("ghost_send_blocked")))
+            return
+        ok_rate, wait_sec = self.svc.check_slow_mode(self._select_room())
+        if not ok_rate:
+            QMessageBox.information(self, T("msg_err"), T("slow_mode_hit", sec=wait_sec))
             return
         self.mention_popup.setVisible(False)
         if not self._pending_attach and self.attach_bar.has_items():
@@ -3349,9 +3444,10 @@ class ServerWindow(QDialog):
         if not text and not self._pending_attach:
             return
         pending_attach = self._pending_attach
+        reply_to = clean_reply_dict(self._reply)
         self.input.clear()
         self.input.setFocus()
-        if not self._dispatch(text, pending_attach):
+        if not self._dispatch(text, pending_attach, reply_to=reply_to):
             if pending_attach:
                 lpath = str(pending_attach.get("local_path") or "")
                 if lpath and Path(lpath).is_file():
@@ -3359,6 +3455,7 @@ class ServerWindow(QDialog):
                     self._reset_attach_buttons()
                     self.attach_bar.add_paths([Path(lpath)])
             return
+        self._clear_reply()
         self._pending_attach = None
         self._reset_attach_buttons()
 
@@ -3527,7 +3624,7 @@ class ServerWindow(QDialog):
         self.btn_photo.setText(T("photo"))
         self.btn_video.setText(T("video"))
 
-    def _dispatch(self, text: str, attachment: Optional[dict]) -> bool:
+    def _dispatch(self, text: str, attachment: Optional[dict], reply_to: Optional[dict] = None) -> bool:
         """Send one chat line; returns False when the server refused it.
 
         The transport-only keys (``raw_bytes`` / ``file_path``) are taken from a
@@ -3550,7 +3647,7 @@ class ServerWindow(QDialog):
             file_path = attachment.pop("file_path", None)
         payload = self.svc.send_chat(
             text, attachment, raw_bytes=raw_bytes, file_path=file_path,
-            channel=self._channel, server_id=self._select_room(),
+            channel=self._channel, server_id=self._select_room(), reply_to=reply_to,
         )
         if not payload:
             QMessageBox.warning(self, T("msg_err"), T("chat_or_limit"))
@@ -3992,28 +4089,37 @@ class ServerWindow(QDialog):
             self._open_profile(nid)
 
     def _chat_menu(self, pos) -> None:
-        """Copy or forward the room line under the cursor."""
+        """Copy, reply to, or forward the room line under the cursor."""
+        anchor_id = anchor_id_at(self.chat, pos)
         sel = selected_text(self.chat)
         txt = sel or block_text_at(self.chat, pos)
-        if not txt:
+        if not txt and not (anchor_id and anchor_id in self._lines):
             return
         theme = getattr(self.account, "theme", "")
         menu = QMenu(self)
-
-        def _copy() -> None:
-            cb = QApplication.clipboard()
-            if cb is not None:
-                cb.setText(txt)
-            record_clipboard_text(txt, source="copy")
-
-        menu.addAction(finet_icons.theme_icon("copy", theme, size=15), T("t2t_copy_message"), _copy)
-        if callable(self.on_forward_to_t2t):
-            room_name = str(self.server_data.get("name") or ("Fi.Fields" if self._is_field else "Fi.Servers"))
+        if anchor_id and anchor_id in self._lines:
             menu.addAction(
-                finet_icons.theme_icon("forward", theme, size=15),
-                T("t2t_forward_msg"),
-                lambda: self.on_forward_to_t2t(txt, room_name),
+                finet_icons.theme_icon("reply", theme, size=15),
+                T("t2t_reply"),
+                lambda m=anchor_id: self._start_reply(m),
             )
+            menu.addSeparator()
+
+        if txt:
+            def _copy() -> None:
+                cb = QApplication.clipboard()
+                if cb is not None:
+                    cb.setText(txt)
+                record_clipboard_text(txt, source="copy")
+
+            menu.addAction(finet_icons.theme_icon("copy", theme, size=15), T("t2t_copy_message"), _copy)
+            if callable(self.on_forward_to_t2t):
+                room_name = str(self.server_data.get("name") or ("Fi.Fields" if self._is_field else "Fi.Servers"))
+                menu.addAction(
+                    finet_icons.theme_icon("forward", theme, size=15),
+                    T("t2t_forward_msg"),
+                    lambda: self.on_forward_to_t2t(txt, room_name),
+                )
         menu.exec(self.chat.mapToGlobal(pos))
 
     def _maybe_append_date_separator(self, ts: object) -> None:
@@ -4097,6 +4203,14 @@ class ServerWindow(QDialog):
             )
             return
         body = str(payload.get("body") or "")
+        att_obj = payload.get("attachment") if isinstance(payload.get("attachment"), dict) else None
+        if msg_id and (body or att_obj):
+            self._lines[msg_id] = {
+                "name": str(payload.get("sender") or "?"),
+                "text": body or str((att_obj or {}).get("name") or ""),
+            }
+        anchor = f'<a name="{html.escape(msg_id, quote=True)}"></a>' if msg_id else ""
+        quote = quote_html(clean_reply_dict(payload.get("reply_to")))
         if body:
             self._maybe_append_date_separator(payload.get("ts"))
             role_dot = role_dot_html(
@@ -4117,7 +4231,9 @@ class ServerWindow(QDialog):
             )
             at_bottom = self.scroll_down_btn.is_at_bottom()
             self.chat.append(
-                role_dot
+                anchor
+                + quote
+                + role_dot
                 + nick_html(
                     payload.get("sender", "?"),
                     payload.get("color", "#fff"),
@@ -4136,7 +4252,8 @@ class ServerWindow(QDialog):
             if attachment_kind(att) == "gif" and self._append_gif(att):
                 pass
             else:
-                self.chat.append(render_attachment_html(att, self._attachments))
+                prefix = anchor + quote if not body else ""
+                self.chat.append(prefix + render_attachment_html(att, self._attachments))
         self._upsert_member(
             {
                 "nid": payload.get("sender_nid", ""),
@@ -4430,6 +4547,15 @@ class ServerWindow(QDialog):
             return
         try:
             file_data, filename = attachment_from_url(self._attachments, url_str)
+            if can_preview_file(Path(filename)):
+                FilePreviewDialog(
+                    Path(filename),
+                    theme=getattr(self.account, "theme", ""),
+                    parent=self,
+                    title=filename,
+                    raw_bytes=file_data,
+                ).exec()
+                return
             save_path, _ = QFileDialog.getSaveFileName(self, T("dlg_save_file"), filename, "All Files (*)")
             if save_path:
                 Path(save_path).write_bytes(file_data)
@@ -4555,7 +4681,7 @@ class FieldAdminPanel(QDialog):
         form.addRow(T("admin_gifs"), self.enable_gifs)
         form.addRow(T("poll_admin_only"), self.polls_admin_only)
         form.addRow(T("admin_welcome_msg"), self.welcome_edit)
-        form.addRow(T("admin_antiflood"), self.antiflood_spin)
+        form.addRow(T("slow_mode_room_label"), self.antiflood_spin)
         form.addRow(T("admin_announce_text"), self.announce_text)
         form.addRow(T("admin_announce_interval"), self.announce_interval)
         layout.addLayout(form)
@@ -4774,7 +4900,7 @@ class AdminPanel(QDialog):
         layout.addRow(T("admin_public"), self.is_public)
         layout.addRow(T("admin_guests_see_fms"), self.guests_see_fms)
         layout.addRow(T("admin_welcome_msg"), self.welcome_edit)
-        layout.addRow(T("admin_antiflood"), self.antiflood_spin)
+        layout.addRow(T("slow_mode_room_label"), self.antiflood_spin)
         layout.addRow(T("admin_announce_text"), self.announce_text)
         layout.addRow(T("admin_announce_interval"), self.announce_interval)
         self.unsaved = UnsavedBar(self._save)

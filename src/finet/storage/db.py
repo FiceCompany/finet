@@ -160,6 +160,25 @@ CREATE TABLE IF NOT EXISTS t2t_pins (
     sender_name TEXT DEFAULT '',
     ts REAL DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS transfers (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL DEFAULT 't2t',
+    direction TEXT NOT NULL DEFAULT 'out',
+    peer_nid TEXT DEFAULT '',
+    contact_id TEXT DEFAULT '',
+    mode TEXT DEFAULT 'enet',
+    name TEXT DEFAULT '',
+    local_path TEXT DEFAULT '',
+    part_path TEXT DEFAULT '',
+    total_size INTEGER DEFAULT 0,
+    offset INTEGER DEFAULT 0,
+    chunk_size INTEGER DEFAULT 524288,
+    sha256 TEXT DEFAULT '',
+    state TEXT DEFAULT 'paused',
+    meta_json TEXT DEFAULT '{}',
+    updated_ts REAL DEFAULT 0
+);
 """
 
 SCHEMA_COLUMNS: Dict[str, Dict[str, str]] = {
@@ -265,6 +284,24 @@ SCHEMA_COLUMNS: Dict[str, Dict[str, str]] = {
         "sender_name": "TEXT DEFAULT ''",
         "ts": "REAL DEFAULT 0",
     },
+    "transfers": {
+        "id": "TEXT",
+        "kind": "TEXT NOT NULL DEFAULT 't2t'",
+        "direction": "TEXT NOT NULL DEFAULT 'out'",
+        "peer_nid": "TEXT DEFAULT ''",
+        "contact_id": "TEXT DEFAULT ''",
+        "mode": "TEXT DEFAULT 'enet'",
+        "name": "TEXT DEFAULT ''",
+        "local_path": "TEXT DEFAULT ''",
+        "part_path": "TEXT DEFAULT ''",
+        "total_size": "INTEGER DEFAULT 0",
+        "offset": "INTEGER DEFAULT 0",
+        "chunk_size": "INTEGER DEFAULT 524288",
+        "sha256": "TEXT DEFAULT ''",
+        "state": "TEXT DEFAULT 'paused'",
+        "meta_json": "TEXT DEFAULT '{}'",
+        "updated_ts": "REAL DEFAULT 0",
+    },
 }
 
 _CONFLICT_KEYS: Dict[str, str] = {
@@ -278,6 +315,7 @@ _CONFLICT_KEYS: Dict[str, str] = {
     "media_history": "id",
     "drop_history": "id",
     "t2t_pins": "contact_id",
+    "transfers": "id",
 }
 
 SCHEMA_INDEX_STATEMENTS = (
@@ -662,9 +700,11 @@ class Database:
             if needle:
                 where = (
                     " WHERE "
-                    + " AND ".join([f"body LIKE ? ESCAPE '\\'", *conditions])
+                    + " AND ".join(["(body LIKE ? ESCAPE '\\' OR meta_json LIKE ? ESCAPE '\\')", *conditions])
                 )
-                sql_args.insert(0, f"%{_escape_like(needle)}%")
+                like = f"%{_escape_like(needle)}%"
+                sql_args.insert(0, like)
+                sql_args.insert(0, like)
             sql = f"SELECT * FROM {table}{where} ORDER BY ts DESC LIMIT ?"
             sql_args.append(limit)
             cur = await self.db.execute(sql, sql_args)
@@ -679,7 +719,10 @@ class Database:
         out: List[Dict[str, Any]] = []
         for row in rows:
             data = self._message_out(row)
-            if not needle or needle_key in str(data.get("body") or "").casefold():
+            body_hit = needle_key in str(data.get("body") or "").casefold()
+            meta_name = str((data.get("meta") or {}).get("name") or "") if isinstance(data.get("meta"), dict) else ""
+            name_hit = bool(meta_name and needle_key in meta_name.casefold())
+            if not needle or body_hit or name_hit:
                 out.append(data)
                 if len(out) >= limit:
                     return out
@@ -1564,3 +1607,103 @@ class Database:
         d = dict(row)
         d["text"] = self._open(d.get("text"), _BODY_AAD)
         return d
+
+    # ── resumable file transfers ──────────────────────────────────────────────
+    def _transfer_out(self, row: aiosqlite.Row) -> Dict[str, Any]:
+        d = dict(row)
+        raw_meta = self._open(d.get("meta_json") or "", _META_AAD)
+        d["meta"] = _json_dict(raw_meta)
+        return d
+
+    async def transfer_upsert(self, row: Dict[str, Any]) -> None:
+        tid = str(row.get("id") or "").strip()
+        if not tid:
+            return
+        meta = row.get("meta") if isinstance(row.get("meta"), dict) else {}
+        sealed_meta = self._seal(json.dumps(meta, ensure_ascii=False), _META_AAD)
+        await self.db.execute(
+            """
+            INSERT INTO transfers (
+                id, kind, direction, peer_nid, contact_id, mode, name,
+                local_path, part_path, total_size, offset, chunk_size,
+                sha256, state, meta_json, updated_ts
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                kind=excluded.kind,
+                direction=excluded.direction,
+                peer_nid=excluded.peer_nid,
+                contact_id=excluded.contact_id,
+                mode=excluded.mode,
+                name=excluded.name,
+                local_path=CASE WHEN excluded.local_path!='' THEN excluded.local_path ELSE transfers.local_path END,
+                part_path=CASE WHEN excluded.part_path!='' THEN excluded.part_path ELSE transfers.part_path END,
+                total_size=excluded.total_size,
+                offset=excluded.offset,
+                chunk_size=excluded.chunk_size,
+                sha256=CASE WHEN excluded.sha256!='' THEN excluded.sha256 ELSE transfers.sha256 END,
+                state=excluded.state,
+                meta_json=excluded.meta_json,
+                updated_ts=excluded.updated_ts
+            """,
+            (
+                tid,
+                str(row.get("kind") or "t2t"),
+                "in" if row.get("direction") == "in" else "out",
+                str(row.get("peer_nid") or ""),
+                str(row.get("contact_id") or ""),
+                str(row.get("mode") or "enet"),
+                str(row.get("name") or ""),
+                str(row.get("local_path") or ""),
+                str(row.get("part_path") or ""),
+                max(0, int(row.get("total_size") or 0)),
+                max(0, int(row.get("offset") or 0)),
+                max(1024, int(row.get("chunk_size") or 524288)),
+                str(row.get("sha256") or ""),
+                str(row.get("state") or "paused"),
+                sealed_meta,
+                float(row.get("updated_ts") or time.time()),
+            ),
+        )
+        await self.db.commit()
+
+    async def transfer_get(self, tid: str) -> Optional[Dict[str, Any]]:
+        cur = await self.db.execute("SELECT * FROM transfers WHERE id=?", (str(tid),))
+        row = await cur.fetchone()
+        return self._transfer_out(row) if row is not None else None
+
+    async def transfer_list(
+        self,
+        states: Optional[List[str]] = None,
+        kind: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        clauses: List[str] = []
+        args: List[Any] = []
+        if states:
+            marks = ",".join("?" for _ in states)
+            clauses.append(f"state IN ({marks})")
+            args.extend(str(s) for s in states)
+        if kind:
+            clauses.append("kind=?")
+            args.append(str(kind))
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        cur = await self.db.execute(f"SELECT * FROM transfers{where} ORDER BY updated_ts DESC", args)
+        return [self._transfer_out(r) for r in await cur.fetchall()]
+
+    async def transfer_update_progress(
+        self, tid: str, offset: int, state: Optional[str] = None, sha256: Optional[str] = None
+    ) -> None:
+        sets = ["offset=?", "updated_ts=?"]
+        args: List[Any] = [max(0, int(offset or 0)), time.time()]
+        if state is not None:
+            sets.append("state=?")
+            args.append(str(state))
+        if sha256 is not None:
+            sets.append("sha256=?")
+            args.append(str(sha256))
+        args.append(str(tid))
+        await self.db.execute(f"UPDATE transfers SET {', '.join(sets)} WHERE id=?", args)
+        await self.db.commit()
+
+    async def transfer_delete(self, tid: str) -> None:
+        await self.db.execute("DELETE FROM transfers WHERE id=?", (str(tid),))
+        await self.db.commit()

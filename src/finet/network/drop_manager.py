@@ -110,6 +110,35 @@ def _zip_folder(src: Path) -> Tuple[Path, Path]:
     return Path(archive), tmp_dir
 
 
+def _zip_paths(srcs: List[Path]) -> Tuple[Path, Path, str]:
+    """Archive multiple files and/or folders into one ZIP for Multisend."""
+    tmp_dir = Path(tempfile.mkdtemp(prefix="finet-drop-multi-"))
+    base_name = _safe_name(srcs[0].stem if len(srcs) > 1 else srcs[0].name, "bundle")
+    if len(srcs) > 1:
+        base_name = f"{base_name}_bundle"
+    archive = tmp_dir / f"{base_name}.zip"
+    used_arcnames: set[str] = set()
+    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
+        for src in srcs:
+            if src.is_dir():
+                root_name = src.name
+                for sub in src.rglob("*"):
+                    if sub.is_dir():
+                        continue
+                    rel = sub.relative_to(src)
+                    arc = f"{root_name}/{rel.as_posix()}"
+                    zf.write(sub, arcname=arc)
+            elif src.is_file():
+                arc = src.name
+                idx = 1
+                while arc in used_arcnames:
+                    arc = f"{src.stem}_{idx}{src.suffix}"
+                    idx += 1
+                used_arcnames.add(arc)
+                zf.write(src, arcname=arc)
+    return archive, tmp_dir, base_name
+
+
 def _extract_zip(zip_path: Path, dest: Path, folder: str) -> Path:
     """Unpack into ``dest/folder`` without ever leaving ``dest`` or filling it.
 
@@ -442,6 +471,50 @@ class DropManager:
             path=str(file_path),
             name=name,
             kind=kind,
+            size=size,
+            digest=digest,
+            tmp_dir=tmp_text,
+            folder=folder,
+        )
+
+    async def share_paths(self, paths: List[str]) -> Optional[Dict[str, Any]]:
+        valid: List[Path] = []
+        for raw in paths or []:
+            p = Path(str(raw or "").strip()).expanduser()
+            if str(raw or "").strip() and p.exists():
+                valid.append(p)
+        if not valid:
+            self._emit_error("", "send", "drop_bad_path", "")
+            return None
+        if len(valid) == 1:
+            return await self.share_path(str(valid[0]))
+        first_name = f"{valid[0].name} (+{len(valid) - 1})"
+        self._emit_progress("", "send", first_name, "d", 0, 0, "preparing")
+        try:
+            archive, tmp_dir, folder = await asyncio.to_thread(_zip_paths, valid)
+        except Exception:
+            logger.exception("drop: cannot zip multisend paths")
+            self._emit_error("", "send", "drop_prepare_failed", first_name)
+            return None
+        tmp_text = str(tmp_dir)
+        try:
+            size = archive.stat().st_size
+        except Exception:
+            size = 0
+        if size <= 0:
+            self._emit_error("", "send", "drop_empty", folder)
+            self._cleanup_temp({"tmp_dir": tmp_text})
+            return None
+        try:
+            digest = await asyncio.to_thread(_sha256_file, archive)
+        except Exception:
+            self._emit_error("", "send", "drop_prepare_failed", folder)
+            self._cleanup_temp({"tmp_dir": tmp_text})
+            return None
+        return self._register(
+            path=str(archive),
+            name=folder,
+            kind="d",
             size=size,
             digest=digest,
             tmp_dir=tmp_text,
@@ -1078,6 +1151,7 @@ class DropManager:
 
         inc: Dict[str, Any] = {
             "drop_id": drop_id,
+            "code_text": code_text,
             "key": record["key"],
             "name": name,
             "kind": kind,
@@ -1690,6 +1764,7 @@ class DropManager:
                 "size": inc["size"],
                 "path": str(final_path),
                 "text": text,
+                "sha256": str(inc.get("expected_hash") or inc.get("resume_hash") or ""),
             }
         )
         self._shutdown_incoming(inc)
@@ -2158,6 +2233,76 @@ class DropManager:
         name, kind, size = inc["name"], inc["kind"], inc["size"]
         self._shutdown_incoming(inc)
         self._emit_progress(drop_id, "receive", name, kind, 0, size, "cancelled")
+
+    async def pause_transfer(self, drop_id: str, direction: str = "") -> Optional[Dict[str, Any]]:
+        """Pause an active outgoing or incoming Drop while preserving partial files."""
+        drop_id = str(drop_id or "").strip()
+        if not drop_id:
+            return None
+        if direction in ("", "receive"):
+            inc = self.incoming.get(drop_id)
+            if inc is not None:
+                name, kind, size = inc["name"], inc["kind"], inc["size"]
+                got = int(inc.get("received") or 0)
+                row = {
+                    "id": drop_id,
+                    "kind": "drop",
+                    "direction": "in",
+                    "peer_nid": str(inc.get("sender_nid") or ""),
+                    "contact_id": "",
+                    "mode": str(inc.get("transport") or ""),
+                    "name": name,
+                    "local_path": str(inc["dest"]),
+                    "part_path": str(inc["part"]),
+                    "total_size": int(size),
+                    "offset": got,
+                    "chunk_size": drop_proto.CHUNK_BYTES,
+                    "sha256": str(inc.get("expected_hash") or inc.get("resume_hash") or ""),
+                    "state": "paused",
+                    "meta": {
+                        "code": str(inc.get("code_text") or ""),
+                        "dest": str(inc["dest"]),
+                        "kind": kind,
+                    },
+                    "updated_ts": time.time(),
+                }
+                self._shutdown_incoming(inc, keep_part=True)
+                self._emit_progress(drop_id, "receive", name, kind, got, size, "paused")
+                return row
+        if direction in ("", "send"):
+            offer = self.outgoing.get(drop_id)
+            if offer is not None:
+                await self._stop_stream(offer)
+                offer["paused"] = True
+                got = int(offer.get("sent_bytes") or 0)
+                size = int(offer.get("size") or 0)
+                self._emit_progress(drop_id, "send", offer["name"], offer["kind"], got, size, "paused")
+                return {
+                    "id": drop_id,
+                    "kind": "drop",
+                    "direction": "out",
+                    "peer_nid": str(offer.get("recipient") or ""),
+                    "name": offer["name"],
+                    "local_path": str(offer.get("path") or ""),
+                    "total_size": size,
+                    "offset": got,
+                    "chunk_size": drop_proto.CHUNK_BYTES,
+                    "sha256": str(offer.get("sha256") or ""),
+                    "state": "paused",
+                    "meta": {"kind": offer["kind"], "folder": offer.get("folder", "")},
+                    "updated_ts": time.time(),
+                }
+        return None
+
+    async def resume_transfer(self, cmd: Dict[str, Any]) -> None:
+        code = str(cmd.get("code") or "").strip()
+        dest = str(cmd.get("dest") or "").strip()
+        if code and dest:
+            await self.accept(code, dest)
+            return
+        local_path = str(cmd.get("local_path") or "").strip()
+        if local_path:
+            await self.share_path(local_path)
 
     # ── public cancel ───────────────────────────────────────────────────────
     async def cancel(self, drop_id: str, direction: str = "") -> None:

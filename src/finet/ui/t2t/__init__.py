@@ -28,6 +28,7 @@ from PyQt6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPushButton,
+    QSlider,
     QSplitter,
     QTabBar,
     QTabWidget,
@@ -73,6 +74,7 @@ from finet.ui.chat_helpers import (
 from finet.ui.chat_menu import block_text_at, show_copy_menu
 from finet.ui.clipboard_history import record_clipboard_text
 from finet.ui.composer import Composer
+from finet.ui.file_viewer import FilePreviewDialog, can_preview_file
 from finet.ui.i18n import T
 from finet.ui.lightbox import ImageLightboxDialog
 from finet.ui.media import (
@@ -224,6 +226,8 @@ class CallDialog(QDialog):
         self.on_mute = None
         self.on_deafen = None
         self.on_reconnect = None
+        self.on_record = None
+        self.on_noise_gate = None
 
         self._host_parent = parent
         self._dock_container = None
@@ -237,6 +241,8 @@ class CallDialog(QDialog):
         self._state = "idle"
         self._peer_name = ""
         self._remote_flags = None
+        self._local_recording = False
+        self._remote_recording = False
         self._secs = 0
         self._closing = False
         self._timer = QTimer(self)
@@ -279,10 +285,14 @@ class CallDialog(QDialog):
         self.quality_label = QLabel("")
         self.quality_label.setStyleSheet("font-size:11px; color:#7dd3fc; border:none; background:transparent;")
         self.quality_label.setVisible(False)
+        self.recording_label = QLabel("")
+        self.recording_label.setStyleSheet("font-size:11px; color:#f87171; font-weight:600; border:none; background:transparent;")
+        self.recording_label.setVisible(False)
         info_col.addWidget(self.name_label)
         info_col.addWidget(self.status_label)
         info_col.addWidget(self.quality_label)
         info_col.addWidget(self.remote_state_label)
+        info_col.addWidget(self.recording_label)
 
         win_ctrl = QVBoxLayout()
         win_ctrl.setContentsMargins(0, 0, 0, 0)
@@ -327,6 +337,8 @@ class CallDialog(QDialog):
         self.btn_deafen.setToolTip(T("call_mute_all_hint"))
         self.btn_reconnect = QPushButton(T("call_reconnect"))
         self.btn_reconnect.setToolTip(T("call_reconnect"))
+        self.btn_record = QPushButton(T("call_record_btn"))
+        self.btn_record.setCheckable(True)
         self.btn_hangup = QPushButton(T("hangup"))
         self.btn_hangup.setIcon(finet_icons.icon("phone_off", "#ffffff", 15))
         self.btn_hangup.setStyleSheet(
@@ -337,6 +349,7 @@ class CallDialog(QDialog):
             self.btn_reject,
             self.btn_mute,
             self.btn_deafen,
+            self.btn_record,
             self.btn_reconnect,
             self.btn_hangup,
         ):
@@ -347,12 +360,27 @@ class CallDialog(QDialog):
         self.btn_answer.clicked.connect(lambda: self.on_answer and self.on_answer())
         self.btn_reject.clicked.connect(lambda: self.on_reject and self.on_reject())
         self.btn_reconnect.clicked.connect(lambda: self.on_reconnect and self.on_reconnect())
+        self.btn_record.toggled.connect(self._on_record_toggled)
         self.btn_hangup.clicked.connect(lambda: self.on_hangup and self.on_hangup())
         self.btn_mute.toggled.connect(self._on_mute_toggled)
         self.btn_deafen.toggled.connect(self._on_deafen_toggled)
 
+        self.gate_row_widget = QWidget()
+        gate_row = QHBoxLayout(self.gate_row_widget)
+        gate_row.setContentsMargins(0, 0, 0, 0)
+        gate_row.setSpacing(6)
+        self.lbl_noise_gate = QLabel(T("call_noise_gate_short"))
+        self.noise_gate_slider = QSlider(Qt.Orientation.Horizontal)
+        self.noise_gate_slider.setRange(0, 100)
+        self.noise_gate_val = QLabel("0%")
+        self.noise_gate_slider.valueChanged.connect(self._on_noise_gate_changed)
+        gate_row.addWidget(self.lbl_noise_gate)
+        gate_row.addWidget(self.noise_gate_slider, 1)
+        gate_row.addWidget(self.noise_gate_val)
+
         lay.addWidget(header)
         lay.addLayout(btns)
+        lay.addWidget(self.gate_row_widget)
         self.set_state("idle")
 
     def _on_mute_toggled(self, checked: bool) -> None:
@@ -388,12 +416,45 @@ class CallDialog(QDialog):
         if self.on_deafen:
             self.on_deafen(checked)
 
-    def set_local_flags(self, muted: bool, deafened: bool) -> None:
+    def _on_record_toggled(self, checked: bool) -> None:
+        self._local_recording = bool(checked)
+        self.btn_record.setText(T("call_record_stop_btn") if checked else T("call_record_btn"))
+        self._refresh_recording_banner()
+        if self.on_record:
+            self.on_record(bool(checked))
+
+    def _on_noise_gate_changed(self, value: int) -> None:
+        v = max(0, min(100, int(value)))
+        self.noise_gate_val.setText(f"{v}%")
+        if self.on_noise_gate:
+            self.on_noise_gate(v)
+
+    def set_noise_gate_value(self, value: int) -> None:
+        v = max(0, min(100, int(value or 0)))
+        self.noise_gate_slider.blockSignals(True)
+        self.noise_gate_slider.setValue(v)
+        self.noise_gate_slider.blockSignals(False)
+        self.noise_gate_val.setText(f"{v}%")
+
+    def _refresh_recording_banner(self) -> None:
+        parts = []
+        if self._local_recording:
+            parts.append(T("call_recording_local"))
+        if self._remote_recording:
+            parts.append(T("call_recording_remote"))
+        txt = " · ".join(parts)
+        self.recording_label.setText(txt)
+        self.recording_label.setVisible(bool(txt))
+
+    def set_local_flags(self, muted: bool, deafened: bool, recording: bool = False) -> None:
         """Reflect the session's actual flags without re-emitting signals."""
-        for button, checked in ((self.btn_mute, muted), (self.btn_deafen, deafened)):
+        for button, checked in ((self.btn_mute, muted), (self.btn_deafen, deafened), (self.btn_record, recording)):
             button.blockSignals(True)
             button.setChecked(bool(checked))
             button.blockSignals(False)
+        self._local_recording = bool(recording)
+        self.btn_record.setText(T("call_record_stop_btn") if recording else T("call_record_btn"))
+        self._refresh_recording_banner()
         self.btn_mute.setText(T("call_mute_me_on") if muted else T("call_mute_me"))
         self.btn_mute.setIcon(
             finet_icons.icon("mic_off" if muted else "mic", "#f87171" if muted else finet_icons.NEUTRAL, 15)
@@ -403,8 +464,9 @@ class CallDialog(QDialog):
             finet_icons.icon("headset_off", "#f87171" if deafened else finet_icons.NEUTRAL, 15)
         )
 
-    def set_remote_flags(self, muted: bool, deafened: bool) -> None:
-        self._remote_flags = (bool(muted), bool(deafened))
+    def set_remote_flags(self, muted: bool, deafened: bool, recording: bool = False) -> None:
+        self._remote_flags = (bool(muted), bool(deafened), bool(recording))
+        self._remote_recording = bool(recording)
         parts: list[str] = []
         who = self._peer_display()
         if deafened:
@@ -414,6 +476,7 @@ class CallDialog(QDialog):
         text = " · ".join(parts)
         self.remote_state_label.setText(text)
         self.remote_state_label.setVisible(bool(text))
+        self._refresh_recording_banner()
 
     def _peer_display(self) -> str:
         return self._peer_name or T("call_peer")
@@ -459,6 +522,9 @@ class CallDialog(QDialog):
         self.btn_pin_top.setText(T("call_pin_top"))
         self.btn_reconnect.setText(T("call_reconnect"))
         self.btn_reconnect.setToolTip(T("call_reconnect"))
+        self.btn_record.setText(T("call_record_stop_btn") if self.btn_record.isChecked() else T("call_record_btn"))
+        self.lbl_noise_gate.setText(T("call_noise_gate_short"))
+        self._refresh_recording_banner()
 
     def bind_dock(self, container: QWidget, layout: QVBoxLayout, host_parent: QWidget) -> None:
         self._dock_container = container
@@ -541,14 +607,20 @@ class CallDialog(QDialog):
             self.remote_state_label.setVisible(False)
             self.quality_label.clear()
             self.quality_label.setVisible(False)
+            self.recording_label.clear()
+            self.recording_label.setVisible(False)
             self._remote_flags = None
+            self._local_recording = False
+            self._remote_recording = False
         if state in ("idle", "incoming", "ringing", "outgoing"):
-            self.set_local_flags(False, False)
+            self.set_local_flags(False, False, False)
         self.btn_answer.setVisible(incoming)
         self.btn_reject.setVisible(incoming)
         self.btn_mute.setVisible(active)
         self.btn_deafen.setVisible(active)
+        self.btn_record.setVisible(active)
         self.btn_reconnect.setVisible(active)
+        self.gate_row_widget.setVisible(active)
         self.btn_hangup.setVisible(active or dialing)
         if incoming:
             self._stop_timer()
@@ -961,6 +1033,12 @@ class T2TView(QWidget):
         self.transfer_banner = QLabel("")
         self.transfer_banner.setWordWrap(True)
         self.transfer_banner.setStyleSheet("color: #7dd3fc; font-size: 12px;")
+        self.btn_pause_upload = QPushButton(T("t2t_pause_btn"))
+        self.btn_pause_upload.clicked.connect(self._pause_active_upload)
+        self.btn_pause_upload.setVisible(False)
+        self.btn_resume_upload = QPushButton(T("t2t_resume_btn"))
+        self.btn_resume_upload.clicked.connect(self._resume_active_chat_transfer)
+        self.btn_resume_upload.setVisible(False)
         self.btn_cancel_upload = QPushButton(T("t2t_cancel_upload"))
         self.btn_cancel_upload.setIcon(
             finet_icons.theme_icon("cancel", getattr(account, "theme", ""), size=14)
@@ -968,9 +1046,12 @@ class T2TView(QWidget):
         self.btn_cancel_upload.clicked.connect(self._cancel_active_upload)
         self.btn_cancel_upload.setVisible(False)
         t_lay.addWidget(self.transfer_banner, 1)
+        t_lay.addWidget(self.btn_pause_upload)
+        t_lay.addWidget(self.btn_resume_upload)
         t_lay.addWidget(self.btn_cancel_upload)
         self.transfer_row.setVisible(False)
         self._active_upload: dict | None = None
+        self._resumable_uploads: dict[str, dict] = {}
         hist_row = QHBoxLayout()
         self.btn_pin = QPushButton(T("t2t_pin"))
         self.btn_pin.setIcon(finet_icons.theme_icon("pin", getattr(account, "theme", ""), size=14))
@@ -978,10 +1059,13 @@ class T2TView(QWidget):
         self.btn_save_hist = QPushButton(T("t2t_save_history"))
         self.btn_save_hist.setIcon(finet_icons.theme_icon("backup", getattr(account, "theme", ""), size=14))
         self.btn_save_hist.clicked.connect(self._save_history)
+        self.btn_export_json = QPushButton(T("t2t_export_json_btn"))
+        self.btn_export_json.setIcon(finet_icons.theme_icon("backup", getattr(account, "theme", ""), size=14))
+        self.btn_export_json.clicked.connect(lambda: self._export_history_json())
         self.btn_outbox = QPushButton(T("t2t_outbox"))
         self.btn_outbox.setIcon(finet_icons.theme_icon("history", getattr(account, "theme", ""), size=14))
         self.btn_outbox.clicked.connect(lambda: self.open_outbox(only_current=bool(self.current_contact_id)))
-        for w in (self.btn_pin, self.btn_save_hist, self.btn_outbox):
+        for w in (self.btn_pin, self.btn_save_hist, self.btn_export_json, self.btn_outbox):
             hist_row.addWidget(w)
         hist_row.addStretch(1)
         right_l.addLayout(title_row)
@@ -1060,6 +1144,8 @@ class T2TView(QWidget):
             self.network.t2t_pin_changed.connect(self._on_t2t_pin_loaded)
             self.network.t2t_reaction_changed.connect(self.on_reaction_changed)
             self.network.t2t_msg_edited.connect(self._on_t2t_msg_edited)
+            if hasattr(self.network, "transfers_changed"):
+                self.network.transfers_changed.connect(self._on_transfers_changed)
         except Exception:
             pass
         self._jump_target: tuple[str, str] = ("", "")
@@ -1090,6 +1176,10 @@ class T2TView(QWidget):
         self.btn_pin.setIcon(finet_icons.theme_icon("pin", getattr(self.account, "theme", ""), size=14))
         self.btn_save_hist.setText(T("t2t_save_history"))
         self.btn_save_hist.setIcon(finet_icons.theme_icon("backup", getattr(self.account, "theme", ""), size=14))
+        self.btn_export_json.setText(T("t2t_export_json_btn"))
+        self.btn_export_json.setIcon(finet_icons.theme_icon("backup", getattr(self.account, "theme", ""), size=14))
+        self.btn_pause_upload.setText(T("t2t_pause_btn"))
+        self.btn_resume_upload.setText(T("t2t_resume_btn"))
         self.btn_saved_messages.setText(T("t2t_saved_messages"))
         self.btn_saved_messages.setIcon(finet_icons.theme_icon("saved", getattr(self.account, "theme", ""), size=14))
         self.btn_clear_saved.setText(T("t2t_saved_clear"))
@@ -1207,8 +1297,38 @@ class T2TView(QWidget):
             dlg.on_mute = self._on_call_mute
             dlg.on_deafen = self._on_call_deafen
             dlg.on_reconnect = self._reconnect_call
+            dlg.on_record = self._on_call_record
+            dlg.on_noise_gate = self._on_call_noise_gate
+            dlg.set_noise_gate_value(int(getattr(self.account, "mic_noise_gate", 0) or 0))
             self._call_dialog = dlg
         return self._call_dialog
+
+    def _on_call_record(self, checked: bool) -> None:
+        if self._call is None:
+            return
+        if checked:
+            rec_dir = account_downloads_dir(self.account) / "CallRecordings"
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            peer = safe_filename(self._call_peer_display or "peer")
+            target = rec_dir / f"call-{peer}-{stamp}.wav"
+            try:
+                self._call.start_recording(target)
+            except Exception:
+                logger.debug("call recording start failed", exc_info=True)
+        else:
+            saved = self._call.stop_recording()
+            if saved is not None:
+                self.chat.append(system_html(T("call_recording_saved", path=str(saved))))
+        self._send_call_state(
+            bool(getattr(self._call, "muted", False)),
+            bool(getattr(self._call, "deafened", False)),
+            bool(getattr(self._call, "recording", False)),
+        )
+
+    def _on_call_noise_gate(self, value: int) -> None:
+        self.account.mic_noise_gate = max(0, min(100, int(value or 0)))
+        if self._call is not None and hasattr(self._call, "set_noise_gate"):
+            self._call.set_noise_gate(self.account.mic_noise_gate)
 
     def _poll_call_stats(self) -> None:
         if self._call is None or self._call_ui_state != "active":
@@ -1271,9 +1391,10 @@ class T2TView(QWidget):
         """Session flags changed: mirror them locally and tell the peer."""
         muted = bool((flags or {}).get("muted"))
         deafened = bool((flags or {}).get("deafened"))
+        recording = bool((flags or {}).get("recording"))
         if self._call_dialog is not None:
-            self._call_dialog.set_local_flags(muted, deafened)
-        self._send_call_state(muted=muted, deafened=deafened)
+            self._call_dialog.set_local_flags(muted, deafened, recording=recording)
+        self._send_call_state(muted=muted, deafened=deafened, recording=recording)
         self._emit_call_activity()
 
     def _submit_signal(self, pkt: dict, mode: str, target: str) -> None:
@@ -1288,9 +1409,11 @@ class T2TView(QWidget):
         else:
             self.network.submit({"op": "send_nid", "nid": target, "packet": pkt})
 
-    def _send_call_state(self, muted: bool, deafened: bool) -> None:
+    def _send_call_state(self, muted: bool, deafened: bool, recording: Optional[bool] = None) -> None:
         if not self._call_target_value:
             return
+        if recording is None and self._call is not None:
+            recording = bool(getattr(self._call, "recording", False))
         mode = self._call_target_mode or self.current_mode
         pkt = t2t_proto.make_call_signal(
             "call_state",
@@ -1299,6 +1422,7 @@ class T2TView(QWidget):
             transport=mode,
             muted=bool(muted),
             deafened=bool(deafened),
+            recording=recording,
         )
         self._submit_signal(pkt, mode, self._call_target_value)
 
@@ -1468,6 +1592,7 @@ class T2TView(QWidget):
         self._refresh_pin_button()
         self._show_reply_bar()
         self._refresh_pin_banner(cid)
+        self._sync_resume_banner()
         self.btn_clear_saved.setVisible(False)
         self._clear_typing_indicator()
         if self.network._loop and cid:
@@ -1570,6 +1695,7 @@ class T2TView(QWidget):
         self._refresh_pin_button()
         self._show_reply_bar()
         self._refresh_pin_banner(cid)
+        self._sync_resume_banner()
         self.btn_clear_saved.setVisible(False)
         self._clear_typing_indicator()
         if self.network._loop and cid:
@@ -2394,6 +2520,65 @@ class T2TView(QWidget):
         except Exception as exc:  # noqa: BLE001 - reported, not raised
             QMessageBox.warning(self, T("msg_err"), str(exc))
 
+    def _export_history_json(self, cid: str = "") -> Optional[Path]:
+        """Export full T2T conversation history as UTF-8 JSON."""
+        cid = str(cid or self.current_contact_id or "")
+        if not cid:
+            return None
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            T("t2t_export_json_btn"),
+            f"t2t-{cid}.json",
+            T("t2t_export_json_filter"),
+        )
+        if not path:
+            return None
+        return self.write_history_json(cid, Path(path))
+
+    def write_history_json(self, cid: str, out_path: Path) -> Optional[Path]:
+        messages: list[dict] = []
+        db = getattr(self.network, "db", None)
+        loop = getattr(self.network, "_loop", None)
+        if db is not None and loop is not None and not loop.is_closed():
+            try:
+                rows = asyncio.run_coroutine_threadsafe(
+                    db.get_messages(cid, limit=100_000), loop
+                ).result(timeout=5.0)
+                messages = list(rows or [])
+            except Exception:
+                messages = []
+        if not messages:
+            for mid, row in self._lines.items():
+                messages.append(
+                    {
+                        "id": mid,
+                        "contact_id": cid,
+                        "direction": row.get("direction", "out"),
+                        "kind": row.get("kind", "text"),
+                        "body": row.get("text", ""),
+                        "sender": row.get("name", ""),
+                    }
+                )
+        payload = {
+            "app": "Fi.Net Kennet",
+            "version": "1.4.0",
+            "exported_at": time.time(),
+            "contact": {
+                "id": cid,
+                "name": self._contact_name(cid),
+            },
+            "messages": messages,
+        }
+        try:
+            Path(out_path).write_text(
+                json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8"
+            )
+            self.chat.append(system_html(T("t2t_export_json_done", path=str(out_path))))
+            return Path(out_path)
+        except Exception as exc:
+            QMessageBox.warning(self, T("msg_err"), str(exc))
+            return None
+
     # -- stored-history search ----------------------------------------------
     def _search_history(self) -> None:
         """Ask the storage thread for stored messages containing the query.
@@ -2474,14 +2659,22 @@ class T2TView(QWidget):
 
     def _open_chat_by_id(self, cid: str) -> bool:
         """Select a stored conversation from the list, if it is in it."""
-        for lw, mode in ((self.list_enet, "enet"),):
+        if cid == self.saved_contact_id():
+            self._open_saved_messages()
+            return True
+        for lw, mode in ((self.list_enet, "enet"), (self.list_archived, "enet")):
             for i in range(lw.count()):
                 it = lw.item(i)
                 if it and (it.data(Qt.ItemDataRole.UserRole) or {}).get("id") == cid:
+                    if lw is self.list_archived and not self.btn_archive_toggle.isChecked():
+                        self.btn_archive_toggle.setChecked(True)
                     lw.setCurrentItem(it)
                     self._select_contact(it, mode)
                     return True
         return False
+
+    def select_contact_by_id(self, cid: str) -> bool:
+        return self._open_chat_by_id(str(cid or ""))
 
     def _try_jump(self, allow_load: bool = True) -> None:
         """Scroll to the wanted message, or load the rest of the chat for it."""
@@ -3032,6 +3225,11 @@ class T2TView(QWidget):
             T("t2t_clear_chat"),
             lambda: self._clear_chat_local(cid, name),
         )
+        menu.addAction(
+            finet_icons.theme_icon("backup", theme, size=15),
+            T("t2t_export_json_btn"),
+            lambda: self._export_history_json(cid),
+        )
         if nid:
             blocked = set(str(x).strip() for x in (getattr(self.account, "blocked_nids", None) or []) if str(x).strip())
             is_blocked = nid in blocked
@@ -3516,9 +3714,88 @@ class T2TView(QWidget):
                 }
             )
 
+    def _pause_active_upload(self) -> None:
+        info = self._active_upload
+        if not info:
+            return
+        fid = str(info.get("file_id") or "")
+        if fid:
+            self.svc.pause_upload(fid)
+        self._active_upload = None
+        self.btn_pause_upload.setVisible(False)
+        self.btn_cancel_upload.setVisible(False)
+
+    def _on_transfers_changed(self, rows: list) -> None:
+        self._resumable_uploads.clear()
+        for row in rows or []:
+            if not isinstance(row, dict):
+                continue
+            if row.get("kind") == "t2t" and row.get("state") in ("paused", "queued"):
+                cid = str(row.get("contact_id") or "")
+                if cid:
+                    self._resumable_uploads[cid] = dict(row)
+        self._sync_resume_banner()
+
+    def _sync_resume_banner(self) -> None:
+        cid = self.current_contact_id
+        pending = self._resumable_uploads.get(cid) if cid else None
+        if pending and not self._active_upload:
+            name = str(pending.get("name") or "")
+            got = int(pending.get("offset") or 0)
+            tot = int(pending.get("total_size") or 0)
+            got_s = f"{got / (1024 * 1024):.1f} MB" if got >= 1024 * 1024 else f"{max(0, got // 1024)} KB"
+            tot_s = f"{tot / (1024 * 1024):.1f} MB" if tot >= 1024 * 1024 else f"{max(1, tot // 1024)} KB"
+            self.transfer_banner.setText(T("t2t_file_paused", name=name, done=got_s, total=tot_s))
+            self.btn_resume_upload.setVisible(True)
+            self.btn_pause_upload.setVisible(False)
+            self.btn_cancel_upload.setVisible(False)
+            self.transfer_row.setVisible(True)
+        elif not self._active_upload:
+            self.btn_resume_upload.setVisible(False)
+
+    def _resume_active_chat_transfer(self) -> None:
+        cid = self.current_contact_id
+        row = self._resumable_uploads.get(cid) if cid else None
+        if not row:
+            return
+        fid = str(row.get("id") or "")
+        mode = str(row.get("mode") or self.current_mode or "enet")
+        target = str(row.get("peer_nid") or self.current_target or "")
+        fpath = Path(str(row.get("local_path") or ""))
+        if not fid or not target or not fpath.is_file():
+            return
+        meta = row.get("meta") if isinstance(row.get("meta"), dict) else {}
+        offset = int(row.get("offset") or 0)
+        sha = str(row.get("sha256") or "")
+        try:
+            self.svc.resume_upload(fid)
+            started = self.svc.send_file(
+                mode,
+                target,
+                fpath,
+                is_photo=bool(meta.get("is_photo")),
+                is_video=bool(meta.get("is_video")),
+                is_audio=bool(meta.get("is_audio")),
+                audio_title=str(meta.get("audio_title") or ""),
+                duration=float(meta.get("duration") or 0.0),
+                is_voice=bool(meta.get("is_voice")),
+                file_id=fid,
+                start_offset=offset,
+                file_sha256=sha,
+            )
+            if started:
+                self._active_upload = {"file_id": started, "mode": mode, "target": target, "cid": cid}
+                self.btn_resume_upload.setVisible(False)
+                self.btn_pause_upload.setVisible(True)
+                self.btn_cancel_upload.setVisible(True)
+        except Exception as exc:
+            QMessageBox.warning(self, T("msg_err"), T(str(exc)))
+
     def _cancel_active_upload(self) -> None:
         info = self._active_upload
         self._active_upload = None
+        self.btn_pause_upload.setVisible(False)
+        self.btn_resume_upload.setVisible(False)
         self.btn_cancel_upload.setVisible(False)
         self.transfer_row.setVisible(False)
         self._refresh_delivery_status()
@@ -3526,6 +3803,8 @@ class T2TView(QWidget):
             return
         try:
             self.svc.cancel_file_upload(info["mode"], info["target"], info["file_id"])
+            if self.network._loop:
+                self.network.submit({"op": "transfer_delete", "id": info["file_id"]})
         except Exception:
             logger.debug("cancel_file_upload failed", exc_info=True)
         if info.get("cid") == self.current_contact_id:
@@ -3995,10 +4274,13 @@ class T2TView(QWidget):
                     duration=float(meta.get("duration") or 0.0),
                     is_voice=bool(meta.get("is_voice")),
                     file_id=msg_id,
+                    start_offset=int(meta.get("offset") or 0),
+                    file_sha256=str(meta.get("sha256") or ""),
                 )
                 if fid:
                     self._active_upload = {"file_id": fid, "mode": mode, "target": target, "cid": cid}
                     if cid == self.current_contact_id:
+                        self.btn_pause_upload.setVisible(True)
                         self.btn_cancel_upload.setVisible(True)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Outbox file resend failed for %s: %s", msg_id[:8], exc)
@@ -4472,6 +4754,10 @@ class T2TView(QWidget):
                 line = f"{anchor}<b>{prefix}:</b> {inner_html}"
             else:
                 line = f"{anchor}<b>{sender_name}:</b> {inner_html}"
+            file_sha = str(handled.get("sha256") or "")
+            if line and bool(getattr(self.account, "verify_file_sha256", False)) and file_sha:
+                badge = html.escape(T("t2t_sha256_ok"))
+                line += f" <a href='finet-sha256:{html.escape(file_sha, quote=True)}' style='color:#22c55e'>{badge}</a>"
             live = bool(cid) and cid == self.current_contact_id
             auto_open = bool(cid) and not self.current_contact_id
             if (live or auto_open) and line:
@@ -4664,6 +4950,7 @@ class T2TView(QWidget):
                 self._call_dialog.set_remote_flags(
                     bool(handled["payload"].get("muted")),
                     bool(handled["payload"].get("deafened")),
+                    bool(handled["payload"].get("recording")),
                 )
         elif kind == "call_hangup":
             hung_id = str(handled["payload"].get("call_id") or "")
@@ -4676,6 +4963,12 @@ class T2TView(QWidget):
             self._stop_ringtone()
             self.chat.append("<i>Call ended</i>")
             if self._call:
+                try:
+                    saved_rec = self._call.stop_recording()
+                    if saved_rec is not None:
+                        self.chat.append(system_html(T("call_recording_saved", path=str(saved_rec))))
+                except Exception:
+                    pass
                 self._post_coroutine(self._call.close(send_signal=False))
             self._call = None
             self._call_target_mode = ""
@@ -4752,19 +5045,40 @@ class T2TView(QWidget):
                 self.transfer_banner.setText(
                     T("t2t_outgoing_file", name=name, size=size_str, pct=pct)
                 )
+                self.btn_pause_upload.setVisible(bool(self._active_upload))
+                self.btn_resume_upload.setVisible(False)
                 self.btn_cancel_upload.setVisible(bool(self._active_upload))
+                self.transfer_row.setVisible(True)
+        elif state == "paused":
+            if self._active_upload and self._active_upload.get("file_id") == ev.get("file_id"):
+                self._active_upload = None
+            got = int(ev.get("got") or 0)
+            total = max(1, int(ev.get("total") or 1))
+            got_s = f"{got / (1024 * 1024):.1f} MB" if got >= 1024 * 1024 else f"{max(0, got // 1024)} KB"
+            tot_s = f"{total / (1024 * 1024):.1f} MB" if total >= 1024 * 1024 else f"{max(1, total // 1024)} KB"
+            if cid == self.current_contact_id:
+                self.btn_pause_upload.setVisible(False)
+                self.btn_cancel_upload.setVisible(False)
+                self.btn_resume_upload.setVisible(True)
+                self.transfer_banner.setText(T("t2t_file_paused", name=name, done=got_s, total=tot_s))
                 self.transfer_row.setVisible(True)
         elif state == "done":
             if self._active_upload and self._active_upload.get("file_id") == ev.get("file_id"):
                 self._active_upload = None
+            self._resumable_uploads.pop(cid, None)
             if cid == self.current_contact_id:
+                self.btn_pause_upload.setVisible(False)
+                self.btn_resume_upload.setVisible(False)
                 self.btn_cancel_upload.setVisible(False)
                 self.transfer_row.setVisible(False)
                 self._refresh_delivery_status()
         elif state == "cancelled":
             if self._active_upload and self._active_upload.get("file_id") == ev.get("file_id"):
                 self._active_upload = None
+            self._resumable_uploads.pop(cid, None)
             if cid == self.current_contact_id:
+                self.btn_pause_upload.setVisible(False)
+                self.btn_resume_upload.setVisible(False)
                 self.btn_cancel_upload.setVisible(False)
                 self.transfer_row.setVisible(False)
                 self._refresh_delivery_status()
@@ -4772,6 +5086,7 @@ class T2TView(QWidget):
             if self._active_upload and self._active_upload.get("file_id") == ev.get("file_id"):
                 self._active_upload = None
             if cid == self.current_contact_id:
+                self.btn_pause_upload.setVisible(False)
                 self.btn_cancel_upload.setVisible(False)
                 self.transfer_row.setVisible(False)
                 self.chat.append(system_html(T("t2t_file_queued_offline", name=name)))
@@ -4793,6 +5108,12 @@ class T2TView(QWidget):
         downloads folder, or files the user themselves just sent.
         """
         raw_link = url.toString()
+        if raw_link.startswith("finet-sha256:"):
+            digest = raw_link[len("finet-sha256:") :].strip()
+            if digest:
+                QApplication.clipboard().setText(digest)
+                self.delivery_status.setText(T("t2t_sha256_copied", hash=digest[:16] + "..."))
+            return
         if raw_link.startswith("finet-spoiler:"):
             token = raw_link[len("finet-spoiler:") :]
             if token:
@@ -4837,6 +5158,9 @@ class T2TView(QWidget):
                     return
                 except Exception:
                     logger.debug("video player dialog failed; falling back to shell open", exc_info=True)
+            if target.is_file() and can_preview_file(target):
+                FilePreviewDialog(target, theme=getattr(self.account, "theme", ""), parent=self).exec()
+                return
             QDesktopServices.openUrl(url)
             return
         if url.scheme() in ("http", "https"):
@@ -4909,6 +5233,7 @@ class T2TView(QWidget):
                 on_flags=self._on_call_flags,
                 input_device=getattr(self.account, "input_device", None),
                 output_device=getattr(self.account, "output_device", None),
+                noise_gate=int(getattr(self.account, "mic_noise_gate", 0) or 0),
             )
             self._send_call_state(False, False)
             self._post_coroutine(self._call.create_offer())
@@ -4966,6 +5291,7 @@ class T2TView(QWidget):
                 on_flags=self._on_call_flags,
                 input_device=getattr(self.account, "input_device", None),
                 output_device=getattr(self.account, "output_device", None),
+                noise_gate=int(getattr(self.account, "mic_noise_gate", 0) or 0),
             )
             self._send_call_state(False, False)
             call = self._call
@@ -5041,6 +5367,12 @@ class T2TView(QWidget):
         if self._call:
             self._pending_call_ice.pop(self._call.call_id, None)
         if self._call:
+            try:
+                saved_rec = self._call.stop_recording()
+                if saved_rec is not None:
+                    self.chat.append(system_html(T("call_recording_saved", path=str(saved_rec))))
+            except Exception:
+                pass
             self._post_coroutine(self._call.close(send_signal=False))
         if self._call_target_value:
             mode = self._call_target_mode or self.current_mode
@@ -5094,9 +5426,59 @@ class T2TView(QWidget):
         elif action == "save_contact":
             c = payload.get("contact")
             if isinstance(c, dict) and c.get("nid"):
-                self._add_contact_ui(str(c.get("mode") or "enet"), c.get("profile_json") or c, str(c.get("peer_id") or ""), persist=False)
+                prof = c.get("profile_json")
+                if isinstance(prof, str):
+                    try:
+                        prof = json.loads(prof)
+                    except Exception:
+                        prof = c
+                self._add_contact_ui(str(c.get("mode") or "enet"), prof if isinstance(prof, dict) else c, str(c.get("peer_id") or ""), persist=False)
         elif action == "save_t2t_msg":
             cid = str(payload.get("contact_id") or "")
             mid = str(payload.get("msg_id") or "")
+            if cid:
+                self._chat_cache.pop(cid, None)
             if cid and cid == self.current_contact_id and mid and mid not in self._rendered_ids.get(cid, set()):
                 self._load_history()
+        elif action in ("delete_t2t_msg", "edit_t2t_msg", "clear_t2t_chat"):
+            cid = str(payload.get("contact_id") or "")
+            if cid:
+                self._chat_cache.pop(cid, None)
+                if cid == self.current_contact_id:
+                    self._reload_current_chat()
+        elif action == "delete_contact":
+            cid = str(payload.get("contact_id") or "")
+            if cid:
+                self._chat_cache.pop(cid, None)
+                self._contacts.get("enet", {}).pop(cid, None)
+                for lw in (self.list_enet, self.list_archived):
+                    for i in range(lw.count()):
+                        it = lw.item(i)
+                        if it and (it.data(Qt.ItemDataRole.UserRole) or {}).get("id") == cid:
+                            lw.takeItem(i)
+                            break
+                if cid == self.current_contact_id:
+                    self.current_contact_id = ""
+                    self.current_target = ""
+                    self.chat.clear()
+        elif action in ("t2t_pin_set", "t2t_pin_clear"):
+            cid = str(payload.get("contact_id") or "")
+            if action == "t2t_pin_clear":
+                self._pinned_msgs.pop(cid, None)
+            elif cid and payload.get("msg_id"):
+                self._pinned_msgs[cid] = dict(payload)
+            if cid == self.current_contact_id:
+                self._refresh_pin_banner(cid)
+        elif action == "sync_bundle":
+            for c in payload.get("contacts") or []:
+                if isinstance(c, dict) and c.get("nid"):
+                    prof = c.get("profile_json")
+                    if isinstance(prof, str):
+                        try:
+                            prof = json.loads(prof)
+                        except Exception:
+                            prof = c
+                    self._add_contact_ui(str(c.get("mode") or "enet"), prof if isinstance(prof, dict) else c, str(c.get("peer_id") or ""), persist=False)
+            self._chat_cache.clear()
+            if self.current_contact_id:
+                self._reload_current_chat()

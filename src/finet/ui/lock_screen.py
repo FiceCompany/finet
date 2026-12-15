@@ -13,6 +13,7 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
 )
 
+from finet.core.account import verify_pin
 from finet.core.crypto import verify_password, verify_password_v3
 from finet.ui.i18n import T
 from finet.ui.icons import theme_icon
@@ -43,6 +44,7 @@ class LockDialog(QDialog):
         self._account = account
         self._password = password
         self._unlocked = False
+        self.panic_triggered = False
         self.setWindowTitle(T("lock_title"))
         self.setModal(True)
         self.setWindowFlag(Qt.WindowType.WindowCloseButtonHint, False)
@@ -82,6 +84,14 @@ class LockDialog(QDialog):
     def _try_unlock(self) -> None:
         candidate = self.pw_edit.text()
         if verify_account_password(self._account, self._password, candidate):
+            self._unlocked = True
+            self.panic_triggered = False
+            self.accept()
+            return
+        panic_hash = str(getattr(self._account, "panic_pin_hash", "") or "")
+        panic_salt = str(getattr(self._account, "panic_pin_salt", "") or "")
+        if panic_hash and panic_salt and verify_pin(candidate, panic_hash, panic_salt):
+            self.panic_triggered = True
             self._unlocked = True
             self.accept()
             return

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import base64
+import hashlib
+import hmac
 import json
 import os
 import socket
@@ -226,6 +228,14 @@ class Account:
     device_priv_enc: str = ""
     devices: List[Dict[str, Any]] = field(default_factory=list)
     field_created_ts: float = 0.0
+    auto_lock_minutes: int = 0
+    panic_pin_hash: str = ""
+    panic_pin_salt: str = ""
+    panic_action: str = "clear_cache"
+    verify_file_sha256: bool = False
+    mic_noise_gate: int = 0
+    global_search_hotkey: str = "Ctrl+K"
+    global_search_hotkey_enabled: bool = True
 
     def public_profile(self, include_media: bool = False) -> Dict[str, Any]:
         """Profile fields sent to peers.
@@ -301,7 +311,39 @@ class Account:
         filtered.setdefault("upload_limit_mbps", 0.0)
         filtered.setdefault("muted_contacts", {})
         filtered.setdefault("contact_sounds", {})
+        filtered.setdefault("auto_lock_minutes", 0)
+        filtered.setdefault("panic_pin_hash", "")
+        filtered.setdefault("panic_pin_salt", "")
+        filtered.setdefault("panic_action", "clear_cache")
+        filtered.setdefault("verify_file_sha256", False)
+        filtered.setdefault("mic_noise_gate", 0)
+        filtered.setdefault("global_search_hotkey", "Ctrl+K")
+        filtered.setdefault("global_search_hotkey_enabled", True)
         return cls(**filtered)
+
+
+def hash_pin(pin: str) -> tuple[str, str]:
+    """Derive a salted PBKDF2-SHA256 digest and hex salt for the panic PIN."""
+    cleaned = str(pin or "").strip()
+    if not cleaned:
+        return ("", "")
+    salt = os.urandom(16)
+    digest = hashlib.pbkdf2_hmac("sha256", cleaned.encode("utf-8"), salt, 120_000)
+    return (digest.hex(), salt.hex())
+
+
+def verify_pin(pin: str, pin_hash: str, pin_salt: str) -> bool:
+    """Verify a candidate panic PIN in constant time."""
+    cleaned = str(pin or "").strip()
+    if not cleaned or not pin_hash or not pin_salt:
+        return False
+    try:
+        salt = bytes.fromhex(str(pin_salt))
+        expected = bytes.fromhex(str(pin_hash))
+    except ValueError:
+        return False
+    digest = hashlib.pbkdf2_hmac("sha256", cleaned.encode("utf-8"), salt, 120_000)
+    return hmac.compare_digest(digest, expected)
 
 
 def _local_ip() -> str:
@@ -811,6 +853,13 @@ def update_mutable_profile(
     device_name: Optional[str] = None,
     devices: Optional[List[Dict[str, Any]]] = None,
     field_created_ts: Optional[float] = None,
+    auto_lock_minutes: Optional[int] = None,
+    panic_pin: Any = _UNSET,
+    panic_action: Optional[str] = None,
+    verify_file_sha256: Optional[bool] = None,
+    mic_noise_gate: Optional[int] = None,
+    global_search_hotkey: Optional[str] = None,
+    global_search_hotkey_enabled: Optional[bool] = None,
 ) -> None:
     if status is not None:
         account.status = clean_status(status)
@@ -1015,6 +1064,35 @@ def update_mutable_profile(
             account.field_created_ts = float(field_created_ts or 0.0)
         except (TypeError, ValueError):
             pass
+    if auto_lock_minutes is not None:
+        try:
+            account.auto_lock_minutes = max(0, min(1440, int(auto_lock_minutes or 0)))
+        except (TypeError, ValueError):
+            account.auto_lock_minutes = 0
+    if panic_pin is not _UNSET:
+        raw_pin = str(panic_pin or "").strip()
+        if raw_pin:
+            p_hash, p_salt = hash_pin(raw_pin)
+            account.panic_pin_hash = p_hash
+            account.panic_pin_salt = p_salt
+        else:
+            account.panic_pin_hash = ""
+            account.panic_pin_salt = ""
+    if panic_action is not None:
+        act = str(panic_action or "clear_cache").strip()
+        account.panic_action = act if act in ("clear_cache", "hide_chats") else "clear_cache"
+    if verify_file_sha256 is not None:
+        account.verify_file_sha256 = bool(verify_file_sha256)
+    if mic_noise_gate is not None:
+        try:
+            account.mic_noise_gate = max(0, min(100, int(mic_noise_gate or 0)))
+        except (TypeError, ValueError):
+            account.mic_noise_gate = 0
+    if global_search_hotkey is not None:
+        cleaned_gshk = str(global_search_hotkey or "Ctrl+K").strip()[:32] or "Ctrl+K"
+        account.global_search_hotkey = cleaned_gshk
+    if global_search_hotkey_enabled is not None:
+        account.global_search_hotkey_enabled = bool(global_search_hotkey_enabled)
     save_account(account, password)
 
 

@@ -472,6 +472,13 @@ class ServerService:
         if isinstance(poll, dict) and poll:
             meta["poll"] = dict(poll)
             meta["poll_id"] = str(poll.get("poll_id") or payload.get("poll_id") or payload.get("id") or "")
+        reply = payload.get("reply_to")
+        if isinstance(reply, dict) and reply.get("id"):
+            meta["reply_to"] = {
+                "id": str(reply.get("id") or "")[:64],
+                "name": str(reply.get("name") or "")[:48],
+                "text": str(reply.get("text") or "")[:300],
+            }
         att = payload.get("attachment")
         if isinstance(att, dict):
             keep = {
@@ -685,6 +692,25 @@ class ServerService:
         snpid = str(getattr(self.account, "snpid", "") or "")
         return bool(snpid) and snpid in (cfg.get("moderators") or {})
 
+    def check_slow_mode(self, server_id: Optional[str] = None) -> tuple[bool, int]:
+        """Client-side check against room ``antiflood_limit`` (msgs per 10s)."""
+        sid = str(server_id or self.current_id or "") or None
+        srv = self.active.get(sid) if sid else None
+        if not srv:
+            return True, 0
+        if self._room_admin(srv):
+            return True, 0
+        limit = int((srv.get("config") or {}).get("antiflood_limit", 0) or 0)
+        if limit <= 0:
+            return True, 0
+        now = time.monotonic()
+        stamps = [t for t in (srv.get("_send_stamps") or []) if now - t < 10.0]
+        srv["_send_stamps"] = stamps
+        if len(stamps) >= limit:
+            wait_sec = max(1, int(10.0 - (now - stamps[0])) + 1)
+            return False, wait_sec
+        return True, 0
+
     def send_chat(
         self,
         text: str,
@@ -693,6 +719,7 @@ class ServerService:
         file_path: Optional[str] = None,
         channel: str = "",
         server_id: Optional[str] = None,
+        reply_to: Optional[Dict] = None,
     ) -> Optional[Dict]:
         sid = str(server_id or self.current_id or "") or None
         if not sid or sid not in self.active:
@@ -700,6 +727,9 @@ class ServerService:
         srv = self.active[sid]
         cfg = srv.get("config") or {}
         if str(channel or "") == srv_proto.ACTIONS_CHANNEL:
+            return None
+        ok_rate, _wait = self.check_slow_mode(sid)
+        if not ok_rate:
             return None
         max_len = int(cfg.get("max_msg_len", 500) or 500)
         if text and len(text) > max_len:
@@ -770,6 +800,13 @@ class ServerService:
         if srv.get("field"):
             channel = channel or srv_proto.default_text_channel(cfg)
             payload["chan"] = channel
+        if isinstance(reply_to, dict) and reply_to.get("id"):
+            payload["reply_to"] = {
+                "id": str(reply_to.get("id") or "")[:64],
+                "name": str(reply_to.get("name") or "")[:48],
+                "text": str(reply_to.get("text") or "")[:300],
+            }
+        srv.setdefault("_send_stamps", []).append(time.monotonic())
         if attachment or raw_bytes is not None:
             att = dict(attachment or {})
             inline_b64 = str(att.get("data_b64") or "")
@@ -885,6 +922,7 @@ class ServerService:
         }
         if srv.get("field"):
             payload["chan"] = channel or srv_proto.default_text_channel(cfg)
+        srv_proto.append_audit_log(cfg, self.account.name, "poll_create", q)
         pkt = srv_proto.make_server_packet("poll_create", payload)
         self._append_history_once(sid, payload)
         if srv.get("is_host"):
@@ -1173,6 +1211,11 @@ class ServerService:
             note("notice_kick_snpid", id=updates["kick_snpid"])
         if "kick_name" in updates:
             note("notice_kick_name", name=updates["kick_name"])
+        for n in notices:
+            detail_parts = [f"{k}={v}" for k, v in (n.get("args") or {}).items()]
+            srv_proto.append_audit_log(
+                cfg, self.account.name, str(n.get("key") or "admin"), ", ".join(detail_parts)
+            )
         pkt = srv_proto.make_server_packet(
             "admin",
             {"server_id": sid, "config": cfg, "name": self.active[sid].get("name")},

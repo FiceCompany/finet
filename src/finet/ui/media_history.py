@@ -18,8 +18,10 @@ from PyQt6.QtWidgets import (
     QTableWidgetItem,
     QTabWidget,
     QVBoxLayout,
+    QWidget,
 )
 
+from finet.ui.file_viewer import FilePreviewDialog, can_preview_file
 from finet.ui.i18n import T
 
 MAX_DOWNLOAD_BYTES = 1024 * 1024 * 1024  # 1 GB
@@ -79,7 +81,7 @@ class MediaHistoryDialog(QDialog):
         self.request_refresh()
 
     def _make_table(self, peer_col_key: str) -> QTableWidget:
-        tbl = QTableWidget(0, 6)
+        tbl = QTableWidget(0, 7)
         tbl.setHorizontalHeaderLabels(
             [
                 T("media_history_col_file"),
@@ -88,6 +90,7 @@ class MediaHistoryDialog(QDialog):
                 T("media_history_col_where"),
                 T("media_history_col_date"),
                 T("media_history_col_action"),
+                T("file_viewer_preview_btn"),
             ]
         )
         hdr = tbl.horizontalHeader()
@@ -95,6 +98,7 @@ class MediaHistoryDialog(QDialog):
         hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(6, QHeaderView.ResizeMode.ResizeToContents)
         tbl.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         return tbl
 
@@ -130,21 +134,25 @@ class MediaHistoryDialog(QDialog):
             tbl.setItem(idx, 4, QTableWidgetItem(stamp))
 
             local_path = str(row.get("local_path") or "")
-            can_dl = (
-                size < MAX_DOWNLOAD_BYTES
-                and bool(local_path)
-                and Path(local_path).is_file()
-            )
+            p = Path(local_path) if local_path else None
+            exists = bool(p is not None and p.is_file())
+            can_dl = size < MAX_DOWNLOAD_BYTES and exists
             btn = QPushButton(T("media_history_download"))
             btn.setEnabled(can_dl)
             if size >= MAX_DOWNLOAD_BYTES:
                 btn.setToolTip(T("media_history_over_1gb"))
-            elif not local_path or not Path(local_path).is_file():
+            elif not exists:
                 btn.setToolTip(T("file_missing"))
             btn.clicked.connect(
                 lambda _=False, src=local_path, fn=name: self._download_file(src, fn)
             )
             tbl.setCellWidget(idx, 5, btn)
+            if exists and p is not None and can_preview_file(p):
+                btn_prev = QPushButton(T("file_viewer_preview_btn"))
+                btn_prev.clicked.connect(lambda _=False, fp=p: FilePreviewDialog(fp, parent=self).exec())
+                tbl.setCellWidget(idx, 6, btn_prev)
+            else:
+                tbl.setItem(idx, 6, QTableWidgetItem("—"))
 
     def _download_file(self, src_path: str, filename: str) -> None:
         src = Path(src_path)

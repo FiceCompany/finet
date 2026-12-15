@@ -3,10 +3,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import threading
 import time
+import wave
 from collections import deque
 from fractions import Fraction
+from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
 logger = logging.getLogger("finet.webrtc")
@@ -54,6 +57,108 @@ from finet.network.webrtc.voice import VoiceActivityDetector
 from finet.network.webrtc.voicefx import DEFAULT_PITCH, VoiceModifier
 
 
+def apply_noise_gate(samples, gate_percent: int, hold_frames: int = 0):
+    """Silence int16 PCM frames whose RMS falls below ``gate_percent`` (0..100).
+
+    Uses a short hold counter so word tails are not clipped abruptly.
+    Returns ``(processed_samples, next_hold_frames, opened)``.
+    """
+    gate = max(0, min(100, int(gate_percent or 0)))
+    if gate <= 0 or np is None:
+        return samples, 0, True
+    arr = np.asarray(samples, dtype=np.int16)
+    rms = float(np.sqrt(np.mean(arr.astype(np.float64) ** 2))) if arr.size else 0.0
+    threshold = (gate / 100.0) * 3500.0
+    if rms >= threshold:
+        return arr, 8, True
+    if hold_frames > 0:
+        return arr, hold_frames - 1, True
+    return np.zeros_like(arr), 0, False
+
+
+class CallRecorder:
+    """Thread-safe WAV call recorder mixing local mic and remote playback PCM."""
+
+    def __init__(self, path: Path | str, sample_rate: int = 48000) -> None:
+        self.path = Path(path)
+        self.sample_rate = max(8000, int(sample_rate or 48000))
+        self._lock = threading.Lock()
+        self._closed = False
+        self._local_q: deque[Any] = deque()
+        self._remote_q: deque[Any] = deque()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._wf = wave.open(str(self.path), "wb")
+        self._wf.setnchannels(1)
+        self._wf.setsampwidth(2)
+        self._wf.setframerate(self.sample_rate)
+
+    def _normalize_mono(self, arr, sample_rate: int, channels: int = 1):
+        if np is None:
+            return None
+        pcm = np.asarray(arr, dtype=np.int16)
+        if pcm.ndim == 2 and pcm.shape[1] > 1:
+            pcm = np.mean(pcm.astype(np.float32), axis=1).astype(np.int16)
+        else:
+            pcm = pcm.reshape(-1)
+        sr = max(8000, int(sample_rate or self.sample_rate))
+        if sr != self.sample_rate and pcm.size > 1:
+            out_len = max(1, int(round(pcm.size * (self.sample_rate / float(sr)))))
+            xp = np.linspace(0.0, 1.0, pcm.size, endpoint=True)
+            x = np.linspace(0.0, 1.0, out_len, endpoint=True)
+            pcm = np.interp(x, xp, pcm.astype(np.float32)).astype(np.int16)
+        return pcm
+
+    def _flush_locked(self, force: bool = False) -> None:
+        if self._closed or self._wf is None or np is None:
+            return
+        while self._local_q and self._remote_q:
+            a = self._local_q.popleft()
+            b = self._remote_q.popleft()
+            n = min(len(a), len(b))
+            if len(a) > n:
+                self._local_q.appendleft(a[n:])
+            if len(b) > n:
+                self._remote_q.appendleft(b[n:])
+            mixed = np.clip(a[:n].astype(np.int32) + b[:n].astype(np.int32), -32768, 32767).astype(np.int16)
+            self._wf.writeframes(mixed.tobytes())
+        # Prevent unbounded lag if one stream stalls or in one-way tests.
+        max_lag = 0 if force else 6
+        while len(self._local_q) > max_lag:
+            self._wf.writeframes(self._local_q.popleft().tobytes())
+        while len(self._remote_q) > max_lag:
+            self._wf.writeframes(self._remote_q.popleft().tobytes())
+
+    def write_local(self, arr, sample_rate: int, channels: int = 1) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            mono = self._normalize_mono(arr, sample_rate, channels)
+            if mono is not None and mono.size:
+                self._local_q.append(mono)
+                self._flush_locked(force=False)
+
+    def write_remote(self, arr, sample_rate: int, channels: int = 1) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            mono = self._normalize_mono(arr, sample_rate, channels)
+            if mono is not None and mono.size:
+                self._remote_q.append(mono)
+                self._flush_locked(force=False)
+
+    def stop(self) -> Path:
+        with self._lock:
+            if not self._closed:
+                self._flush_locked(force=True)
+                self._closed = True
+                try:
+                    self._wf.close()
+                except Exception:
+                    pass
+                self._wf = None
+        return self.path
+
+
 class MicrophoneAudioTrack(MediaStreamTrack):  # type: ignore[misc]
     """aiortc audio track backed by sounddevice.InputStream."""
 
@@ -84,6 +189,9 @@ class MicrophoneAudioTrack(MediaStreamTrack):  # type: ignore[misc]
         self._queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=8)
         self._pts = 0
         self.muted = False
+        self.noise_gate = 0
+        self._gate_hold = 0
+        self._recorder: Optional[CallRecorder] = None
         self._fx: Optional[VoiceModifier] = None
         self._fx_enabled = False
         self._on_activity = on_activity
@@ -189,8 +297,13 @@ class MicrophoneAudioTrack(MediaStreamTrack):  # type: ignore[misc]
     def _callback(self, indata, frames, time_info, status) -> None:
         if status:
             logger.debug("microphone status: %s", status)
-        level = float(np.sqrt(np.mean(indata.astype(np.float64) ** 2)))
-        active = not self.muted and self._vad.is_speech(indata.tobytes(), self.sample_rate)
+        processed = indata.copy()
+        if self.noise_gate > 0:
+            processed, self._gate_hold, _opened = apply_noise_gate(
+                processed, self.noise_gate, self._gate_hold
+            )
+        level = float(np.sqrt(np.mean(processed.astype(np.float64) ** 2)))
+        active = not self.muted and self._vad.is_speech(processed.tobytes(), self.sample_rate)
         if active != self._speaking:
             self._speaking = active
             if self._on_activity and not self._loop.is_closed():
@@ -205,11 +318,19 @@ class MicrophoneAudioTrack(MediaStreamTrack):  # type: ignore[misc]
                 self._loop.call_soon_threadsafe(self._on_level, level, active)
             except RuntimeError:
                 pass
+        if self._recorder is not None and not self.muted:
+            try:
+                self._recorder.write_local(processed, self.sample_rate, self.channels)
+            except Exception:
+                pass
         if not self._loop.is_closed():
             try:
-                self._loop.call_soon_threadsafe(self._push, indata.copy())
+                self._loop.call_soon_threadsafe(self._push, processed)
             except RuntimeError:
                 pass
+
+    def set_noise_gate(self, gate_percent: int) -> None:
+        self.noise_gate = max(0, min(100, int(gate_percent or 0)))
 
     async def recv(self):
         assert np is not None
@@ -496,6 +617,7 @@ class VoiceSession:
         receive_only: bool = False,
         play_remote_audio: bool = True,
         on_flags=None,
+        noise_gate: int = 0,
     ):
         self.call_id = call_id
         self.on_signal = on_signal
@@ -506,6 +628,9 @@ class VoiceSession:
         self.muted = False
         self.deafened = False
         self.remote_muted = False
+        self.recording = False
+        self._noise_gate = max(0, min(100, int(noise_gate or 0)))
+        self._recorder: Optional[CallRecorder] = None
         self._on_flags = on_flags
         self.volume = 1.0
         self.local_audio_track: Optional[MicrophoneAudioTrack] = None
@@ -653,6 +778,10 @@ class VoiceSession:
                 )
             )
             self.local_audio_track.muted = self.muted
+            if hasattr(self.local_audio_track, "set_noise_gate"):
+                self.local_audio_track.set_noise_gate(self._noise_gate)
+            if self._recorder is not None:
+                self.local_audio_track._recorder = self._recorder
             self.pc.addTrack(self.local_audio_track)
             return True
         except Exception as exc:
@@ -720,6 +849,11 @@ class VoiceSession:
                     continue
                 if self.volume != 1.0:
                     arr = np.clip(arr.astype(np.float32) * self.volume, -32768, 32767).astype(np.int16)
+                if self._recorder is not None:
+                    try:
+                        self._recorder.write_remote(arr, sample_rate, channels)
+                    except Exception:
+                        pass
                 key = (sample_rate, channels)
                 if player is None or player_key != key:
                     if player is not None:
@@ -836,9 +970,38 @@ class VoiceSession:
         if not self._on_flags:
             return
         try:
-            self._on_flags({"muted": bool(self.muted), "deafened": bool(self.deafened)})
+            self._on_flags({
+                "muted": bool(self.muted),
+                "deafened": bool(self.deafened),
+                "recording": bool(self.recording),
+            })
         except Exception as exc:  # noqa: BLE001 - a UI callback must not break audio
             logger.debug("call flags callback failed: %s", exc)
+
+    def set_noise_gate(self, gate_percent: int) -> None:
+        self._noise_gate = max(0, min(100, int(gate_percent or 0)))
+        if self.local_audio_track is not None and hasattr(self.local_audio_track, "set_noise_gate"):
+            self.local_audio_track.set_noise_gate(self._noise_gate)
+
+    def start_recording(self, path: Path | str) -> Path:
+        self.stop_recording()
+        rec = CallRecorder(path)
+        self._recorder = rec
+        if self.local_audio_track is not None:
+            self.local_audio_track._recorder = rec
+        self.recording = True
+        self._notify_flags()
+        return rec.path
+
+    def stop_recording(self) -> Optional[Path]:
+        rec, self._recorder = self._recorder, None
+        if self.local_audio_track is not None:
+            self.local_audio_track._recorder = None
+        saved = rec.stop() if rec is not None else None
+        if self.recording:
+            self.recording = False
+            self._notify_flags()
+        return saved
 
     def set_volume(self, volume: float) -> None:
         self.volume = max(0.0, min(2.0, volume))
@@ -932,6 +1095,10 @@ class VoiceSession:
             return False
         self._closed = True
         self.state = "ended"
+        try:
+            self.stop_recording()
+        except Exception:
+            pass
         if send_signal:
             self.on_signal({"kind": "call_hangup", "call_id": self.call_id, "sdp": ""})
         for task in self._remote_audio_tasks:

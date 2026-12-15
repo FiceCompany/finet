@@ -19,6 +19,7 @@ from PyQt6.QtWidgets import (
     QListWidgetItem,
     QMenu,
     QMessageBox,
+    QPushButton,
     QTextBrowser,
     QVBoxLayout,
     QWidget,
@@ -42,17 +43,21 @@ from finet.ui.attach_preview import (
 )
 from finet.ui.chat_helpers import (
     ScrollDownButton,
+    anchor_id_at,
     attach_format_context_menu,
+    clean_reply_dict,
     date_key_for_ts,
     date_separator_html,
     extract_drop_code,
     format_chat_markup,
     format_date_separator,
     linkify_html,
+    quote_html,
 )
 from finet.ui.chat_menu import block_text_at, selected_text
 from finet.ui.clipboard_history import record_clipboard_text
 from finet.ui.composer import Composer
+from finet.ui.file_viewer import FilePreviewDialog, can_preview_file
 from finet.ui.i18n import T
 from finet.ui.lightbox import ImageLightboxDialog
 from finet.ui.media import MULTIMEDIA_AVAILABLE, VideoPlayerDialog
@@ -85,6 +90,8 @@ class BayEveryView(QWidget):
         self._attachments = {}
         self._revealed_spoilers: set[str] = set()
         self._feed_entries: list[dict] = []
+        self._lines: dict[str, dict] = {}
+        self._reply: dict | None = None
         self.on_forward_to_t2t = None
         self._last_date_key = ""
         self.setAcceptDrops(True)
@@ -119,6 +126,18 @@ class BayEveryView(QWidget):
         self.attach_chip.setObjectName("bayAttachChip")
         self.attach_chip.setVisible(False)
         self.attach_chip.setWordWrap(True)
+        self.reply_bar = QWidget()
+        rep_row = QHBoxLayout(self.reply_bar)
+        rep_row.setContentsMargins(0, 0, 0, 0)
+        self.reply_label = QLabel("")
+        self.reply_label.setTextFormat(Qt.TextFormat.RichText)
+        self.btn_reply_clear = QPushButton("")
+        self.btn_reply_clear.setIcon(finet_icons.theme_icon("cancel", getattr(account, "theme", ""), size=14))
+        self.btn_reply_clear.setFixedWidth(28)
+        self.btn_reply_clear.clicked.connect(self._clear_reply)
+        rep_row.addWidget(self.reply_label, 1)
+        rep_row.addWidget(self.btn_reply_clear)
+        self.reply_bar.setVisible(False)
         self.title_label = QLabel("Fi.BayEvery")
         self.network_label = QLabel("")
         self.network_label.setStyleSheet("color: palette(mid);")
@@ -127,6 +146,7 @@ class BayEveryView(QWidget):
         left.addWidget(self.chat, 1)
         self.refresh_network_label()
         left.addWidget(self.attach_chip)
+        left.addWidget(self.reply_bar)
         left.addWidget(self.attach_bar)
         left.addWidget(self.composer)
 
@@ -145,28 +165,59 @@ class BayEveryView(QWidget):
         self._prune_timer.timeout.connect(self._prune_tick)
         self._prune_timer.start()
 
+    def _start_reply(self, msg_id: str) -> None:
+        line = self._lines.get(str(msg_id or ""))
+        if not line:
+            return
+        self._reply = {
+            "id": str(msg_id),
+            "name": str(line.get("name") or "")[:48],
+            "text": str(line.get("text") or "")[:300],
+        }
+        who = html.escape(self._reply["name"] or T("member_unknown"))
+        snippet = html.escape(self._reply["text"][:100])
+        self.reply_label.setText(
+            f"<b>{html.escape(T('t2t_replying_to'))}</b> <span style='color:#808080'>{who}: {snippet}</span>"
+        )
+        self.reply_bar.setVisible(True)
+        self.input.setFocus()
+
+    def _clear_reply(self) -> None:
+        self._reply = None
+        self.reply_label.clear()
+        self.reply_bar.setVisible(False)
+
     def _chat_menu(self, pos) -> None:
-        """Copy or forward the BayEvery line under the cursor."""
+        """Copy, reply to, or forward the BayEvery line under the cursor."""
+        anchor_id = anchor_id_at(self.chat, pos)
         sel = selected_text(self.chat)
         txt = sel or block_text_at(self.chat, pos)
-        if not txt:
+        if not txt and not (anchor_id and anchor_id in self._lines):
             return
         theme = getattr(self.account, "theme", "")
         menu = QMenu(self)
-
-        def _copy() -> None:
-            cb = QApplication.clipboard()
-            if cb is not None:
-                cb.setText(txt)
-            record_clipboard_text(txt, source="copy")
-
-        menu.addAction(finet_icons.theme_icon("copy", theme, size=15), T("t2t_copy_message"), _copy)
-        if callable(self.on_forward_to_t2t):
+        if anchor_id and anchor_id in self._lines:
             menu.addAction(
-                finet_icons.theme_icon("forward", theme, size=15),
-                T("t2t_forward_msg"),
-                lambda: self.on_forward_to_t2t(txt, "Fi.BayEvery"),
+                finet_icons.theme_icon("reply", theme, size=15),
+                T("t2t_reply"),
+                lambda m=anchor_id: self._start_reply(m),
             )
+            menu.addSeparator()
+
+        if txt:
+            def _copy() -> None:
+                cb = QApplication.clipboard()
+                if cb is not None:
+                    cb.setText(txt)
+                record_clipboard_text(txt, source="copy")
+
+            menu.addAction(finet_icons.theme_icon("copy", theme, size=15), T("t2t_copy_message"), _copy)
+            if callable(self.on_forward_to_t2t):
+                menu.addAction(
+                    finet_icons.theme_icon("forward", theme, size=15),
+                    T("t2t_forward_msg"),
+                    lambda: self.on_forward_to_t2t(txt, "Fi.BayEvery"),
+                )
         menu.exec(self.chat.mapToGlobal(pos))
 
     def eventFilter(self, obj, event) -> bool:
@@ -338,9 +389,20 @@ class BayEveryView(QWidget):
 
     def _render_feed_entry(self, entry: dict) -> None:
         self._maybe_append_date_separator(entry.get("ts"))
-        rendered = self._format_bay_text(str(entry.get("text") or ""), str(entry.get("msg_id") or ""))
+        mid = str(entry.get("msg_id") or "")
+        body = str(entry.get("text") or "")
+        if mid:
+            self._lines[mid] = {
+                "name": str(entry.get("name") or "?"),
+                "text": body or str((entry.get("attachment") or {}).get("name") or ""),
+            }
+        anchor = f'<a name="{html.escape(mid, quote=True)}"></a>' if mid else ""
+        quote = quote_html(clean_reply_dict(entry.get("reply_to")))
+        rendered = self._format_bay_text(body, mid)
         self.chat.append(
-            nick_html(
+            anchor
+            + quote
+            + nick_html(
                 entry.get("name", "?"),
                 entry.get("color", "#fff"),
                 entry.get("n_font", "Verdana"),
@@ -374,7 +436,8 @@ class BayEveryView(QWidget):
         if not text and not self._pending_attach:
             return
         pending_attach = self._pending_attach
-        ok, reason = self.svc.send(text, pending_attach)
+        reply_to = clean_reply_dict(self._reply)
+        ok, reason = self.svc.send(text, pending_attach, reply_to=reply_to)
         if not ok:
             if pending_attach:
                 self._show_pending(str(pending_attach.get("name") or ""))
@@ -390,6 +453,7 @@ class BayEveryView(QWidget):
                 QMessageBox.warning(self, T("msg_err"), T(reason))
             return
         self.input.clear()
+        self._clear_reply()
         self._pending_attach = None
         self._show_pending("")
         entry = {
@@ -400,6 +464,7 @@ class BayEveryView(QWidget):
             "snpid": self.account.snpid,
             "nid": self.account.nid,
             "text": text,
+            "reply_to": reply_to,
             "attachment": pending_attach,
             "ts": time.time(),
         }
@@ -431,6 +496,7 @@ class BayEveryView(QWidget):
                 "snpid": p.get("sender_snpid", ""),
                 "nid": str(p.get("sender_nid") or ""),
                 "text": str(p.get("text") or ""),
+                "reply_to": clean_reply_dict(p.get("reply_to")),
                 "attachment": p.get("attachment"),
                 "ts": p.get("ts") or time.time(),
             }
@@ -526,6 +592,15 @@ class BayEveryView(QWidget):
         if url_str.startswith(("finet-file:", "file:")):
             try:
                 file_data, filename = attachment_from_url(self._attachments, url_str)
+                if can_preview_file(Path(filename)):
+                    FilePreviewDialog(
+                        Path(filename),
+                        theme=getattr(self.account, "theme", ""),
+                        parent=self,
+                        title=filename,
+                        raw_bytes=file_data,
+                    ).exec()
+                    return
                 save_path, _ = QFileDialog.getSaveFileName(self, T("dlg_save_file"), filename, "All Files (*)")
                 if save_path:
                     Path(save_path).write_bytes(file_data)

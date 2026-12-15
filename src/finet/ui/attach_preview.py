@@ -10,6 +10,7 @@ from typing import List, Optional
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtGui import QImage, QPixmap
 from PyQt6.QtWidgets import (
+    QCheckBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -20,6 +21,7 @@ from PyQt6.QtWidgets import (
 )
 
 from finet.core.config import DATA_DIR
+from finet.core.media_compress import compress_attachment
 from finet.ui.i18n import T
 from finet.ui.icons import theme_icon
 from finet.ui.media import VIDEO_SUFFIXES
@@ -122,6 +124,9 @@ class AttachPreviewBar(QFrame):
         self._scroll.setWidget(self._strip)
         root.addWidget(self._scroll, 1)
 
+        self.chk_compress = QCheckBox(T("compress_attach_chk"))
+        root.addWidget(self.chk_compress)
+
         self.btn_send_all = QPushButton(T("attach_send_all"))
         self.btn_send_all.setIcon(theme_icon("send", self._theme, size=14))
         self.btn_send_all.clicked.connect(self.send_requested.emit)
@@ -134,8 +139,13 @@ class AttachPreviewBar(QFrame):
         self.btn_clear.clicked.connect(self.clear)
         root.addWidget(self.btn_clear)
 
+    def compress_enabled(self) -> bool:
+        return bool(self.chk_compress.isChecked())
+
     def set_theme(self, theme: str) -> None:
         self._theme = theme
+        self.chk_compress.setText(T("compress_attach_chk"))
+        self.btn_send_all.setText(T("attach_send_all"))
         self.btn_send_all.setIcon(theme_icon("send", self._theme, size=14))
         self.btn_clear.setIcon(theme_icon("cancel", self._theme, size=14))
         self._rebuild()
@@ -157,8 +167,20 @@ class AttachPreviewBar(QFrame):
 
     def take_all(self) -> List[Path]:
         taken = list(self._items)
+        do_compress = self.compress_enabled()
         self.clear()
-        return taken
+        if not do_compress:
+            return taken
+        out: List[Path] = []
+        for p in taken:
+            sfx = p.suffix.lower()
+            comp_path, _changed = compress_attachment(
+                p,
+                is_photo=sfx in PHOTO_SUFFIXES,
+                is_video=sfx in VIDEO_SUFFIXES,
+            )
+            out.append(comp_path)
+        return out
 
     def has_items(self) -> bool:
         return bool(self._items)

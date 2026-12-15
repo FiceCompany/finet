@@ -15,12 +15,13 @@ from __future__ import annotations
 import logging
 import time
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from PyQt6.QtCore import Qt, QTimer, QUrl
 from PyQt6.QtGui import QColor, QDesktopServices, QImage, QPainter, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QDialog,
     QFileDialog,
     QGroupBox,
@@ -232,6 +233,8 @@ class DropView(QWidget):
         self._receive_id = ""
         self._receive_dir = _default_dir()
         self._last_path = ""
+        self._last_sha256 = ""
+        self._paused_drop_meta: Dict[str, Any] = {}
         self._share_state = ""
         self._expiry_timer = QTimer(self)
         self._expiry_timer.setInterval(15_000)
@@ -241,6 +244,8 @@ class DropView(QWidget):
             network.drop_progress.connect(self._on_progress)
             network.drop_done.connect(self._on_done)
             network.drop_error.connect(self._on_error)
+            if hasattr(network, "transfers_changed"):
+                network.transfers_changed.connect(self._on_transfers_changed)
         except Exception:
             logger.debug("drop signals are unavailable on this network object")
 
@@ -274,10 +279,13 @@ class DropView(QWidget):
         self.btn_history = QPushButton(T("drop_history_btn"))
         self.btn_history.setIcon(finet_icons.theme_icon("history", getattr(self.account, "theme", ""), size=15))
         self.btn_history.clicked.connect(self.open_history)
+        self.chk_multisend = QCheckBox(T("drop_multisend"))
+        self.chk_multisend.toggled.connect(self._sync_multisend_label)
         row.addWidget(self.btn_file)
         row.addWidget(self.btn_folder)
         row.addWidget(self.btn_text)
         row.addWidget(self.btn_history)
+        row.addWidget(self.chk_multisend)
         row.addStretch(1)
         layout.addLayout(row)
 
@@ -406,9 +414,13 @@ class DropView(QWidget):
 
         status_row = QHBoxLayout()
         self.share_status = QLabel("")
+        self.btn_pause_send = QPushButton(T("drop_pause_btn"))
+        self.btn_pause_send.clicked.connect(self._pause_send)
+        self.btn_pause_send.setEnabled(False)
         self.btn_cancel_send = QPushButton(T("drop_cancel"))
         self.btn_cancel_send.clicked.connect(self._cancel_send)
         status_row.addWidget(self.share_status, 1)
+        status_row.addWidget(self.btn_pause_send)
         status_row.addWidget(self.btn_cancel_send)
         panel.addLayout(status_row)
 
@@ -442,10 +454,18 @@ class DropView(QWidget):
         action_row = QHBoxLayout()
         self.btn_receive = QPushButton(T("drop_receive_btn"))
         self.btn_receive.clicked.connect(self._receive)
+        self.btn_pause_receive = QPushButton(T("drop_pause_btn"))
+        self.btn_pause_receive.clicked.connect(self._pause_receive)
+        self.btn_pause_receive.setEnabled(False)
+        self.btn_resume_receive = QPushButton(T("drop_resume_btn"))
+        self.btn_resume_receive.clicked.connect(self._resume_receive)
+        self.btn_resume_receive.setVisible(False)
         self.btn_open = QPushButton(T("drop_open_folder"))
         self.btn_open.clicked.connect(self._open_folder)
         self.btn_open.setEnabled(False)
         action_row.addWidget(self.btn_receive)
+        action_row.addWidget(self.btn_pause_receive)
+        action_row.addWidget(self.btn_resume_receive)
         action_row.addWidget(self.btn_open)
         action_row.addStretch(1)
         layout.addLayout(action_row)
@@ -456,6 +476,10 @@ class DropView(QWidget):
         layout.addWidget(self.receive_bar)
         self.receive_status = QLabel("")
         layout.addWidget(self.receive_status)
+        self.lbl_sha256 = QLabel("")
+        self.lbl_sha256.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.lbl_sha256.setVisible(False)
+        layout.addWidget(self.lbl_sha256)
 
         self.lbl_text_result = QLabel(T("drop_text_received"))
         self.text_result = QPlainTextEdit()
@@ -468,7 +492,16 @@ class DropView(QWidget):
         return self.receive_box
 
     # ── sending ─────────────────────────────────────────────────────────────
+    def _sync_multisend_label(self) -> None:
+        self.btn_file.setText(T("drop_pick_files") if self.chk_multisend.isChecked() else T("drop_send_file"))
+
     def _pick_file(self) -> None:
+        if self.chk_multisend.isChecked():
+            paths, _filter = QFileDialog.getOpenFileNames(self, T("drop_pick_files"))
+            if not paths:
+                return
+            self._start_share(paths=paths)
+            return
         path, _filter = QFileDialog.getOpenFileName(self, T("drop_send_file"))
         if not path:
             return
@@ -488,7 +521,7 @@ class DropView(QWidget):
         self._start_share(text=text)
         self.text_edit.clear()
 
-    def _start_share(self, path: str = "", text: str = "") -> None:
+    def _start_share(self, path: str = "", text: str = "", paths: Optional[List[str]] = None) -> None:
         self._set_share_visible(True)
         self._share = {}
         self.code_view.clear()
@@ -499,14 +532,52 @@ class DropView(QWidget):
             caption.setVisible(False)
         self.share_bar.setValue(0)
         self.btn_cancel_send.setEnabled(False)
+        self.btn_pause_send.setEnabled(False)
         self.share_status.setStyleSheet("color:#8b8f98;")
         self.share_status.setText(T("drop_state_preparing"))
         cmd: Dict[str, Any] = {"op": "drop_share"}
-        if path:
+        if paths:
+            cmd["paths"] = [str(p) for p in paths if str(p or "").strip()]
+        elif path:
             cmd["path"] = path
         else:
             cmd["text"] = text
         self.network.submit(cmd)
+
+    def _pause_send(self) -> None:
+        drop_id = str(self._share.get("drop_id") or "")
+        if drop_id:
+            self.network.submit({"op": "drop_pause", "drop_id": drop_id, "direction": "send"})
+
+    def _pause_receive(self) -> None:
+        drop_id = str(self._receive_id or "")
+        if drop_id:
+            self.network.submit({"op": "drop_pause", "drop_id": drop_id, "direction": "receive"})
+
+    def _resume_receive(self) -> None:
+        meta = dict(self._paused_drop_meta or {})
+        code = str(meta.get("code") or self.code_edit.text() or "").strip()
+        dest = str(meta.get("dest") or self._receive_dir or "").strip()
+        if code and dest:
+            self.btn_resume_receive.setVisible(False)
+            self.network.submit({"op": "drop_resume", "code": code, "dest": dest})
+
+    def _on_transfers_changed(self, rows: list) -> None:
+        for row in rows or []:
+            if not isinstance(row, dict):
+                continue
+            if row.get("kind") == "drop" and row.get("direction") == "in" and row.get("state") == "paused":
+                meta = row.get("meta") if isinstance(row.get("meta"), dict) else {}
+                if meta.get("code"):
+                    self._paused_drop_meta = meta
+                    self._receive_id = str(row.get("id") or "")
+                    got = int(row.get("offset") or 0)
+                    tot = int(row.get("total_size") or 0)
+                    self.receive_status.setText(
+                        T("drop_paused_status", done=_human_bytes(got), total=_human_bytes(tot))
+                    )
+                    self.btn_resume_receive.setVisible(True)
+                    return
 
     def _allow_lan(self) -> None:
         """Ask Windows to open the share port, then re-read the share."""
@@ -563,13 +634,14 @@ class DropView(QWidget):
     def dropEvent(self, event) -> None:
         data = event.mimeData()
         if data.hasUrls():
-            for u in data.urls():
-                if u.isLocalFile():
-                    p = u.toLocalFile()
-                    if p:
-                        event.acceptProposedAction()
-                        self._start_share(path=p)
-                        return
+            local_paths = [u.toLocalFile() for u in data.urls() if u.isLocalFile() and u.toLocalFile()]
+            if local_paths:
+                event.acceptProposedAction()
+                if self.chk_multisend.isChecked() and len(local_paths) > 1:
+                    self._start_share(paths=local_paths)
+                else:
+                    self._start_share(path=local_paths[0])
+                return
         if data.hasText():
             event.acceptProposedAction()
             self.text_edit.setPlainText(data.text())
@@ -591,10 +663,13 @@ class DropView(QWidget):
         self.receive_status.setStyleSheet("color:#8b8f98;")
         self.receive_status.setText(T("drop_state_connecting"))
         self.btn_open.setEnabled(False)
+        self.btn_resume_receive.setVisible(False)
+        self.lbl_sha256.setVisible(False)
         self.lbl_text_result.setVisible(False)
         self.text_result.setVisible(False)
         self.text_result.clear()
         self._last_path = ""
+        self._last_sha256 = ""
         self.network.submit(
             {"op": "drop_accept", "code": code, "dest": self._receive_dir}
         )
@@ -720,23 +795,29 @@ class DropView(QWidget):
             if state in ("preparing", "ready", "connecting"):
                 self.share_status.setText(T(f"drop_state_{state}"))
             elif state in ("sending", "receiving"):
+                self.btn_pause_send.setEnabled(True)
                 self.share_status.setText(
                     T("drop_sending", done=_human_bytes(done), total=_human_bytes(total)) + via_suffix
                 )
             elif state == "sent":
+                self.btn_pause_send.setEnabled(False)
                 self.share_status.setText(T("drop_waiting_confirm"))
             elif state == "paused":
+                self.btn_pause_send.setEnabled(False)
                 self.share_status.setText(T("drop_paused"))
             elif state == "expired":
                 self.share_status.setText(T("drop_expired_state"))
+                self.btn_pause_send.setEnabled(False)
                 self.btn_cancel_send.setEnabled(False)
                 self._set_share_visible(True, used=True)
             elif state == "cancelled":
                 self.share_status.setText(T("drop_cancelled"))
+                self.btn_pause_send.setEnabled(False)
                 self.btn_cancel_send.setEnabled(False)
                 self._set_share_visible(True, used=True)
             elif state == "done":
                 self.share_status.setText(T("drop_sent_done", name=event.get("name") or ""))
+                self.btn_pause_send.setEnabled(False)
                 self.btn_cancel_send.setEnabled(False)
                 self._set_share_visible(True, used=True)
             return
@@ -745,16 +826,29 @@ class DropView(QWidget):
             self.receive_bar.setValue(percent)
             self.receive_status.setStyleSheet("color:#8b8f98;")
             if state == "connecting":
+                self.btn_pause_receive.setEnabled(True)
                 self.receive_status.setText(T("drop_state_connecting"))
             elif state == "receiving":
+                self.btn_pause_receive.setEnabled(True)
+                self.btn_resume_receive.setVisible(False)
                 self.receive_status.setText(
                     T("drop_receiving", done=_human_bytes(done), total=_human_bytes(total)) + via_suffix
                 )
+            elif state == "paused":
+                self.btn_pause_receive.setEnabled(False)
+                self.btn_resume_receive.setVisible(bool((self._paused_drop_meta or {}).get("code") or self.code_edit.text().strip()))
+                self.receive_status.setText(
+                    T("drop_paused_status", done=_human_bytes(done), total=_human_bytes(total))
+                )
             elif state == "done":
+                self.btn_pause_receive.setEnabled(False)
+                self.btn_resume_receive.setVisible(False)
                 self.receive_status.setText(T("drop_received", name=event.get("name") or ""))
             elif state == "cancelled":
+                self.btn_pause_receive.setEnabled(False)
                 self.receive_status.setText(T("drop_cancelled"))
             elif state == "expired":
+                self.btn_pause_receive.setEnabled(False)
                 self.receive_status.setText(T("drop_expired_state"))
 
     def _on_done(self, event: dict) -> None:
@@ -769,15 +863,24 @@ class DropView(QWidget):
             self._set_share_visible(True, used=True)
             return
         self.receive_bar.setValue(1000)
+        self.btn_pause_receive.setEnabled(False)
+        self.btn_resume_receive.setVisible(False)
         self.receive_status.setText(T("drop_received", name=name))
         self._last_path = str(event.get("path") or "")
+        self._last_sha256 = str(event.get("sha256") or "")
         self.btn_open.setEnabled(bool(self._last_path))
+        if bool(getattr(self.account, "verify_file_sha256", False)) and self._last_sha256:
+            self.lbl_sha256.setText(f"{T('drop_sha256_badge')}: {self._last_sha256}")
+            self.lbl_sha256.setVisible(True)
+        else:
+            self.lbl_sha256.setVisible(False)
         if str(event.get("kind") or "") == "x":
             self.lbl_text_result.setVisible(True)
             self.text_result.setVisible(True)
             self.text_result.setPlainText(str(event.get("text") or ""))
         self.code_edit.clear()
         self._receive_id = ""
+        self._paused_drop_meta = {}
 
     def _on_error(self, event: dict) -> None:
         event = dict(event or {})
@@ -819,10 +922,14 @@ class DropView(QWidget):
     def retranslate(self) -> None:
         self.lbl_hint.setText(T("drop_hint"))
         self.send_box.setTitle(T("drop_send_title"))
-        self.btn_file.setText(T("drop_send_file"))
+        self._sync_multisend_label()
+        self.chk_multisend.setText(T("drop_multisend"))
         self.btn_folder.setText(T("drop_send_folder"))
         self.btn_text.setText(T("drop_send_text"))
         self.btn_history.setText(T("drop_history_btn"))
+        self.btn_pause_send.setText(T("drop_pause_btn"))
+        self.btn_pause_receive.setText(T("drop_pause_btn"))
+        self.btn_resume_receive.setText(T("drop_resume_btn"))
         self.text_edit.setPlaceholderText(T("drop_text_placeholder"))
         self.lbl_code_title.setText(T("drop_code_title"))
         self.lbl_code_hint.setText(T("drop_code_hint"))

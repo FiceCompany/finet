@@ -43,6 +43,9 @@ def key_owner(key: Any) -> str:
         if key.startswith(prefix):
             rest = key[len(prefix):]
             return rest if rest and "/" not in rest else _NO_OWNER
+    if key.startswith("/finet/device-revoke/"):
+        parts = key[len("/finet/device-revoke/"):].split("/")
+        return parts[0] if len(parts) == 2 and parts[0] and parts[1] else _NO_OWNER
     if key.startswith("/finet/bs/"):
         parts = key[len("/finet/bs/"):].split("/")
         return parts[1] if len(parts) == 2 and parts[1] else ""

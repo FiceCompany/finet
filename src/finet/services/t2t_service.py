@@ -83,6 +83,7 @@ class T2TService:
         self._replay: "OrderedDict[str, float]" = OrderedDict()
         self._replay_ttl = float(replay_ttl if replay_ttl is not None else self.REPLAY_TTL)
         self._cancelled_uploads: set[str] = set()
+        self._paused_uploads: set[str] = set()
         self._blocked_notice_sent: Dict[str, float] = {}
         self._typing_last_sent: Dict[Tuple[str, str], float] = {}
 
@@ -721,6 +722,8 @@ class T2TService:
         duration: float = 0.0,
         is_voice: bool = False,
         file_id: Optional[str] = None,
+        start_offset: int = 0,
+        file_sha256: str = "",
     ) -> Optional[str]:
         if not path.is_file():
             raise ValueError("file_missing")
@@ -733,9 +736,11 @@ class T2TService:
             raise ValueError("attach_limit")
         self._require_e2ee_key(mode, target)
         fid = str(file_id or uuid.uuid4())
+        self._paused_uploads.discard(fid)
         profile = self.account.public_profile()
+        resolved_sha = str(file_sha256 or "").strip()
 
-        def make_packet(offset: int, part: bytes) -> Dict[str, Any]:
+        def make_packet(offset: int, part: bytes, sha_hint: str = "") -> Dict[str, Any]:
             pkt = t2t_proto.make_file_chunk(
                 fid,
                 path.name,
@@ -749,6 +754,7 @@ class T2TService:
                 audio_title=audio_title,
                 duration=duration,
                 is_voice=bool(is_voice),
+                file_sha256=sha_hint or resolved_sha,
             )
             pkt["payload"]["chunk_sha256"] = hashlib.sha256(part).hexdigest()
             return self.protect_packet(pkt, mode, target)
@@ -787,15 +793,28 @@ class T2TService:
                 "size": size,
                 "contact_id": cid,
                 "file_id": fid,
+                "start_offset": max(0, int(start_offset or 0)),
+                "file_sha256": resolved_sha,
                 "chunk_size": FILE_CHUNK_SIZE,
                 "mode": mode,
                 "target": target,
                 "outbox": outbox_entry,
                 "packet_factory": make_packet,
                 "is_cancelled": lambda f=fid: f in self._cancelled_uploads,
+                "is_paused": lambda f=fid: f in self._paused_uploads,
             }
         )
         return fid
+
+    def pause_upload(self, file_id: str) -> None:
+        fid = str(file_id or "").strip()
+        if fid:
+            self._paused_uploads.add(fid)
+
+    def resume_upload(self, file_id: str) -> None:
+        fid = str(file_id or "").strip()
+        if fid:
+            self._paused_uploads.discard(fid)
 
     def send_typing(self, mode: str, target: str, active: bool = True) -> Optional[Dict[str, Any]]:
         if not target or not self.has_key(mode, target):
@@ -1089,12 +1108,28 @@ class T2TService:
                 self._incoming_files.pop(fid, None)
                 try:
                     existing["part_path"].unlink(missing_ok=True)
+                    side = existing.get("sidecar_path")
+                    if side is not None:
+                        side.unlink(missing_ok=True)
                 except OSError:
                     pass
             return {
                 "kind": "file_cancel",
                 "file_id": fid,
                 "payload": payload,
+                "sender": sender,
+                "peer_id": peer_id,
+                "transport": payload.get("transport", "enet"),
+            }
+        if action == "file_resume_req":
+            fid = str(payload.get("file_id") or "").strip()
+            off = int(payload.get("offset") or 0)
+            if not fid:
+                return None
+            return {
+                "kind": "file_resume_req",
+                "file_id": fid,
+                "offset": max(0, off),
                 "sender": sender,
                 "peer_id": peer_id,
                 "transport": payload.get("transport", "enet"),
@@ -1124,6 +1159,9 @@ class T2TService:
         if entry:
             try:
                 entry["part_path"].unlink(missing_ok=True)
+                side = entry.get("sidecar_path")
+                if side is not None:
+                    side.unlink(missing_ok=True)
             except OSError:
                 pass
         return {
@@ -1178,6 +1216,39 @@ class T2TService:
         if offset < 0 or offset + len(data) > total or hashlib.sha256(data).hexdigest() != payload.get("chunk_sha256"):
             return fail("invalid chunk integrity")
         entry = self._incoming_files.get(fid)
+        part_path = incoming_part_path(fid)
+        sidecar_path = part_path.with_name(part_path.name + ".json")
+        if entry is None and offset > 0 and sidecar_path.is_file() and part_path.is_file():
+            try:
+                stored = json.loads(sidecar_path.read_text(encoding="utf-8"))
+                stored_owner = tuple(stored.get("owner") or ("", ""))
+                if (
+                    stored.get("fid") == fid
+                    and int(stored.get("total") or -1) == total
+                    and stored_owner == owner
+                    and part_path.stat().st_size >= offset
+                ):
+                    with part_path.open("r+b") as handle:
+                        handle.truncate(offset)
+                    entry = self._incoming_files[fid] = {
+                        "name": safe_filename(stored.get("name") or payload.get("name") or "file.bin"),
+                        "total": total,
+                        "expected": offset,
+                        "part_path": part_path,
+                        "sidecar_path": sidecar_path,
+                        "file_sha256": str(payload.get("file_sha256") or stored.get("file_sha256") or ""),
+                        "is_photo": bool(stored.get("is_photo")),
+                        "is_video": bool(stored.get("is_video")),
+                        "is_audio": bool(stored.get("is_audio")),
+                        "audio_title": str(stored.get("audio_title") or ""),
+                        "duration": float(stored.get("duration") or 0.0),
+                        "is_voice": bool(stored.get("is_voice")),
+                        "owner": owner,
+                        "transport": payload.get("transport", stored.get("transport", "enet")),
+                        "updated": time.monotonic(),
+                    }
+            except Exception:
+                entry = None
         if entry is None:
             if offset != 0:
                 return fail("missing or out-of-order chunk")
@@ -1192,10 +1263,10 @@ class T2TService:
                 free = None
             if free is not None and total + self.DISK_RESERVE_BYTES > free:
                 return fail("not enough disk space")
-            part_path = incoming_part_path(fid)
             entry = self._incoming_files[fid] = {
                 "name": safe_filename(payload.get("name") or "file.bin"), "total": total,
-                "expected": 0, "part_path": part_path,
+                "expected": 0, "part_path": part_path, "sidecar_path": sidecar_path,
+                "file_sha256": str(payload.get("file_sha256") or ""),
                 "is_photo": bool(payload.get("is_photo")),
                 "is_video": bool(payload.get("is_video")),
                 "is_audio": bool(payload.get("is_audio")),
@@ -1207,6 +1278,8 @@ class T2TService:
             }
         if entry.get("owner") != owner:
             return None
+        if payload.get("file_sha256") and not entry.get("file_sha256"):
+            entry["file_sha256"] = str(payload.get("file_sha256") or "")
         if entry["total"] != total:
             return fail("conflicting transfer metadata")
         if offset < entry["expected"]:
@@ -1230,6 +1303,30 @@ class T2TService:
         entry["expected"] += len(data)
         entry["updated"] = time.monotonic()
         if entry["expected"] < total:
+            try:
+                sidecar_path.write_text(
+                    json.dumps(
+                        {
+                            "fid": fid,
+                            "name": entry["name"],
+                            "total": total,
+                            "offset": entry["expected"],
+                            "file_sha256": entry.get("file_sha256") or "",
+                            "owner": list(owner),
+                            "is_photo": entry["is_photo"],
+                            "is_video": bool(entry.get("is_video")),
+                            "is_audio": bool(entry.get("is_audio")),
+                            "audio_title": entry.get("audio_title", ""),
+                            "duration": entry.get("duration", 0.0),
+                            "is_voice": bool(entry.get("is_voice")),
+                            "transport": entry.get("transport", "enet"),
+                        },
+                        ensure_ascii=False,
+                    ),
+                    encoding="utf-8",
+                )
+            except OSError:
+                pass
             return {
                 "kind": "file_progress",
                 "file_id": fid,
@@ -1239,6 +1336,23 @@ class T2TService:
                 "sender": payload.get("sender") or {},
                 "transport": entry.get("transport", "enet"),
             }
+        actual_sha256 = ""
+        try:
+            digest = hashlib.sha256()
+            with entry["part_path"].open("rb") as h:
+                while buf := h.read(1024 * 1024):
+                    digest.update(buf)
+            actual_sha256 = digest.hexdigest()
+        except OSError:
+            actual_sha256 = ""
+        expected_sha256 = str(entry.get("file_sha256") or "").strip()
+        if (
+            bool(getattr(self.account, "verify_file_sha256", False))
+            and expected_sha256
+            and actual_sha256
+            and actual_sha256 != expected_sha256
+        ):
+            return fail("sha256_mismatch")
         ensure_dirs(self.downloads_dir)
         path = unique_path(self.downloads_dir, entry["name"])
         try:
@@ -1248,6 +1362,10 @@ class T2TService:
                 shutil.move(str(entry["part_path"]), str(path))
             except OSError:
                 return fail("could not save file")
+        try:
+            sidecar_path.unlink(missing_ok=True)
+        except OSError:
+            pass
         del self._incoming_files[fid]
         return {
             "kind": "file_done",
@@ -1261,6 +1379,8 @@ class T2TService:
             "is_voice": bool(entry.get("is_voice")),
             "name": entry["name"],
             "size": entry.get("total", 0),
+            "sha256": actual_sha256,
+            "sha256_verified": bool(expected_sha256 and actual_sha256 == expected_sha256),
             "sender": payload.get("sender") or {},
             "peer_id": peer_id,
             "transport": entry.get("transport", "enet"),

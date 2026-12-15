@@ -41,7 +41,9 @@ class BayEveryService:
                 return False, "attach_limit"
         return True, ""
 
-    def send(self, text: str, attachment: Optional[Dict] = None) -> tuple[bool, str]:
+    def send(
+        self, text: str, attachment: Optional[Dict] = None, reply_to: Optional[Dict] = None
+    ) -> tuple[bool, str]:
         ok, reason = self.can_send()
         if not ok:
             return False, reason
@@ -49,7 +51,7 @@ class BayEveryService:
         if not ok:
             return False, reason
         self._last_send = time.time()
-        self.submit({"op": "bayevery", "text": text, "attachment": attachment})
+        self.submit({"op": "bayevery", "text": text, "attachment": attachment, "reply_to": reply_to})
         return True, ""
 
     def on_envelope(self, envelope: Dict[str, Any]) -> Optional[Dict[str, Any]]:

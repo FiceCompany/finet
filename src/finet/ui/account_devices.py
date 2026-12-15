@@ -9,7 +9,7 @@ from PyQt6.QtWidgets import (
 )
 
 from finet.core import account_license, devices_mesh
-from finet.core.account import update_mutable_profile
+from finet.core.account import save_account, update_mutable_profile
 from finet.ui.i18n import T
 
 
@@ -98,6 +98,8 @@ class AccountDevicesBox(QGroupBox):
                 self._online_ids.update(node.online_device_ids() or [])
             try:
                 network.network_status.connect(self._on_network_status)
+                if hasattr(network, "devices_updated"):
+                    network.devices_updated.connect(self._on_devices_updated)
             except Exception:
                 pass
         layout = QVBoxLayout(self)
@@ -113,8 +115,12 @@ class AccountDevicesBox(QGroupBox):
         self.btn_pair.clicked.connect(self._open_pairing)
         self.btn_revoke = QPushButton(T("acct_devices_revoke"))
         self.btn_revoke.clicked.connect(self._revoke)
+        self.btn_sync = QPushButton(T("devices_sync_btn"))
+        self.btn_sync.setEnabled(network is not None)
+        self.btn_sync.clicked.connect(self._sync_now)
         row.addWidget(self.btn_pair)
         row.addWidget(self.btn_revoke)
+        row.addWidget(self.btn_sync)
         row.addStretch(1)
         layout.addLayout(row)
         self.license_note = QLabel(T("acct_license_note"))
@@ -153,10 +159,26 @@ class AccountDevicesBox(QGroupBox):
         dev = devices_mesh.find_device(self.account, dev_id) or {}
         self.btn_revoke.setEnabled(not bool(dev.get("revoked")))
 
+    def _on_devices_updated(self, rows: list) -> None:
+        if isinstance(rows, list):
+            devices_mesh.merge_devices(self.account, rows)
+            try:
+                save_account(self.account, self.password)
+            except Exception:
+                pass
+        self._refresh()
+
+    def _sync_now(self) -> None:
+        if self.network is None:
+            return
+        self.network.submit({"op": "sync_now"})
+        QMessageBox.information(self, T("devices_sync_btn"), T("devices_sync_started"))
+
     def retranslate(self) -> None:
         self.setTitle(T("acct_devices_group"))
         self.btn_pair.setText(T("acct_devices_pair"))
         self.btn_revoke.setText(T("acct_devices_revoke"))
+        self.btn_sync.setText(T("devices_sync_btn"))
         self.license_note.setText(T("acct_license_note"))
         self._refresh()
 

@@ -278,11 +278,72 @@ def revoke_device(account: Any, device_id: str) -> bool:
     Kept instead of removed so a replayed certificate can never quietly
     re-add a revoked device on another installation.
     """
-    row = find_device(account, str(device_id or ""))
-    if row is None:
+    dev_id = str(device_id or "").strip()
+    if not dev_id:
         return False
+    row = find_device(account, dev_id)
+    if row is None:
+        row = {
+            "device_id": dev_id,
+            "name": dev_id[:16],
+            "platform": "",
+            "pub": "",
+            "issued": int(time.time()),
+            "nonce": "",
+            "sig": "",
+            "revoked": True,
+        }
+        account.devices = devices(account) + [row]
+        return True
     row["revoked"] = True
     return True
+
+
+def merge_devices(account: Any, remote_rows: Any) -> bool:
+    """Merge remote device records into ``account.devices``.
+
+    Revocations are monotonic: once a device is marked ``revoked=True`` on
+    either side, it stays revoked after merging.  Returns ``True`` when the
+    local list changed.
+    """
+    if not isinstance(remote_rows, list):
+        return False
+    current = [dict(r) for r in devices(account) if isinstance(r, dict) and r.get("device_id")]
+    by_id = {str(r["device_id"]): r for r in current}
+    changed = False
+    for raw in remote_rows:
+        if not isinstance(raw, dict):
+            continue
+        dev_id = str(raw.get("device_id") or "").strip()
+        if not dev_id:
+            continue
+        existing = by_id.get(dev_id)
+        if existing is None:
+            entry = {
+                "device_id": dev_id,
+                "name": str(raw.get("name") or "")[:60],
+                "platform": str(raw.get("platform") or "")[:32],
+                "pub": str(raw.get("pub") or ""),
+                "issued": int(raw.get("issued") or 0),
+                "nonce": str(raw.get("nonce") or ""),
+                "sig": str(raw.get("sig") or ""),
+                "revoked": bool(raw.get("revoked")),
+            }
+            current.append(entry)
+            by_id[dev_id] = entry
+            changed = True
+        else:
+            if raw.get("revoked") and not existing.get("revoked"):
+                existing["revoked"] = True
+                changed = True
+            for field_name in ("name", "platform"):
+                val = str(raw.get(field_name) or "").strip()
+                if val and not str(existing.get(field_name) or "").strip():
+                    existing[field_name] = val
+                    changed = True
+    if changed:
+        account.devices = current
+    return changed
 
 
 def device_is_current(account: Any, device_id: str) -> bool:

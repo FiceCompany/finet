@@ -19,6 +19,49 @@ _URL_RE = re.compile(
 )
 
 
+def clean_reply_dict(raw) -> Optional[dict]:
+    """Sanitize an optional reply reference for safe quoting."""
+    if not isinstance(raw, dict):
+        return None
+    rid = str(raw.get("id") or "").strip()[:64]
+    if not rid:
+        return None
+    name = " ".join(str(raw.get("name") or "").split())[:48]
+    text = " ".join(str(raw.get("text") or "").split())[:300]
+    if not name and not text:
+        return None
+    return {"id": rid, "name": name, "text": text}
+
+
+def quote_html(reply: Optional[dict]) -> str:
+    """Render one subtle reply header line above a message."""
+    if not isinstance(reply, dict) or not reply.get("id"):
+        return ""
+    return (
+        f'<span style="color:#808080">&#8618; {html.escape(str(reply.get("name") or T("member_unknown")))}: '
+        f'{html.escape(str(reply.get("text") or ""))}</span><br>'
+    )
+
+
+def anchor_id_at(browser: QTextBrowser, pos) -> str:
+    """Return the message anchor id under a viewport click position, if any."""
+    cursor = browser.cursorForPosition(pos)
+    for probe in (cursor,):
+        names = probe.charFormat().anchorNames()
+        if names:
+            return str(names[0])
+    block = cursor.block()
+    it = block.begin()
+    while not it.atEnd():
+        frag = it.fragment()
+        if frag.isValid():
+            names = frag.charFormat().anchorNames()
+            if names:
+                return str(names[0])
+        it += 1
+    return ""
+
+
 def date_key_for_ts(ts: float) -> str:
     """Return local YYYY-MM-DD key for grouping messages by calendar day."""
     try:

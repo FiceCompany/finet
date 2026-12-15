@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import time
 import traceback
@@ -9,6 +10,7 @@ from typing import Any, Dict, List, Optional
 
 from PyQt6.QtCore import QThread, pyqtSignal
 
+from finet.core import devices_mesh
 from finet.core.account import Account
 from finet.core.config import DEFAULT_TCP_PORT, MESH_TOPIC_BAYEVERY, PROTOCOL_SERVER, PROTOCOL_SYNC, PROTOCOL_T2T, env_port
 from finet.network.drop_manager import DropManager
@@ -68,6 +70,8 @@ class NetworkThread(QThread):
     t2t_chat_cleared = pyqtSignal(str)
     device_revoked_self = pyqtSignal(str)
     device_sync = pyqtSignal(dict)
+    devices_updated = pyqtSignal(list)
+    transfers_changed = pyqtSignal(list)
 
     def __init__(self, account: Account, parent=None, identity_secret: bytes | None = None):
         super().__init__(parent)
@@ -89,6 +93,7 @@ class NetworkThread(QThread):
         self.drop: Optional[DropManager] = None
         self._connections_sig: Optional[tuple] = None
         self._lanes: Dict[tuple, list] = {}
+        self._stop_requested: bool = False
 
     def run(self) -> None:
         try:
@@ -106,7 +111,12 @@ class NetworkThread(QThread):
                 loop.close()
 
     async def _main(self) -> None:
+        if self._stop_requested:
+            return
         await self.db.open()
+        if self._stop_requested:
+            await self.db.close()
+            return
         try:
             await self.db.purge_self_contacts()
         except Exception:
@@ -116,6 +126,10 @@ class NetworkThread(QThread):
         )
         self.node.on_status = lambda s: self.status_changed.emit(s)
         self.node.on_self_revoked = lambda dev_id: self.device_revoked_self.emit(dev_id)
+        self.node.on_devices_changed = lambda rows: self.devices_updated.emit(rows)
+        self.node.on_own_device_connected = lambda _dev: self._spawn(
+            self._push_sync_bundle, key=("sync",)
+        )
         self.node.on_peer = self._on_node_peer
         self.node.on_peer_lost = lambda pid: self.peer_lost.emit(pid)
         self.node.on_packet = self._on_packet
@@ -129,6 +143,13 @@ class NetworkThread(QThread):
         )
         self.drop.start()
         await self.node.start()
+        if self._stop_requested:
+            if self.drop:
+                await self.drop.stop()
+                self.drop = None
+            await self.node.stop()
+            await self.db.close()
+            return
         from finet.network import fw
 
         def _firewall_ready(ok: bool) -> None:
@@ -163,7 +184,8 @@ class NetworkThread(QThread):
         try:
             self.chat_states_ready.emit(await self.db.list_chat_states())
         except Exception:
-            logger.debug("chat state restore failed", exc_info=True)
+            logger.debug("chat state emit failed", exc_info=True)
+        await self._emit_transfers()
         await self._outbox_snapshot()
         self._emit_connections()
         self._emit_status()
@@ -172,7 +194,7 @@ class NetworkThread(QThread):
         self.ready.emit()
         queue = self._queue
         assert queue is not None
-        while True:
+        while not self._stop_requested:
             cmd = await queue.get()
             if cmd is None:
                 break
@@ -253,12 +275,106 @@ class NetworkThread(QThread):
                     cid,
                 ):
                     self.t2t_reaction_changed.emit(cid, mid)
+            elif action == "delete_contact":
+                cid = str(payload.get("contact_id") or "")
+                if cid and await self.db.delete_contact(cid):
+                    self.chat_unread_changed.emit(cid, 0)
+            elif action == "clear_t2t_chat":
+                cid = str(payload.get("contact_id") or "")
+                if cid:
+                    await self.db.clear_messages(cid)
+                    self.t2t_chat_cleared.emit(cid)
+            elif action == "delete_t2t_msg":
+                mid = str(payload.get("msg_id") or "")
+                cid = str(payload.get("contact_id") or "")
+                direction = str(payload.get("direction") or "")
+                if mid and await self.db.delete_message(mid, contact_id=cid, direction=direction):
+                    await self.db.outbox_remove(mid)
+                    if cid:
+                        self.t2t_msg_deleted.emit(cid, mid)
+            elif action == "edit_t2t_msg":
+                mid = str(payload.get("msg_id") or "")
+                cid = str(payload.get("contact_id") or "")
+                direction = str(payload.get("direction") or "")
+                new_text = str(payload.get("text") or "")
+                if mid and new_text and await self.db.update_message_body(
+                    mid, new_text, edited=True, contact_id=cid, direction=direction
+                ):
+                    if cid:
+                        self.t2t_msg_edited.emit(cid, mid, new_text)
+            elif action == "t2t_pin_set":
+                cid = str(payload.get("contact_id") or "")
+                if cid:
+                    await self.db.t2t_pin_set(
+                        cid,
+                        str(payload.get("msg_id") or ""),
+                        str(payload.get("text") or ""),
+                        str(payload.get("sender_name") or ""),
+                        payload.get("ts"),
+                    )
+                    self.t2t_pin_changed.emit(cid, await self.db.t2t_pin_get(cid))
+            elif action == "t2t_pin_clear":
+                cid = str(payload.get("contact_id") or "")
+                if cid:
+                    await self.db.t2t_pin_clear(cid)
+                    self.t2t_pin_changed.emit(cid, None)
+            elif action == "sync_devices":
+                rows = payload.get("devices") or []
+                if devices_mesh.merge_devices(self.account, rows):
+                    self.devices_updated.emit(devices_mesh.devices(self.account))
+                own_dev = str(getattr(self.account, "device_id", "") or "").strip()
+                if own_dev:
+                    mine = devices_mesh.find_device(self.account, own_dev)
+                    if mine and mine.get("revoked"):
+                        self.device_revoked_self.emit(own_dev)
+                        if self.node:
+                            await self.node.stop()
+            elif action == "sync_transfer":
+                tr = payload.get("transfer")
+                if isinstance(tr, dict) and tr.get("id"):
+                    if str(tr.get("state") or "") == "deleted":
+                        await self.db.transfer_delete(str(tr["id"]))
+                    else:
+                        await self.db.transfer_upsert(tr)
+                    await self._emit_transfers()
+            elif action == "sync_bundle":
+                devs = payload.get("devices")
+                if isinstance(devs, list) and devices_mesh.merge_devices(self.account, devs):
+                    self.devices_updated.emit(devices_mesh.devices(self.account))
+                for c in payload.get("contacts") or []:
+                    if isinstance(c, dict) and c.get("id"):
+                        await self.db.upsert_contact(c)
+                for m in payload.get("messages") or []:
+                    if isinstance(m, dict) and m.get("id") and m.get("contact_id"):
+                        await self.db.add_message(
+                            str(m["id"]),
+                            str(m["contact_id"]),
+                            str(m.get("direction") or "out"),
+                            str(m.get("body") or ""),
+                            str(m.get("kind") or "text"),
+                            m.get("meta"),
+                            m.get("ts"),
+                        )
+                for p in payload.get("pins") or []:
+                    if isinstance(p, dict) and p.get("contact_id") and p.get("msg_id"):
+                        await self.db.t2t_pin_set(
+                            str(p["contact_id"]),
+                            str(p["msg_id"]),
+                            str(p.get("text") or ""),
+                            str(p.get("sender_name") or ""),
+                            p.get("ts"),
+                        )
+                for tr in payload.get("transfers") or []:
+                    if isinstance(tr, dict) and tr.get("id"):
+                        await self.db.transfer_upsert(tr)
+                await self._emit_transfers()
         except Exception:
             logger.debug("device sync apply failed for %s", action, exc_info=True)
             return
         self.device_sync.emit({"action": action, "payload": payload})
 
     def stop_network(self) -> None:
+        self._stop_requested = True
         if self._loop and self._queue:
             self._post(self._queue.put_nowait, None)
 
@@ -565,10 +681,56 @@ class NetworkThread(QThread):
                 rec = None
         self.nid_lookup.emit(nid, rec)
 
+    async def _emit_transfers(self) -> None:
+        try:
+            rows = await self.db.transfer_list()
+            self.transfers_changed.emit(rows)
+        except Exception:
+            logger.debug("emit transfers failed", exc_info=True)
+
+    async def _push_sync_bundle(self) -> None:
+        if not self.node or not self.db:
+            return
+        try:
+            contacts = await self.db.list_contacts()
+            recent_msgs: List[Dict[str, Any]] = []
+            pins: List[Dict[str, Any]] = []
+            for c in contacts[:30]:
+                cid = str(c.get("id") or "")
+                if not cid:
+                    continue
+                recent_msgs.extend(await self.db.get_messages(cid, limit=25))
+                pin = await self.db.t2t_pin_get(cid)
+                if pin:
+                    pins.append(pin)
+            transfers = await self.db.transfer_list(states=["paused", "queued"])
+            bundle = {
+                "devices": devices_mesh.devices(self.account),
+                "contacts": contacts[:80],
+                "messages": recent_msgs[-150:],
+                "pins": pins[:30],
+                "transfers": transfers[:30],
+            }
+            await self.node.broadcast_own_devices(
+                {"protocol": PROTOCOL_SYNC, "action": "sync_bundle", "payload": bundle}
+            )
+        except Exception:
+            logger.debug("push sync bundle failed", exc_info=True)
+
     def _on_drop_done(self, ev: Dict[str, Any]) -> None:
         self.drop_done.emit(ev)
         if isinstance(ev, dict) and self._loop and self.db:
             self._spawn(lambda row=dict(ev): self._record_drop_event(row, "done"), key=("history",))
+            did = str(ev.get("drop_id") or "")
+            if did:
+                self._spawn(lambda d=did: self._finish_transfer_row(d), key=("transfers",))
+
+    async def _finish_transfer_row(self, tid: str) -> None:
+        try:
+            await self.db.transfer_delete(tid)
+            await self._emit_transfers()
+        except Exception:
+            logger.debug("finish transfer row failed", exc_info=True)
 
     def _on_drop_error(self, ev: Dict[str, Any]) -> None:
         self.drop_error.emit(ev)
@@ -608,6 +770,10 @@ class NetworkThread(QThread):
             logger.debug("emit drop history failed", exc_info=True)
     async def _drop_share(self, cmd: Dict[str, Any]) -> None:
         if self.drop is None:
+            return
+        paths = cmd.get("paths")
+        if isinstance(paths, list) and paths and hasattr(self.drop, "share_paths"):
+            await self.drop.share_paths([str(p) for p in paths if str(p or "").strip()])
             return
         path = str(cmd.get("path") or "")
         if path:
@@ -656,7 +822,9 @@ class NetworkThread(QThread):
             await node.broadcast(packet)
             await node._broadcast_udp_known(packet)
         else:
-            env = await node.publish_bayevery(cmd.get("text", ""), cmd.get("attachment"))
+            env = await node.publish_bayevery(
+                cmd.get("text", ""), cmd.get("attachment"), reply_to=cmd.get("reply_to")
+            )
             self.bayevery_message.emit(env)
 
     async def _refresh_discovery(self) -> None:
@@ -877,6 +1045,33 @@ class NetworkThread(QThread):
         elif op == "revoke_device":
             self.node.revoke_device(str(cmd.get("device_id") or ""))
             self._emit_status()
+        elif op == "sync_now":
+            self._spawn(self._push_sync_bundle, key=("sync",))
+        elif op == "transfers_list":
+            await self._emit_transfers()
+        elif op == "transfer_delete":
+            tid = str(cmd.get("id") or "")
+            if tid:
+                await self.db.transfer_delete(tid)
+                await self._emit_transfers()
+        elif op == "drop_pause":
+            if self.drop is not None:
+                res = await self.drop.pause_transfer(
+                    str(cmd.get("drop_id") or ""), str(cmd.get("direction") or "")
+                )
+                if isinstance(res, dict) and res.get("id"):
+                    await self.db.transfer_upsert(res)
+                    await self._emit_transfers()
+                    if self.node:
+                        self._spawn(
+                            lambda r=dict(res): self.node.broadcast_own_devices(
+                                {"protocol": PROTOCOL_SYNC, "action": "sync_transfer", "payload": {"transfer": r}}
+                            ),
+                            key=("sync",),
+                        )
+        elif op == "drop_resume":
+            if self.drop is not None:
+                await self.drop.resume_transfer(cmd)
         elif op == "refresh_status":
             self._emit_status()
         elif op == "refresh_discovery":
@@ -985,8 +1180,16 @@ class NetworkThread(QThread):
                     key=("sync",),
                 )
         elif op == "delete_contact":
-            if await self.db.delete_contact(str(cmd.get("contact_id") or "")):
-                self.chat_unread_changed.emit(str(cmd.get("contact_id") or ""), 0)
+            cid = str(cmd.get("contact_id") or "")
+            if await self.db.delete_contact(cid):
+                self.chat_unread_changed.emit(cid, 0)
+                if not cmd.get("_from_sync") and self.node:
+                    self._spawn(
+                        lambda c=cid: self.node.broadcast_own_devices(
+                            {"protocol": PROTOCOL_SYNC, "action": "delete_contact", "payload": {"contact_id": c}}
+                        ),
+                        key=("sync",),
+                    )
         elif op == "save_t2t_msg":
             await self.db.add_message(
                 cmd["msg_id"],
@@ -1097,11 +1300,32 @@ class NetworkThread(QThread):
                     cmd.get("ts"),
                 )
                 self.t2t_pin_changed.emit(cid, await self.db.t2t_pin_get(cid))
+                if not cmd.get("_from_sync") and self.node:
+                    pin_payload = {
+                        "contact_id": cid,
+                        "msg_id": str(cmd.get("msg_id") or ""),
+                        "text": str(cmd.get("text") or ""),
+                        "sender_name": str(cmd.get("sender_name") or ""),
+                        "ts": cmd.get("ts"),
+                    }
+                    self._spawn(
+                        lambda p=pin_payload: self.node.broadcast_own_devices(
+                            {"protocol": PROTOCOL_SYNC, "action": "t2t_pin_set", "payload": p}
+                        ),
+                        key=("sync",),
+                    )
         elif op == "t2t_pin_clear":
             cid = str(cmd.get("contact_id") or "")
             if cid:
                 await self.db.t2t_pin_clear(cid)
                 self.t2t_pin_changed.emit(cid, None)
+                if not cmd.get("_from_sync") and self.node:
+                    self._spawn(
+                        lambda c=cid: self.node.broadcast_own_devices(
+                            {"protocol": PROTOCOL_SYNC, "action": "t2t_pin_clear", "payload": {"contact_id": c}}
+                        ),
+                        key=("sync",),
+                    )
         elif op == "t2t_pin_get":
             cid = str(cmd.get("contact_id") or "")
             if cid:
@@ -1115,6 +1339,14 @@ class NetworkThread(QThread):
                 await self.db.outbox_remove(mid)
                 if deleted and cid:
                     self.t2t_msg_deleted.emit(cid, mid)
+                if deleted and not cmd.get("_from_sync") and self.node:
+                    p = {"msg_id": mid, "contact_id": cid, "direction": direction}
+                    self._spawn(
+                        lambda row=p: self.node.broadcast_own_devices(
+                            {"protocol": PROTOCOL_SYNC, "action": "delete_t2t_msg", "payload": row}
+                        ),
+                        key=("sync",),
+                    )
         elif op == "edit_t2t_msg":
             mid = str(cmd.get("msg_id") or "")
             cid = str(cmd.get("contact_id") or "")
@@ -1126,6 +1358,14 @@ class NetworkThread(QThread):
                 )
                 if updated and cid:
                     self.t2t_msg_edited.emit(cid, mid, new_text)
+                if updated and not cmd.get("_from_sync") and self.node:
+                    p = {"msg_id": mid, "contact_id": cid, "direction": direction, "text": new_text}
+                    self._spawn(
+                        lambda row=p: self.node.broadcast_own_devices(
+                            {"protocol": PROTOCOL_SYNC, "action": "edit_t2t_msg", "payload": row}
+                        ),
+                        key=("sync",),
+                    )
         elif op == "switch_relay":
             self._spawn(self.node.switch_relay, key=("relay",))
         elif op == "clear_t2t_chat":
@@ -1133,6 +1373,64 @@ class NetworkThread(QThread):
             if cid:
                 await self.db.clear_messages(cid)
                 self.t2t_chat_cleared.emit(cid)
+                if not cmd.get("_from_sync") and self.node:
+                    self._spawn(
+                        lambda c=cid: self.node.broadcast_own_devices(
+                            {"protocol": PROTOCOL_SYNC, "action": "clear_t2t_chat", "payload": {"contact_id": c}}
+                        ),
+                        key=("sync",),
+                    )
+
+    @staticmethod
+    def _hash_file_sync(path: str) -> str:
+        digest = hashlib.sha256()
+        with open(path, "rb") as stream:
+            while buf := stream.read(1024 * 1024):
+                digest.update(buf)
+        return digest.hexdigest()
+
+    async def _persist_t2t_transfer(
+        self,
+        cmd: Dict[str, Any],
+        offset: int,
+        state: str,
+        file_sha256: str = "",
+    ) -> None:
+        fid = str(cmd.get("file_id") or "")
+        if not fid or not self.db:
+            return
+        outbox = cmd.get("outbox") if isinstance(cmd.get("outbox"), dict) else {}
+        row = {
+            "id": fid,
+            "kind": "t2t",
+            "direction": "out",
+            "peer_nid": str(cmd.get("target") or ""),
+            "contact_id": str(cmd.get("contact_id") or ""),
+            "mode": str(cmd.get("mode") or "enet"),
+            "name": str(cmd.get("name") or ""),
+            "local_path": str(cmd.get("path") or ""),
+            "part_path": "",
+            "total_size": int(cmd.get("size") or 0),
+            "offset": max(0, int(offset or 0)),
+            "chunk_size": int(cmd.get("chunk_size", 512 * 1024)),
+            "sha256": str(file_sha256 or ""),
+            "state": str(state or "paused"),
+            "meta": dict(outbox.get("meta") or {}),
+            "updated_ts": time.time(),
+        }
+        await self.db.transfer_upsert(row)
+        await self._emit_transfers()
+        if (
+            self.node
+            and callable(getattr(self.node, "broadcast_own_devices", None))
+            and state in ("paused", "queued")
+        ):
+            self._spawn(
+                lambda r=row: self.node.broadcast_own_devices(
+                    {"protocol": PROTOCOL_SYNC, "action": "sync_transfer", "payload": {"transfer": r}}
+                ),
+                key=("sync",),
+            )
 
     async def _stream_t2t_file(self, cmd: Dict[str, Any]) -> None:
         """Read/send a transfer incrementally; never queue an entire file in RAM."""
@@ -1143,22 +1441,45 @@ class NetworkThread(QThread):
         total = int(cmd.get("size") or 0)
         contact_id = str(cmd.get("contact_id") or "")
         chunk_size = max(16 * 1024, int(cmd.get("chunk_size", 512 * 1024)))
-        offset = 0
+        start_offset = max(0, int(cmd.get("start_offset") or 0))
+        file_sha256 = str(cmd.get("file_sha256") or "")
+        if not file_sha256:
+            try:
+                file_sha256 = await asyncio.to_thread(self._hash_file_sync, path)
+            except Exception:
+                file_sha256 = ""
+        offset = start_offset
         chunks_sent = 0
         try:
             with open(path, "rb") as stream:
-                sent_any = False
+                if start_offset > 0:
+                    stream.seek(start_offset)
+                sent_any = start_offset > 0
                 while chunk := stream.read(chunk_size):
                     is_cancelled = cmd.get("is_cancelled")
                     if callable(is_cancelled) and is_cancelled():
+                        if fid and self.db:
+                            await self.db.transfer_delete(fid)
+                            await self._emit_transfers()
                         self.t2t_file_progress.emit({
                             "file_id": fid, "contact_id": contact_id, "name": name,
                             "got": offset, "total": total or offset, "state": "cancelled",
                         })
                         return
+                    is_paused = cmd.get("is_paused")
+                    if callable(is_paused) and is_paused():
+                        await self._persist_t2t_transfer(cmd, offset, "paused", file_sha256)
+                        self.t2t_file_progress.emit({
+                            "file_id": fid, "contact_id": contact_id, "name": name,
+                            "got": offset, "total": total or offset, "state": "paused",
+                        })
+                        return
                     t0 = time.monotonic()
                     sent_any = True
-                    packet = cmd["packet_factory"](offset, chunk)
+                    try:
+                        packet = cmd["packet_factory"](offset, chunk, file_sha256 if chunks_sent == 0 else "")
+                    except TypeError:
+                        packet = cmd["packet_factory"](offset, chunk)
                     if cmd.get("mode") == "locals":
                         sent = await self.node.send_to_linklocal(cmd["target"], packet)
                     else:
@@ -1166,6 +1487,9 @@ class NetworkThread(QThread):
                     if not sent:
                         outbox = cmd.get("outbox")
                         if isinstance(outbox, dict) and fid:
+                            meta_q = dict(outbox.get("meta") or {})
+                            meta_q["offset"] = offset
+                            meta_q["sha256"] = file_sha256
                             await self.db.outbox_enqueue(
                                 fid,
                                 str(outbox.get("contact_id") or contact_id),
@@ -1173,12 +1497,13 @@ class NetworkThread(QThread):
                                 str(outbox.get("target") or cmd.get("target") or ""),
                                 str(outbox.get("body") or name),
                                 str(outbox.get("kind") or "file"),
-                                outbox.get("meta") or {},
+                                meta_q,
                                 outbox.get("ts"),
                                 "queued",
                             )
                             await self.db.outbox_mark_attempt(fid, 15.0)
                             await self._outbox_snapshot()
+                            await self._persist_t2t_transfer(cmd, offset, "queued", file_sha256)
                             self.t2t_file_progress.emit({
                                 "file_id": fid, "contact_id": contact_id, "name": name,
                                 "got": offset, "total": total, "state": "queued",
@@ -1194,10 +1519,12 @@ class NetworkThread(QThread):
                         return
                     offset += len(chunk)
                     chunks_sent += 1
+                    if chunks_sent % 4 == 1:
+                        await self._persist_t2t_transfer(cmd, offset, "sending", file_sha256)
                     self.t2t_file_progress.emit({
                         "file_id": fid, "contact_id": contact_id, "name": name,
                         "got": offset, "total": total or offset,
-                        "state": "sending",
+                        "state": "sending", "sha256": file_sha256,
                     })
                     limit_mbps = float(getattr(self.account, "upload_limit_mbps", 0.0) or 0.0)
                     limit_interval = (len(chunk) / (limit_mbps * 1024 * 1024)) if limit_mbps > 0 else 0.0
@@ -1208,7 +1535,10 @@ class NetworkThread(QThread):
                         if elapsed < min_interval:
                             await asyncio.sleep(min_interval - elapsed)
                 if not sent_any:
-                    packet = cmd["packet_factory"](0, b"")
+                    try:
+                        packet = cmd["packet_factory"](0, b"", file_sha256)
+                    except TypeError:
+                        packet = cmd["packet_factory"](0, b"")
                     if cmd.get("mode") == "locals":
                         sent = await self.node.send_to_linklocal(cmd["target"], packet)
                     else:
@@ -1229,6 +1559,7 @@ class NetworkThread(QThread):
                             )
                             await self.db.outbox_mark_attempt(fid, 15.0)
                             await self._outbox_snapshot()
+                            await self._persist_t2t_transfer(cmd, 0, "queued", file_sha256)
                             self.t2t_file_progress.emit({
                                 "file_id": fid, "contact_id": contact_id, "name": name,
                                 "got": 0, "total": 0, "state": "queued",
@@ -1245,9 +1576,11 @@ class NetworkThread(QThread):
                 if fid:
                     await self.db.outbox_remove(fid)
                     await self._outbox_snapshot()
+                    await self.db.transfer_delete(fid)
+                    await self._emit_transfers()
                 self.t2t_file_progress.emit({
                     "file_id": fid, "contact_id": contact_id, "name": name,
-                    "got": offset, "total": total or offset, "state": "done",
+                    "got": offset, "total": total or offset, "state": "done", "sha256": file_sha256,
                 })
         except asyncio.CancelledError:
             raise
