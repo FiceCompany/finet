@@ -150,18 +150,36 @@ def test_udp_sealing() -> None:
     check("an envelope for another peer does not decrypt",
           a._open_udp(endpoint_a, envelope) is None)
 
-    # A frame to an endpoint we have no keys with is never sent in the clear by
-    # accident once a session exists, and the sender asks for keys otherwise.
+    # A frame to an endpoint we have no keys with is never sent in the clear.
     stranger = ("198.51.100.9", 50009)
     import asyncio
     sent = asyncio.run(a._send_udp_addr(f"udp://{stranger[0]}:{stranger[1]}", packet))
     check("sending without a transport is a no-op, not a crash", sent is False)
 
-    # A node with no datagram session still accepts the legacy frame, so an old
-    # client is not locked out — but it is knocked on to upgrade right away.
+    # Even with a live UDP transport, plaintext is never sent without a session.
+    sent_frames = []
+
+    class _FakeUDPTransport:
+        def sendto(self, data, target):
+            sent_frames.append((data, target))
+
+    a._udp_transport = _FakeUDPTransport()
+    a._running = True
+    try:
+        sent_plain = asyncio.run(a._send_udp_addr(f"udp://{stranger[0]}:{stranger[1]}", packet))
+        check("plaintext UDP send is refused when no session exists", sent_plain is False)
+        check(
+            "only key-exchange punch knocks may go out before a UDP session exists",
+            all('"punch"' in raw.decode("utf-8", "ignore") for raw, _t in sent_frames),
+        )
+    finally:
+        a._udp_transport = None
+        a._running = False
+
+    # A node with no datagram session refuses plaintext frames and initiates a knock.
     c = FinetNode(make_account("Carol")[0], port=20530)
     plain = c._open_udp(("198.51.100.3", 50003), packet)
-    check("a legacy plaintext frame from an unknown endpoint is tolerated", plain == packet)
+    check("a plaintext frame from an unknown endpoint is refused", plain is None)
 
 
 # ── gossip entries are authored, not merely forwarded ───────────────────────

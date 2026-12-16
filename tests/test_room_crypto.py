@@ -230,6 +230,10 @@ def test_signed_hello_and_downgrade() -> None:
           node_a._admit_transport(advertised, {"payload": {"enc": "not-a-key"}},
                                   initiator=True) is False)
 
+    unseen_plain = PeerConnection("unseen-plain-peer", None, None, {"nid": "unseen"})
+    check("plaintext hello refused even from an unseen peer",
+          node_a._admit_transport(unseen_plain, {"payload": {}}, initiator=True) is False)
+
     enc_conn = PeerConnection(node_b.peer_id, None, None, {"nid": acc_b.nid})
     check("valid X25519 exchange establishes keys",
           node_a._admit_transport(enc_conn, hello, initiator=True) and enc_conn.encrypted)

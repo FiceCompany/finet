@@ -2931,6 +2931,9 @@ class FinetNode:
         if advertised and not encrypted:
             logger.warning("Rejecting %s: encryption was advertised but no key was derived", conn.peer_id)
             return False
+        if tcrypto.AVAILABLE and not encrypted:
+            logger.warning("Rejecting %s: transport encryption is required", conn.peer_id)
+            return False
         if conn.peer_id in self._enc_peers and not encrypted:
             logger.warning("Rejecting %s: encrypted peer reconnected in plaintext", conn.peer_id)
             return False
@@ -4005,10 +4008,8 @@ class FinetNode:
         session = self._udp_sessions.get(key)
         blob = packet.get(tcrypto.ENVELOPE_KEY)
         if session is None:
-            if isinstance(blob, str):
-                self._knock(key)
-                return None
-            return packet
+            self._knock(key)
+            return None
         if not isinstance(blob, str):
             logger.warning(
                 "Dropping unencrypted datagram from %s:%s on an encrypted session", *key
@@ -6047,13 +6048,9 @@ class FinetNode:
         key = (host, port)
         data = self._seal_udp(key, packet)
         if data is None:
-            if key in self._udp_sessions:
-                return False
-            self._knock(key)
-            try:
-                data = json.dumps(packet, ensure_ascii=False).encode("utf-8")
-            except (TypeError, ValueError):
-                return False
+            if key not in self._udp_sessions:
+                self._knock(key)
+            return False
         if len(data) > MAX_UDP_PACKET_BYTES:
             return False
         try:

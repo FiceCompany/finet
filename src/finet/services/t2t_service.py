@@ -350,19 +350,8 @@ class T2TService:
         return pkt
 
     def seal_call_signal(self, pkt: Dict[str, Any], mode: str, target: str) -> Dict[str, Any]:
-        """Seal call signalling when the peer's key is known, else leave it clear.
-
-        A first-contact call has no key yet; the payload itself carries the
-        sender profile, which is how the key gets exchanged.  Once a key is
-        pinned, ``handle_packet`` refuses cleartext call signalling, so the two
-        sides of a known contact cannot have their calls forged by a relay.
-        """
-        if not target:
-            return pkt
-        pkt = self._stamp_target(pkt, mode, target)
-        if self.has_key(mode, target):
-            return self.protect_packet(pkt, mode, target)
-        return pkt
+        """Always seal call signalling end-to-end under the recipient's E2EE key."""
+        return self.protect_packet(pkt, mode, target)
 
     def _require_e2ee_key(self, mode: str, target: str) -> None:
         if not self.has_key(mode, target):
@@ -978,30 +967,13 @@ class T2TService:
             return None
         action = packet.get("action")
         raw_payload = packet.get("payload") or {}
-        if action in self.ENCRYPTED_ACTIONS and not raw_payload.get("e2ee"):
+        if action in (self.ENCRYPTED_ACTIONS | self.CALL_ACTIONS) and not raw_payload.get("e2ee"):
             logger.warning("Dropped unencrypted t2t %s from %s", action, peer_id)
             return None
-        if action in self.CALL_ACTIONS and not raw_payload.get("e2ee"):
-            claimed = raw_payload.get("sender") or {}
-            known = self._pinned_key(claimed.get("nid") or "", claimed.get("linklocal") or "")
-            if known:
-                logger.warning("Dropped unencrypted t2t %s from a known peer", action)
-                return None
         payload = self._decrypt_payload(raw_payload, action)
-        if action in self.ENCRYPTED_ACTIONS and payload.get("e2ee_status") != "encrypted":
+        if action in (self.ENCRYPTED_ACTIONS | self.CALL_ACTIONS) and payload.get("e2ee_status") != "encrypted":
             logger.warning("Dropped undecryptable t2t %s from %s", action, peer_id)
             return None
-        if action in self.CALL_ACTIONS:
-            if raw_payload.get("e2ee"):
-                if payload.get("e2ee_status") != "encrypted":
-                    logger.warning("Dropped undecryptable t2t %s from %s", action, peer_id)
-                    return None
-            else:
-                if not self._timestamp_ok(payload):
-                    return None
-                if self._replay_seen(self._call_replay_token(action, payload)):
-                    logger.warning("Dropped replayed t2t %s from %s", action, peer_id)
-                    return None
         sender = payload.get("sender") or {}
         sender_nid = str(sender.get("nid") or "").strip()
         blocked = set(str(x).strip() for x in (getattr(self.account, "blocked_nids", None) or []) if str(x).strip())

@@ -57,6 +57,7 @@ from finet.core.config import (
 )
 from finet.core.games import clean_games
 from finet.network.protocols import t2t as t2t_proto
+from finet.services.t2t_service import MissingKeyError
 from finet.storage.db import account_storage_dir
 from finet.network.webrtc.session import VoiceSession, AIORTC_AVAILABLE, AUDIO_IO_AVAILABLE
 from finet.ui import dsstyle, emoji_pack, icons as finet_icons, motion
@@ -769,6 +770,7 @@ class T2TView(QWidget):
         self._call_target_value = ""
         self._pending_call_payload: dict | None = None
         self._pending_call_ice: dict[str, list[object]] = {}
+        self._pending_call: tuple[str, str, float] | None = None
         self._title_recipe = None
         self._call_status_key = "call_idle"
         self._presence_echoed: dict[tuple[str, str], float] = {}
@@ -1398,12 +1400,16 @@ class T2TView(QWidget):
         self._emit_call_activity()
 
     def _submit_signal(self, pkt: dict, mode: str, target: str) -> None:
-        """Send call signalling, sealed end-to-end once the peer's key is known."""
+        """Send call signalling, sealed end-to-end under the peer's E2EE key."""
         if not target or self.network is None:
             return
         seal = getattr(self.svc, "seal_call_signal", None)
         if seal is not None:
-            pkt = seal(pkt, mode, target)
+            try:
+                pkt = seal(pkt, mode, target)
+            except MissingKeyError:
+                logger.debug("Dropped %s signal to %s: recipient E2EE key missing", pkt.get("action"), target[:16])
+                return
         if mode == "locals":
             self.network.submit({"op": "send_linklocal", "linklocal": target, "packet": pkt})
         else:
@@ -4166,6 +4172,11 @@ class T2TView(QWidget):
             self.chat.append(system_html(T("t2t_queued_sent", count=len(sent))))
             self._update_crypto_status()
         self._flush_pending_receipts(cid)
+        pending = getattr(self, "_pending_call", None)
+        if pending and pending[:2] == (mode, target) and self._call is None and self.svc.has_key(mode, target):
+            self._pending_call = None
+            if time.monotonic() <= pending[2] and self.current_mode == mode and self.current_target == target:
+                self._start_call()
 
     def _retry_outbox(self) -> None:
         """Keep asking for the keys that queued messages are waiting on."""
@@ -5205,9 +5216,17 @@ class T2TView(QWidget):
             QMessageBox.warning(self, T("call_error"), T("call_need_sounddevice"))
             return
             
-        call_id = str(uuid.uuid4())
         call_mode = self.current_mode
         call_target = self.current_target
+        if not self.svc.has_key(call_mode, call_target):
+            self._pending_call = (call_mode, call_target, time.monotonic() + 15.0)
+            if hasattr(self.svc, "request_key"):
+                self.svc.request_key(call_mode, call_target)
+            if call_mode != "locals":
+                self.network.submit({"op": "lookup_nid", "nid": call_target})
+            self.chat.append(system_html(T("e2ee_no_recipient_key")))
+            return
+        call_id = str(uuid.uuid4())
 
         def on_signal(sig: dict):
             action = sig.get("kind", "call_offer")

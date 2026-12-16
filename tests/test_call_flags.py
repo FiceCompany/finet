@@ -25,6 +25,7 @@ import _isolate  # noqa: E402,F401 - throwaway data dir and LAN port
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QT_QPA_FONTDIR", "C:/Windows/Fonts")
 
+from finet.core.e2ee import public_key_b64  # noqa: E402
 from finet.network.protocols import t2t as t2t_proto  # noqa: E402
 from finet.network.thread import NetworkThread  # noqa: E402
 from finet.services.t2t_service import T2TService  # noqa: E402
@@ -67,18 +68,30 @@ def test_call_state_on_the_wire() -> None:
         "muted" not in offer["payload"] and "deafened" not in offer["payload"],
     )
 
-    svc = T2TService(
-        SimpleNamespace(ecdh_pub="", nid="", linklocal="", downloads_dir=""),
-        lambda _event: None,
-        None,
-    )
-    handled = svc.handle_packet("peer", packet)
-    check(
-        "the service routes call_state instead of dropping it",
-        bool(handled)
-        and handled.get("kind") == "call_state"
-        and handled["payload"].get("deafened") is False,
-    )
+    from tempfile import TemporaryDirectory
+    priv_a = os.urandom(32)
+    priv_b = os.urandom(32)
+    pub_a = public_key_b64(priv_a)
+    pub_b = public_key_b64(priv_b)
+    prof_a = {"nid": "NID_CALL_A", "linklocal": "LLA", "name": "Alice", "ecdh_pub": pub_a}
+    prof_b = {"nid": "NID_CALL_B", "linklocal": "LLB", "name": "Bob", "ecdh_pub": pub_b}
+    acc_a = SimpleNamespace(ecdh_pub=pub_a, nid="NID_CALL_A", linklocal="LLA", downloads_dir="", blocked_nids=[], public_profile=lambda include_media=False: dict(prof_a))
+    acc_b = SimpleNamespace(ecdh_pub=pub_b, nid="NID_CALL_B", linklocal="LLB", downloads_dir="", blocked_nids=[], public_profile=lambda include_media=False: dict(prof_b))
+    with TemporaryDirectory() as tmp:
+        svc_a = T2TService(acc_a, lambda _event: None, None, private_material=priv_a, key_pins_path=Path(tmp) / "a.json")
+        svc_b = T2TService(acc_b, lambda _event: None, None, private_material=priv_b, key_pins_path=Path(tmp) / "b.json")
+        svc_a.remember_profile(prof_b)
+        packet["payload"]["sender"] = dict(prof_a)
+        sealed = svc_a.seal_call_signal(dict(packet, payload=dict(packet["payload"])), "enet", "NID_CALL_B")
+        handled = svc_b.handle_packet("peer", sealed)
+        check(
+            "the service routes sealed call_state instead of dropping it",
+            bool(handled)
+            and handled.get("kind") == "call_state"
+            and handled["payload"].get("deafened") is False,
+        )
+        check("unencrypted call_state is refused", svc_b.handle_packet("peer", packet) is None)
+        check("unencrypted call_offer is refused", svc_b.handle_packet("peer", offer) is None)
 
 
 def test_voice_session_flags() -> None:
