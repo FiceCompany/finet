@@ -325,6 +325,7 @@ class MainlineRendezvous:
         self.node_id = node_id or secrets.token_bytes(20)
         self._id_locked = node_id is not None
         self._id_ip = ""
+        self._id_minted_at: float = 0.0
         self.timeout = timeout
         self.interval = interval
         self.first_pass_delay = 2.0
@@ -826,8 +827,21 @@ class MainlineRendezvous:
         """
         if self._id_locked or not ip or ip == self._id_ip:
             return
+        if self._id_ip and time.monotonic() - self._id_minted_at < 60.0:
+            try:
+                prev_ip = ipaddress.ip_address(self._id_ip)
+                cur_ip = ipaddress.ip_address(ip)
+                if (
+                    isinstance(prev_ip, ipaddress.IPv4Address)
+                    and isinstance(cur_ip, ipaddress.IPv4Address)
+                    and prev_ip.packed[:2] == cur_ip.packed[:2]
+                ):
+                    return
+            except ValueError:
+                pass
         if verify_node_id(self.node_id, ip):
             self._id_ip = ip
+            self._id_minted_at = time.monotonic()
             return
         nid = bep42_node_id(ip)
         if not nid:
@@ -835,6 +849,7 @@ class MainlineRendezvous:
         with self._lock:
             self.node_id = nid
             self._id_ip = ip
+            self._id_minted_at = time.monotonic()
             for key in self._registered:
                 self._due[key] = 0.0
         self._wake.set()

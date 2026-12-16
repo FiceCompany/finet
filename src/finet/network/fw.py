@@ -64,6 +64,7 @@ def listen_rules() -> List[Tuple[int, str]]:
 
     rules: List[Tuple[int, str]] = [
         (int(DEFAULT_TCP_PORT), "TCP"),
+        (int(DEFAULT_TCP_PORT), "UDP"),
         (int(DEFAULT_UDP_DISCOVERY_PORT), "UDP"),
     ]
     rules.extend(

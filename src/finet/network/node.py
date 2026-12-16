@@ -6256,28 +6256,33 @@ class FinetNode:
             scoped = self.dht.get(self._net_member_key(self.active_network_id, nid))
             if await self._deliver_via_record(scoped, packet):
                 return True
+        for peer in list(self.peers.values()):
+            if getattr(peer, "alive", False) and (peer.profile or {}).get("nid") == nid:
+                if await peer.send(packet):
+                    return True
+        now_mono = time.monotonic()
+        for (uhost, uport), session in list(self._udp_sessions.items()):
+            if (
+                session.get("nid") == nid
+                and now_mono - float(session.get("last") or 0.0) <= self.PUNCH_TTL
+            ):
+                if await self._send_udp_addr(f"udp://{uhost}:{uport}", packet):
+                    return True
         rec = self.dht.get_nid(nid)
         if await self._deliver_via_record(rec, packet):
             return True
-        for peer in self.peers.values():
-            if (peer.profile or {}).get("nid") == nid:
-                return await peer.send(packet)
         last_miss = self._nid_resolve_misses.get(nid, 0.0)
         if time.monotonic() - last_miss > self.NID_RESOLVE_MISS_COOLDOWN:
             rec = await self.resolve_nid(nid, timeout=self.NID_RESOLVE_TIMEOUT)
             if rec:
                 if await self._deliver_via_record(rec, packet):
                     return True
-                for peer in self.peers.values():
-                    if (peer.profile or {}).get("nid") == nid:
-                        return await peer.send(packet)
+                for peer in list(self.peers.values()):
+                    if getattr(peer, "alive", False) and (peer.profile or {}).get("nid") == nid:
+                        if await peer.send(packet):
+                            return True
             else:
                 self._nid_resolve_misses[nid] = time.monotonic()
-        # Direct punched UDP session matching nid (NAT traversal when TCP is blocked).
-        for (uhost, uport), session in list(self._udp_sessions.items()):
-            if session.get("nid") == nid:
-                if await self._send_udp_addr(f"udp://{uhost}:{uport}", packet):
-                    return True
         # Never blind-dump gigabyte file chunks into an unrouted relay (relays only mailbox small text msgs).
         if (
             packet.get("protocol") == PROTOCOL_T2T
