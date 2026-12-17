@@ -186,12 +186,38 @@ def test_never_blocks() -> None:
     netif._cached_at = 0.0
 
 
+def test_no_hostname_dns_on_posix() -> None:
+    """macOS/Linux probes must never resolve socket.gethostname() synchronously."""
+    import socket as _sock
+    orig_getaddrinfo = _sock.getaddrinfo
+
+    def guarded_getaddrinfo(host, *args, **kwargs):
+        if host == _sock.gethostname():
+            raise AssertionError(f"blocking getaddrinfo({host!r}) called on POSIX")
+        return orig_getaddrinfo(host, *args, **kwargs)
+
+    for fake_plat in ("darwin", "linux"):
+        with mock.patch.object(netif.sys, "platform", fake_plat), \
+                mock.patch.object(_sock, "getaddrinfo", side_effect=guarded_getaddrinfo):
+            netif._cache = ()
+            netif._cached_at = 0.0
+            sock_res = netif._probe_socket()
+            check(bool(sock_res), f"{fake_plat} _probe_socket returns endpoints without hostname DNS")
+            ipv4s = netif.local_ipv4s(include_loopback=True)
+            check(bool(ipv4s), f"{fake_plat} local_ipv4s avoids hostname DNS")
+            ipv6 = netif.local_ipv6()
+            check(isinstance(ipv6, str), f"{fake_plat} local_ipv6 avoids hostname DNS")
+    netif._cache = ()
+    netif._cached_at = 0.0
+
+
 def main() -> None:
     test_classification()
     test_rank_of()
     test_advertised()
     test_probe_fallback()
     test_never_blocks()
+    test_no_hostname_dns_on_posix()
     print()
     print("RESULT: " + ("PASS" if cond else "FAIL"))
     if not cond:

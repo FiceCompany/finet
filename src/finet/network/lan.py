@@ -10,6 +10,7 @@ import uuid
 from typing import Callable, Dict, Optional, Tuple
 
 from finet.core.config import DEFAULT_TCP_PORT, DEFAULT_UDP_DISCOVERY_PORT, MDNS_SERVICE_TYPE
+from finet.network import netif
 
 logger = logging.getLogger("finet.lan")
 
@@ -31,13 +32,9 @@ def _refresh_ip_cache() -> Tuple[str, Tuple[str, ...]]:
     ips = set()
     if primary:
         ips.add(primary)
-    try:
-        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
-            addr = info[4][0]
-            if addr and not addr.startswith("127."):
-                ips.add(addr)
-    except Exception:
-        pass
+    for addr in netif.local_ipv4s():
+        if addr and not addr.startswith("127."):
+            ips.add(addr)
     if not ips:
         ips.add("127.0.0.1")
     return primary or sorted(ips)[0], tuple(sorted(ips))

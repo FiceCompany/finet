@@ -652,14 +652,7 @@ class FinetNode:
 
     @staticmethod
     def _local_ipv6() -> str:
-        try:
-            for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET6):
-                ip = str(info[4][0]).split("%", 1)[0]
-                if ip and ip != "::1" and not ip.lower().startswith("fe80:"):
-                    return ip
-        except Exception:
-            pass
-        return ""
+        return netif.local_ipv6()
 
     def _advertised_udp_addresses(self) -> List[str]:
         if not self.stun_mapping.get("address") or not self.stun_mapping.get("port"):

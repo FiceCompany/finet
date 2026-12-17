@@ -20,6 +20,8 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from typing import List, Optional, Tuple
 
+from finet.network import netif
+
 logger = logging.getLogger(__name__)
 
 SSDP_GROUP = ("239.255.255.250", 1900)
@@ -201,12 +203,7 @@ def _gateway_candidates() -> List[str]:
         host = urllib.parse.urlsplit(location).hostname or ""
         if host:
             hosts.append(host)
-    locals_: List[str] = []
-    try:
-        _name, _aliases, addresses = socket.gethostbyname_ex(socket.gethostname())
-        locals_.extend(addresses)
-    except OSError:
-        pass
+    locals_: List[str] = list(netif.local_ipv4s())
     locals_.append(_internal_client())
     for local in locals_:
         if local and ":" not in local and not local.startswith("127."):

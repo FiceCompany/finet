@@ -39,7 +39,7 @@ from urllib.parse import quote, urlparse
 
 import urllib.request
 
-from finet.network import fw, natmap
+from finet.network import fw, natmap, netif
 from finet.network.protocols import drop as drop_proto
 
 logger = logging.getLogger("finet.drop_web")
@@ -735,16 +735,11 @@ def ensure_certificate() -> Tuple[str, str, str]:
         it a name mismatch, and no click-through exists on a phone — the link
         then works "only on the PC that built it".
         """
-        names: set = set()
+        names: set = set(netif.local_ipv4s(include_loopback=True))
         try:
-            host, _aliases, addresses = socket.gethostbyname_ex(socket.gethostname())
-            names.update(addresses)
-            names.add(host)
-        except OSError:
-            pass
-        try:
-            names.update(info[4][0] for info in socket.getaddrinfo(
-                socket.gethostname(), None, socket.AF_INET))
+            host = socket.gethostname()
+            if host:
+                names.add(host)
         except OSError:
             pass
         return sorted(names)

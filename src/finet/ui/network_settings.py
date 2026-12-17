@@ -54,6 +54,7 @@ from finet.core.config import (
     TRANSPORT_SERVER,
     set_custom_ice_servers,
 )
+from finet.network import netif
 from finet.network.relay import ROLE_DIRECT, ROLE_RELAYED
 from finet.ui.i18n import T
 from finet.ui.network_map import NetworkMapDialog
@@ -64,15 +65,7 @@ logger = logging.getLogger("finet.ui.network_settings")
 
 
 def _local_ipv4_addresses() -> list[str]:
-    ips: list[str] = []
-    try:
-        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
-            addr = str(info[4][0] or "").strip()
-            if addr and not addr.startswith("127.") and addr not in ips:
-                ips.append(addr)
-    except OSError:
-        pass
-    return ips
+    return list(netif.local_ipv4s())
 
 
 def build_network_diagnostics_report(snapshot: dict | None, account=None) -> str:

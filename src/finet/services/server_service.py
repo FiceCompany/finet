@@ -22,6 +22,7 @@ from finet.core.config import (
     SERVER_MAX_VIDEO_MB,
     SERVER_MAX_VIDEO_SECONDS,
 )
+from finet.network import netif
 from finet.network.protocols import server as srv_proto
 
 logger = logging.getLogger("finet.servers")
@@ -64,16 +65,7 @@ def _get_ipv4() -> str:
 
 def _get_ipv6() -> str:
     """Get local IPv6 address."""
-    try:
-        hostname = socket.gethostname()
-        ipv6_info = socket.getaddrinfo(hostname, None, socket.AF_INET6)
-        for addr in ipv6_info:
-            ip = addr[4][0]
-            if not ip.startswith("fe80:") and not ip.startswith("::1"):
-                return ip
-        return ""
-    except Exception:
-        return ""
+    return netif.local_ipv6()
 
 
 class DuplicateServerError(ValueError):

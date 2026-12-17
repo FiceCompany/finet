@@ -914,13 +914,9 @@ class DropManager:
             host = str(pair[0] or "")
             if ":" not in host and host not in hosts:
                 hosts.append(host)
-        try:
-            for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
-                host = str(info[4][0])
-                if host not in hosts:
-                    hosts.append(host)
-        except OSError:
-            pass
+        for host in netif.local_ipv4s(include_loopback=True):
+            if host not in hosts:
+                hosts.append(host)
 
         def key(host: str) -> Tuple[int, int, int]:
             rank = self._endpoint_rank([host, 0])

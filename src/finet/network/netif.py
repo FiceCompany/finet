@@ -34,6 +34,7 @@ import json
 import re
 import socket
 import subprocess
+import sys
 import threading
 import time
 from typing import NamedTuple, Optional, Tuple
@@ -89,6 +90,8 @@ def classify(alias: str, description: str, gateway: str) -> int:
 
 
 def _probe_windows() -> Tuple[Adapter, ...]:
+    if sys.platform != "win32":
+        return ()
     try:
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         result = subprocess.run(
@@ -123,23 +126,68 @@ def _probe_windows() -> Tuple[Adapter, ...]:
     return tuple(out)
 
 
+def _probe_posix() -> Tuple[Adapter, ...]:
+    """Enumerate local IPv4 interfaces on macOS/Linux without DNS or mDNS waits."""
+    out = []
+    if sys.platform == "darwin":
+        try:
+            res = subprocess.run(["ifconfig"], capture_output=True, timeout=2)
+            text = (res.stdout or b"").decode("utf-8", "replace")
+        except Exception:
+            return ()
+        iface = ""
+        for line in text.splitlines():
+            if line and not line[0].isspace():
+                iface = line.split(":", 1)[0].strip()
+                continue
+            m = re.match(r"^\s+inet\s+(\d+\.\d+\.\d+\.\d+)\b", line)
+            if m and iface:
+                out.append(Adapter(m.group(1), iface, iface, ""))
+        return tuple(out)
+    if sys.platform.startswith("linux"):
+        try:
+            res = subprocess.run(["ip", "-o", "-4", "addr", "show"], capture_output=True, timeout=2)
+            text = (res.stdout or b"").decode("utf-8", "replace")
+        except Exception:
+            return ()
+        for line in text.splitlines():
+            m = re.match(r"^\d+:\s+([^\s:]+)\s+inet\s+(\d+\.\d+\.\d+\.\d+)(?:/\d+)?\b", line)
+            if m:
+                iface, host = m.group(1), m.group(2)
+                out.append(Adapter(host, iface, iface, ""))
+        return tuple(out)
+    return ()
+
+
 def _probe_socket() -> Tuple[Adapter, ...]:
-    """Last resort: every address the hostname resolves to, nothing demoted."""
+    """Fast local IPv4 probe using routing sockets (avoids .local mDNS stalls)."""
     hosts = []
-    try:
-        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
-            host = str(info[4][0])
-            if host not in hosts:
-                hosts.append(host)
-    except OSError:
-        pass
+    for target in (("8.8.8.8", 80), ("1.1.1.1", 80), ("10.255.255.255", 1)):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.connect(target)
+                host = str(s.getsockname()[0] or "").strip()
+                if host and host != "0.0.0.0" and host not in hosts:
+                    hosts.append(host)
+        except OSError:
+            pass
+    if sys.platform == "win32":
+        try:
+            for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+                host = str(info[4][0])
+                if host and host not in hosts:
+                    hosts.append(host)
+        except OSError:
+            pass
+    if not hosts:
+        hosts.append("127.0.0.1")
     return tuple(Adapter(host, "", "", "") for host in hosts)
 
 
 def _refresh_sync() -> Tuple[Adapter, ...]:
     """Run the probe now (may take seconds) and store its result."""
     global _cache, _cached_at
-    found = _probe_windows() or _probe_socket()
+    found = _probe_windows() or (_probe_posix() if sys.platform != "win32" else ()) or _probe_socket()
     with _lock:
         _cache = found
         _cached_at = time.monotonic()
@@ -230,3 +278,41 @@ def advertised_ipv4(fallback: str = "", limit: int = 4) -> Tuple[str, ...]:
     if not out and fallback:
         out.append(fallback)
     return tuple(out[:limit])
+
+
+def local_ipv4s(include_loopback: bool = False) -> Tuple[str, ...]:
+    """Non-blocking local IPv4 addresses without triggering hostname DNS/mDNS."""
+    hosts = []
+    for adapter in adapters():
+        host = str(adapter.host or "").strip()
+        if not host:
+            continue
+        if not include_loopback and host.startswith("127."):
+            continue
+        if host not in hosts:
+            hosts.append(host)
+    if not hosts:
+        for adapter in _probe_socket():
+            host = str(adapter.host or "").strip()
+            if not host:
+                continue
+            if not include_loopback and host.startswith("127."):
+                continue
+            if host not in hosts:
+                hosts.append(host)
+    if not hosts and include_loopback:
+        hosts.append("127.0.0.1")
+    return tuple(hosts)
+
+
+def local_ipv6() -> str:
+    """Fast non-loopback, non-link-local IPv6 address via kernel route lookup."""
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as s:
+            s.connect(("2001:4860:4860::8888", 80))
+            ip = str(s.getsockname()[0] or "").split("%", 1)[0].strip()
+            if ip and ip != "::1" and not ip.lower().startswith("fe80:") and not ip.startswith("::ffff:"):
+                return ip
+    except OSError:
+        pass
+    return ""
