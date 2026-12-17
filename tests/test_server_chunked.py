@@ -177,6 +177,16 @@ class _FakeService:
     def _append_history_once(self, sid, payload):
         pass
 
+    def _room_admin(self, srv):
+        from finet.services import server_service as _svc
+
+        return _svc.ServerService._room_admin(self, srv)
+
+    def check_slow_mode(self, server_id=None):
+        from finet.services import server_service as _svc
+
+        return _svc.ServerService.check_slow_mode(self, server_id)
+
     def _submit_chunks(self, sid, srv, text, att, raw_bytes, **kwargs):
         from finet.services import server_service as _svc
 

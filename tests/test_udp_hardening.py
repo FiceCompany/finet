@@ -11,6 +11,7 @@ we know.  Two defences, both tested here:
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sys
 import types
@@ -64,12 +65,12 @@ class _FakeDHT:
         return self._records[:n]
 
 
-def make_node(udp_addrs=()):
+def make_node(udp_addrs=(), name: str = "tester"):
     # A node with an unlocked identity: gossip dispatch now authenticates every
     # envelope, so the fixture has to be able to sign one.
-    seed, _salt = generate_identity_seed("tester", "#ffffff", "Verdana", "Verdana", "x")
+    seed, _salt = generate_identity_seed(name, "#ffffff", "Verdana", "Verdana", "x")
     _pub, priv = generate_peer_keypair_material(seed)
-    node = FinetNode(make_account("tester"), port=0, identity_secret=priv)
+    node = FinetNode(make_account(name), port=0, identity_secret=priv)
     records = []
     for addr in udp_addrs:
         records.append({"value": {"peer_id": "P", "udp_addrs": [addr]}})
@@ -162,13 +163,30 @@ def test_unknown_sender_is_heard_but_not_relayed() -> None:
             env.pop("sign_pub", None)
         return {"action": "gossip", "protocol": "finet/gossip", "payload": env}
 
-    # Unknown remote: ingested (so we learn), never relayed.
-    asyncio.new_event_loop().run_until_complete(dispatch(("8.8.8.8", 12345), envelope()))
+    sender = make_node(name="remote-sender")
+    for addr in (("8.8.8.8", 12345), ("1.2.3.4", 7777)):
+        node._open_udp_session(addr, sender._punch_packet("punch")["payload"])
+        sender._open_udp_session(addr, node._punch_packet("punch")["payload"])
+
+    def seal_for(addr, pkt):
+        raw = sender._seal_udp(addr, pkt)
+        assert raw is not None
+        return json.loads(raw.decode("utf-8"))
+
+    # Plaintext datagrams from any sender are dropped outright.
+    loop = asyncio.new_event_loop()
+    loop.run_until_complete(dispatch(("1.2.3.4", 7777), envelope(msg_id="m0-plain")))
+    check(relayed == [], "plaintext datagram from a known sender is dropped")
+
+    # Unknown remote: sealed gossip is ingested (so we learn), never relayed.
+    loop.run_until_complete(
+        dispatch(("8.8.8.8", 12345), seal_for(("8.8.8.8", 12345), envelope()))
+    )
     check(relayed == [], "an unknown sender does not trigger any relay")
 
     # Same envelope id from a *known* sender: relayed to TCP peers and UDP.
-    asyncio.new_event_loop().run_until_complete(
-        dispatch(("1.2.3.4", 7777), envelope(msg_id="m2"))
+    loop.run_until_complete(
+        dispatch(("1.2.3.4", 7777), seal_for(("1.2.3.4", 7777), envelope(msg_id="m2")))
     )
     check(len(relayed) == 2, f"a known sender is relayed ({len(relayed)} hops)")
     check({k for k, _ in relayed} == {"tcp", "udp"}, "relay covers both transports")
@@ -176,10 +194,14 @@ def test_unknown_sender_is_heard_but_not_relayed() -> None:
     # Presence is authored by its publisher alone: an unsigned entry from an
     # address we trust is still not believed.
     before = len(relayed)
-    asyncio.new_event_loop().run_until_complete(
-        dispatch(("1.2.3.4", 7777), envelope(msg_id="m3", signed=False))
+    loop.run_until_complete(
+        dispatch(
+            ("1.2.3.4", 7777),
+            seal_for(("1.2.3.4", 7777), envelope(msg_id="m3", signed=False)),
+        )
     )
     check(len(relayed) == before, "an unsigned gossip entry is neither ingested nor relayed")
+    loop.close()
 
 
 def main() -> int:

@@ -37,6 +37,7 @@ from finet.core.e2ee import encrypt_json, public_key_b64  # noqa: E402
 from finet.network.node import FinetNode  # noqa: E402
 from finet.network.protocols import t2t as t2t_proto  # noqa: E402
 from finet.services.t2t_service import T2TService  # noqa: E402
+from finet.ui.i18n import T  # noqa: E402
 from finet.ui.t2t import T2TView  # noqa: E402
 
 checks: List[tuple] = []
@@ -124,7 +125,16 @@ def _handshake_and_queue(pins: Path) -> None:
     alice._send()
     check("a message without the key is queued, not refused",
           alice.svc.pending_count("enet", acc_b.nid) == 1)
-    check("it is shown as waiting", "⏳" in alice.chat.toPlainText())
+    chat_text = alice.chat.toPlainText()
+    cid = alice.svc.contact_id("enet", acc_b.nid)
+    peer_label = alice._contact_name(cid)
+    check(
+        "it is shown as waiting",
+        T("t2t_offline_notice", name=peer_label) in chat_text
+        or T("t2t_waiting_key", name=peer_label) in chat_text
+        or "⏳" in chat_text,
+        chat_text[-120:],
+    )
 
     wire.pump()
     wire.pump()

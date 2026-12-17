@@ -350,6 +350,7 @@ class FinetNode:
         self.account = account
         self.port = port
         self.bootstrap = list(bootstrap or account.bootstrap_peers or BOOTSTRAP_PEERS)
+        self._explicit_bootstrap = bool(bootstrap)
         self.peer_id = account.peer_pub[:32] or account.nid[:32]
         self._enc_private, self._enc_public = tcrypto.generate_keypair()
         secret = identity_secret or b""
@@ -840,7 +841,7 @@ class FinetNode:
         self.stun_mapping = await self._discover_stun_mapping()
         public_ip = str(self.stun_mapping.get("address") or "") or await self._get_public_ip()
 
-        if not self.stun_mapping or int(self.stun_mapping.get("local_port", self.port) or self.port) != self.port:
+        if self.stun_mapping and int(self.stun_mapping.get("local_port", self.port) or self.port) != self.port:
             self.stun_mapping = await self._discover_stun_mapping()
             if self.stun_mapping.get("address"):
                 public_ip = str(self.stun_mapping.get("address"))
@@ -1516,14 +1517,15 @@ class FinetNode:
         The relay service calls this so that forwarding a packet can never
         recurse back into the relay path that produced it.
         """
+        for peer in list(self.peers.values()):
+            if isinstance(peer, RelayPeer) or not getattr(peer, "alive", False):
+                continue
+            if (peer.profile or {}).get("nid") == nid:
+                if await peer.send(packet):
+                    return True
         record = self.dht.get_nid(nid)
         if record and await self._deliver_via_record(record, packet):
             return True
-        for peer in list(self.peers.values()):
-            if isinstance(peer, RelayPeer):
-                continue
-            if (peer.profile or {}).get("nid") == nid:
-                return await peer.send(packet)
         return False
 
     async def _dial_relay(self, nid: str) -> Optional[PeerConnection]:
@@ -1722,6 +1724,8 @@ class FinetNode:
         does not silently drop a network they were using.
         """
         if not self.multi_network:
+            if self._explicit_bootstrap:
+                return {self.transport_mode, TRANSPORT_BOOTSTRAP}
             return {self.transport_mode}
         if self.active_networks is None:
             scopes: Set[str] = {TRANSPORT_DHT, TRANSPORT_CONNECTIONS}
@@ -1732,7 +1736,10 @@ class FinetNode:
             if self.own_server:
                 scopes.add(TRANSPORT_SERVER)
             return scopes
-        return self._base_scopes() | set(self.active_networks)
+        scopes = self._base_scopes() | set(self.active_networks)
+        if self._explicit_bootstrap:
+            scopes.add(TRANSPORT_BOOTSTRAP)
+        return scopes
 
     def _uses_global_mesh(self) -> bool:
         scopes = self._active_scopes()
@@ -3047,7 +3054,7 @@ class FinetNode:
             self._spawn_bg(self.relay_service.flush_offline(peer_nid, conn))
         if (
             getattr(conn, "reachable", False)
-            and (not self.is_reachable() or not self.inbound_confirmed)
+            and not self.is_reachable()
             and self._relay_conn is None
             and conn.peer_id != self.peer_id
             and (self.transport_mode != TRANSPORT_SERVER or self.dedicated)
@@ -4123,10 +4130,7 @@ class FinetNode:
                     {"action": "gossip", "protocol": "finet/gossip", "payload": presence_env},
                 )
 
-        try:
-            asyncio.create_task(_send_greet())
-        except RuntimeError:
-            pass
+        self._spawn_bg(_send_greet())
 
     async def _safe_dial(self, host: str, port: int) -> None:
         """Best-effort dial that never raises into a loop task."""
@@ -4134,6 +4138,19 @@ class FinetNode:
             await self.dial(host, port)
         except Exception:
             pass
+
+    def _maybe_retry_punched_tcp(
+        self, key: Tuple[str, int], state: Dict[str, float], now: float
+    ) -> None:
+        if (
+            state.get("ack_seen")
+            and not self._endpoint_connected(*key)
+            and int(state.get("tcp_retries", 0) or 0) < self.PUNCH_TCP_RETRIES
+            and now - float(state.get("last_tcp_retry", 0.0) or 0.0) > self.PUNCH_TCP_RETRY_GAP
+        ):
+            state["tcp_retries"] = int(state.get("tcp_retries", 0) or 0) + 1
+            state["last_tcp_retry"] = now
+            self._spawn_bg(self._safe_dial(*key))
 
     async def _punch_loop(self) -> None:
         """Knock on every recently DHT-discovered endpoint until it answers.
@@ -4185,6 +4202,7 @@ class FinetNode:
                         if now - float(state.get("last_keepalive", 0.0) or 0.0) >= 25.0:
                             state["last_keepalive"] = now
                             self._send_udp_datagram(key, self._punch_packet("punch"))
+                        self._maybe_retry_punched_tcp(key, state, now)
                         continue
                     if now - float(state.get("last_knock", 0.0) or 0.0) < self.PUNCH_INTERVAL:
                         continue
@@ -4196,14 +4214,7 @@ class FinetNode:
                         if not self._running:
                             return
                     knocked += 1
-                    if (
-                        state.get("ack_seen")
-                        and int(state.get("tcp_retries", 0) or 0) < self.PUNCH_TCP_RETRIES
-                        and now - float(state.get("last_tcp_retry", 0.0) or 0.0) > self.PUNCH_TCP_RETRY_GAP
-                    ):
-                        state["tcp_retries"] = int(state.get("tcp_retries", 0) or 0) + 1
-                        state["last_tcp_retry"] = now
-                        self._spawn_bg(self._safe_dial(*key))
+                    self._maybe_retry_punched_tcp(key, state, now)
                 if knocked:
                     logger.debug("Punched %d DHT endpoint(s)", knocked)
             except asyncio.CancelledError:
@@ -6205,8 +6216,9 @@ class FinetNode:
         if not rec:
             return False
         pid = rec.get("peer_id")
-        if pid and pid in self.peers:
-            return await self.peers[pid].send(packet)
+        if pid and pid in self.peers and getattr(self.peers[pid], "alive", False):
+            if await self.peers[pid].send(packet):
+                return True
         own = self._own_endpoints()
         for addr in rec.get("addrs") or []:
             try:
@@ -6214,6 +6226,8 @@ class FinetNode:
             except Exception:
                 continue
             if (host, port) in own:
+                continue
+            if not self._dial_ready(host, port) or self._is_non_finet_endpoint(host, port):
                 continue
             try:
                 conn = await self.dial(host, port)
@@ -6268,6 +6282,14 @@ class FinetNode:
         rec = self.dht.get_nid(nid)
         if await self._deliver_via_record(rec, packet):
             return True
+        known_relay = bool(relay_path_for(self.dht, nid))
+        if known_relay and not (
+            packet.get("protocol") == PROTOCOL_T2T
+            and packet.get("action") == "file_chunk"
+            and not self.has_live_route(nid)
+        ):
+            if await self.send_via_relay(nid, packet):
+                return True
         last_miss = self._nid_resolve_misses.get(nid, 0.0)
         if time.monotonic() - last_miss > self.NID_RESOLVE_MISS_COOLDOWN:
             rec = await self.resolve_nid(nid, timeout=self.NID_RESOLVE_TIMEOUT)
@@ -6290,7 +6312,7 @@ class FinetNode:
         # Last resort: neither of us may be dialable — a hard-NAT user on a 4G
         # link cannot accept an inbound connection at all, so without this the
         # message is simply lost.
-        if await self.send_via_relay(nid, packet):
+        if not known_relay and await self.send_via_relay(nid, packet):
             return True
         if RelayService._is_offline_storable(packet):
             return await self.store_offline_message(nid, packet)

@@ -1543,7 +1543,7 @@ def test_relay_role_classification() -> None:
     check("a mapped port makes a node directly reachable",
           classify_role(nat_state="mapped") == ROLE_DIRECT)
     check("a public address that is also our address means no NAT",
-          classify_role(public_ip="203.0.113.7", local_ip="203.0.113.7") == ROLE_DIRECT)
+          classify_role(public_ip="85.121.148.189", local_ip="85.121.148.189") == ROLE_DIRECT)
     check("an inbound connection is proof, whatever NAT says",
           classify_role(nat_state="unavailable", public_ip="203.0.113.7",
                         local_ip="192.168.1.9", inbound_confirmed=True) == ROLE_DIRECT)

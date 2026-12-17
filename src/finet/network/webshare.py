@@ -855,7 +855,13 @@ def _fetch_unverified(url: str, timeout: float = 3.0):
     context = _ssl.create_default_context()
     context.check_hostname = False
     context.verify_mode = _ssl.CERT_NONE
-    return urllib.request.urlopen(url, timeout=timeout, context=context)
+    # Bypass OS HTTP/HTTPS proxies: local self-checks must never be routed through
+    # a VPN/local proxy such as 127.0.0.1:10809.
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        urllib.request.HTTPSHandler(context=context),
+    )
+    return opener.open(url, timeout=timeout)
 
 
 DROP_WEB_PORT = 9410
@@ -994,6 +1000,7 @@ def _bind_share_server() -> Optional["_Server"]:
         except OSError:
             continue
         try:
+            ensure_certificate()
             context = _server_ssl_context(*_certificate_paths()[:2])
             server.socket = context.wrap_socket(
                 server.socket, server_side=True, do_handshake_on_connect=False

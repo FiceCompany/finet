@@ -2862,7 +2862,6 @@ class MainHub(QWidget):
             refresh = getattr(view, "refresh_settings", None)
             if refresh:
                 refresh()
-        self.network_tab.retranslate()
         gate_val = int(getattr(self.account, "mic_noise_gate", 0) or 0)
         voice_sess = getattr(self.t2t_view, "voice_session", None)
         if voice_sess is not None and hasattr(voice_sess, "set_noise_gate"):

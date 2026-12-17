@@ -1146,6 +1146,10 @@ class T2TView(QWidget):
             self.network.t2t_pin_changed.connect(self._on_t2t_pin_loaded)
             self.network.t2t_reaction_changed.connect(self.on_reaction_changed)
             self.network.t2t_msg_edited.connect(self._on_t2t_msg_edited)
+            if hasattr(self.network, "t2t_msg_deleted"):
+                self.network.t2t_msg_deleted.connect(self._on_t2t_msg_deleted)
+            if hasattr(self.network, "t2t_chat_cleared"):
+                self.network.t2t_chat_cleared.connect(self._on_t2t_chat_cleared)
             if hasattr(self.network, "transfers_changed"):
                 self.network.transfers_changed.connect(self._on_transfers_changed)
         except Exception:
@@ -1599,7 +1603,6 @@ class T2TView(QWidget):
         self._show_reply_bar()
         self._refresh_pin_banner(cid)
         self._sync_resume_banner()
-        self.btn_clear_saved.setVisible(False)
         self._clear_typing_indicator()
         if self.network._loop and cid:
             self.network.submit({"op": "t2t_pin_get", "contact_id": cid})
@@ -3086,6 +3089,27 @@ class T2TView(QWidget):
         if cid == self.current_contact_id:
             self._reload_current_chat()
 
+    def _on_t2t_msg_deleted(self, cid: str, mid: str) -> None:
+        cid_str, mid_str = str(cid or ""), str(mid or "")
+        self._lines.pop(mid_str, None)
+        if cid_str in self._rendered_ids:
+            self._rendered_ids[cid_str].discard(mid_str)
+        self._chat_cache.pop(cid_str, None)
+        if cid_str and cid_str == self.current_contact_id:
+            self._reload_current_chat()
+
+    def _on_t2t_chat_cleared(self, cid: str) -> None:
+        cid_str = str(cid or "")
+        if not cid_str:
+            return
+        self._chat_cache.pop(cid_str, None)
+        self._rendered_ids.pop(cid_str, None)
+        self._last_date_by_chat.pop(cid_str, None)
+        if cid_str == self.current_contact_id:
+            self.chat.clear()
+        if cid_str in self._detached_chats:
+            self._detached_chats[cid_str].chat.clear()
+
     def _delete_own_text_message(self, mid: str) -> None:
         cid = self.current_contact_id
         line = self._lines.get(str(mid)) or {}
@@ -3319,13 +3343,7 @@ class T2TView(QWidget):
         )
         if ans != QMessageBox.StandardButton.Yes:
             return
-        self._chat_cache.pop(cid, None)
-        self._rendered_ids.pop(cid, None)
-        self._last_date_by_chat.pop(cid, None)
-        if cid == self.current_contact_id:
-            self.chat.clear()
-        if cid in self._detached_chats:
-            self._detached_chats[cid].chat.clear()
+        self._on_t2t_chat_cleared(cid)
         if self.network._loop:
             self.network.submit({"op": "clear_t2t_chat", "contact_id": cid})
 

@@ -95,8 +95,11 @@ def discover_igd(timeout: float = 1.6) -> Optional[str]:
     return None
 
 
+_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def _fetch(url: str, timeout: float = 2.0) -> bytes:
-    with urllib.request.urlopen(url, timeout=timeout) as response:
+    with _DIRECT_OPENER.open(url, timeout=timeout) as response:
         return response.read(1_000_000)
 
 
@@ -155,7 +158,7 @@ def _soap(control: str, service: str, action: str, fields: str) -> Optional[ET.E
         },
     )
     try:
-        with urllib.request.urlopen(request, timeout=2.5) as response:
+        with _DIRECT_OPENER.open(request, timeout=2.5) as response:
             return _parse(response.read(1_000_000))
     except Exception:
         return None

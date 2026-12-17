@@ -335,9 +335,12 @@ def _ssdp_discover(timeout: float = 2.5) -> List[str]:
     return locations
 
 
+_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def _http_get(url: str, timeout: float = 3.0) -> str:
     request = urllib.request.Request(url, headers={"User-Agent": f"FiNet/{VERSION}"})
-    with urllib.request.urlopen(request, timeout=timeout) as response:
+    with _DIRECT_OPENER.open(request, timeout=timeout) as response:
         return response.read(_MAX_XML_BYTES).decode("utf-8", "replace")
 
 
@@ -402,7 +405,7 @@ def _soap_call(control_url: str, service: str, action: str, args: str, timeout: 
         },
         method="POST",
     )
-    with urllib.request.urlopen(request, timeout=timeout) as response:
+    with _DIRECT_OPENER.open(request, timeout=timeout) as response:
         return response.read(_MAX_XML_BYTES).decode("utf-8", "replace")
 
 

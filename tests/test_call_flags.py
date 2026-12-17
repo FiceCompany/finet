@@ -158,10 +158,10 @@ def test_voice_session_flags() -> None:
             "every change reaches the signalling callback",
             flags
             == [
-                {"muted": True, "deafened": False},
-                {"muted": False, "deafened": False},
-                {"muted": True, "deafened": True},
-                {"muted": False, "deafened": False},
+                {"muted": True, "deafened": False, "recording": False},
+                {"muted": False, "deafened": False, "recording": False},
+                {"muted": True, "deafened": True, "recording": False},
+                {"muted": False, "deafened": False, "recording": False},
             ],
             str(flags),
         )

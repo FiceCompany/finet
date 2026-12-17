@@ -110,9 +110,9 @@ check(not disc.peers, "our own announce is ignored (instance nonce)")
 # Same account, different machine → must be listed.
 other_machine = dict(own)
 other_machine["instance"] = "ffffffffffff"
-other_machine["host"] = "192.168.1.50"
+other_machine["host"] = "10.250.250.50"
 other_machine["port"] = 19700
-disc._handle_udp(json.dumps(other_machine).encode(), ("192.168.1.50", udp_port))
+disc._handle_udp(json.dumps(other_machine).encode(), ("10.250.250.50", udp_port))
 check(len(rec.peers) == 1, "same Fi.linklocal from another host IS shown (was filtered out)")
 
 # Same account, same machine, second process on another TCP port → must be listed.

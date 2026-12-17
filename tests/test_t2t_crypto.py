@@ -311,8 +311,8 @@ def test_call_signalling_is_sealed() -> None:
         check("cleartext signalling from a known peer is dropped",
               svc_b.handle_packet("peer", clear) is None)
 
-        # A first-contact call has no key yet and must still work; the payload
-        # itself carries the profile that seeds the key exchange.
+        # All call signalling (including first-contact offers) must be E2EE-sealed;
+        # callers queue the call until the X25519 key exchange completes.
         acc_c, priv_c = make_account("CALL_C")
         svc_c = make_service(acc_c, priv_c, Path(tmp) / "c.json")
         first = t2t_proto.make_call_signal(
@@ -320,9 +320,23 @@ def test_call_signalling_is_sealed() -> None:
             sender_profile=acc_c.public_profile(), transport="enet",
         )
         got = svc_b.handle_packet("peer-c", first)
-        check("a first-contact offer can still bootstrap",
-              bool(got) and got.get("kind") == "call_offer"
-              and got["payload"].get("sdp") == "first-contact")
+        check("a first-contact cleartext offer is refused", got is None)
+        svc_c.remember_profile(acc_b.public_profile())
+        sealed_first = svc_c.seal_call_signal(
+            t2t_proto.make_call_signal(
+                "call_offer", sdp="sealed-first-contact", call_id="call-2",
+                sender_profile=acc_c.public_profile(), transport="enet",
+            ),
+            "enet",
+            acc_b.nid,
+        )
+        got_sealed = svc_b.handle_packet("peer-c", sealed_first)
+        check(
+            "a first-contact E2EE offer decrypts once keys are known",
+            bool(got_sealed)
+            and got_sealed.get("kind") == "call_offer"
+            and got_sealed["payload"].get("sdp") == "sealed-first-contact",
+        )
 
 
 def main() -> int:

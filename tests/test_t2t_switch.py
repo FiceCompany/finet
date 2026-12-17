@@ -22,6 +22,7 @@ from PyQt6.QtWidgets import (  # noqa: E402
     QLabel,
     QLineEdit,
     QListWidgetItem,
+    QPushButton,
     QTextBrowser,
 )
 
@@ -59,11 +60,13 @@ class _FakeView:
         self.chat = QTextBrowser()
         self.chat_title = QLabel()
         self.input = QLineEdit()
+        self.btn_clear_saved = QPushButton()
         self.current_mode = "enet"
         self.current_target = ""
         self.current_contact_id = ""
         self._chat_cache = {}
         self._rendered_ids = {}
+        self._last_date_by_chat = {}
         self._pins = set()
         self._drafts = {}
         self._draft_loading = False
@@ -110,6 +113,12 @@ class _FakeView:
         pass
 
     def _show_reply_bar(self):
+        pass
+
+    def _sync_resume_banner(self):
+        pass
+
+    def _clear_typing_indicator(self):
         pass
 
     def _append_msg(self, m):

@@ -37,7 +37,7 @@ import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.request import HTTPSHandler, ProxyHandler, Request, build_opener
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -132,9 +132,14 @@ def _no_verify():
     return context
 
 
+def _direct_open(request: Request, timeout: float = 8.0):
+    opener = build_opener(ProxyHandler({}), HTTPSHandler(context=_no_verify()))
+    return opener.open(request, timeout=timeout)
+
+
 def http_get(url: str):
     try:
-        with urlopen(Request(url), timeout=8, context=_no_verify()) as response:
+        with _direct_open(Request(url), timeout=8) as response:
             return response.status, dict(response.headers), response.read()
     except HTTPError as exc:
         return exc.code, dict(exc.headers), exc.read()
@@ -372,7 +377,7 @@ async def one_time_guards_checks(tmp: Path) -> None:
 
         def http_head(u: str):
             try:
-                with urlopen(Request(u, method="HEAD"), timeout=8, context=_no_verify()) as response:
+                with _direct_open(Request(u, method="HEAD"), timeout=8) as response:
                     return response.status, dict(response.headers), response.read()
             except HTTPError as exc:
                 return exc.code, dict(exc.headers), exc.read()
