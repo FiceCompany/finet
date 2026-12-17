@@ -19,9 +19,9 @@ and libraries are not required — everything is bundled.
 
 ### Windows
 
-1. Download `FiNet-1.4.0-FSS-win64.zip` and extract the **whole** `FiNet.dist`
+1. Download `FiNet-1.4.0-WSS-win64.zip` and extract the **whole** `FiNet.dist`
    folder.
-2. Run `FiNet.exe` from that folder.
+2. Run `FiNet-1.4.0-WSS.exe` from that folder.
 3. If SmartScreen appears, click “More info” → “Run anyway”.
 
 ### Linux (x86_64)
@@ -83,17 +83,18 @@ account is lost.
 
 ## Features
 
-- **Identity:** Fi.nID (87-HEX), Fi.linklocal, `.fdbt` accounts (AES-256-GCM)
-- **Fi.t2t:** private chats over Fi.nID/DHT, files, photos, videos, calls, and outbox queue
+- **Identity & Security:** Fi.nID (87-HEX), Fi.linklocal, `.fdbt` accounts (AES-256-GCM), encrypted `.fibackup` backups, auto-lock + Panic PIN, mandatory encrypted transport and E2EE signaling
+- **Fi.t2t:** private E2EE chats over Fi.nID/DHT, files (resumable transfers & offline queue), photos, videos, voice notes, replies/forwarding/editing/deletion, polls, silent & scheduled messages, calls, and E2EE Safety Numbers verification
 - **Fi.BayEvery:** global gossip chat, 5 s slow mode, 250 characters, banned words (17 languages)
-- **Fi.Servers:** group servers, admin panel, moderators, kick/ban, file limits, voice room and screen sharing; history export to `.json` and password-protected `.fijson`
+- **Fi.Servers:** group servers, admin panel, moderators, slow mode, audit log, polls, kick/ban, file limits, voice room and screen sharing; history export to `.json` and password-protected `.fijson`
 - **Fi.Fields:** rooms without a permanent host: the creator defines text and voice channels, an elected keeper runs the room; `#Actions` is a read-only history of actions and deliveries
-- **Fi.Drop:** one-time transfer of a file, folder or text via link and QR codes (local, WAN, and public DHT)
+- **Fi.Drop:** one-time transfer of a file, folder or text via link and QR codes (local, WAN, and public DHT), plus `multisend` mode
 - **Fi.Connections:** private overlay networks over DHT — the tab is enabled in Settings
-- **Connection methods:** Mainline DHT, bootstrap nodes, Fi.Connections or your own server (Your Server)
-- **t2t calls:** WebRTC/Opus via aiortc
+- **Connection methods:** Mainline DHT, bootstrap nodes, Fi.Connections or your own server (Your Server), plus a live `Network Map`
+- **t2t calls:** WebRTC/Opus via aiortc, microphone noise gate, call recording, and dockable mini-widget
 - **Voice rooms:** WebRTC peer mesh with Opus media, dedicated signaling, a VAD speech indicator, mute/deafen and a single microphone capture per room
 - **Fi.Boards:** collaborative boards (pen, shapes, arrows, fill, stickers, images)
+- **Navigation & Look:** global search (`Ctrl+K`), Fi.Net clipboard (`Ctrl+Shift+V`), tabbed Settings, customizable hotkeys, `Ghost` mode, `Dark10's`, `Chinatown` themes and custom theme builder
 
 ### Platform limitations
 
@@ -130,7 +131,7 @@ your own TURN relay: `FINET_TURN_URL`, `FINET_TURN_USERNAME`,
 
 By default, next to the program:
 
-- **Windows:** the `FiNet.dist` folder next to `FiNet.exe`;
+- **Windows:** the `FiNet.dist` folder next to `FiNet-1.4.0-WSS.exe`;
 - **Linux:** the `FiNet.dist` folder;
 - **macOS:** `FiNet.app/Contents/MacOS`.
 
@@ -149,7 +150,7 @@ Several Fi.Net windows may run on one machine. A second plain launch gets its
 own `profiles/devN` folder next to the program (or under the per-user data
 folder when the program is installed in a protected location), with separate
 accounts, database and downloads. A profile name can be chosen explicitly:
-`FiNet.exe --profile work`; `FINET_PROFILE=work` does the same for a shortcut.
+`FiNet-1.4.0-WSS.exe --profile work`; `FINET_PROFILE=work` does the same for a shortcut.
 Profiles stay isolated and see the neighbouring windows as separate computers
 on the local network.
 
@@ -229,7 +230,7 @@ configuration), `network` (TCP mesh, DHT, relay, WebRTC), `services`
 
 ## Tests
 
-Every file in `tests/` is a standalone scenario. The whole suite (73 files) runs
+Every file in `tests/` is a standalone scenario. The whole suite (80 files) runs
 with one command:
 
 ```bash

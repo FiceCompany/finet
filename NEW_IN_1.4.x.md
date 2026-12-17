@@ -2,7 +2,7 @@
 
 **Русский** · [English](#english)
 
-Релиз **1.4.0** запланирован к публичному выходу **17 декабря 2026 года**. Код находится в финальной подготовке и тестировании — здесь собраны ключевые изменения линейки **1.4.x**.
+Публичный релиз **1.4.0** вышел **17 декабря 2026 года** — ниже собраны ключевые изменения и исправления линейки **1.4.x**.
 
 **Лицензия Fi.Net Source-Available 1.0:** [Русский (оригинал)](LICENSE.md) · [English](LICENSE.en.md) · [Español](LICENSE.es.md)
 
@@ -50,6 +50,20 @@
 - **Тема `Dark10's`:** высококонтрастная тёмная тема в эстетике Fusion/Breeze середины 2010-х — полностью графитовое полотно (`#1B1A19` / `#232220` / `#32312F` / `#3E3D3A`), акцент `#6BC260`, плоские скругления 3–4 px, hairline-обводки `#3A3937`, тонкие прогресс-бары и ползунки. Тёмные боковые списки, квадратные аватары с мягкими углами, тёмный composer с зелёной кнопкой отправки, заливные иконки вкладок в духе qTox (сплошные силуэты вместо тонких контуров), заливные иконки действий composer без текстовых подписей (файл, фото, видео, GIF, эмодзи, микрофон, звонок), переработанная шестерёнка настроек и тёмный эмодзи-пикер.
 - **Тема `Chinatown`:** тёмная тема лакированной чайной — тёплое бордово-чёрное полотно (`#140D0E` / `#1A1011`), панели `#231618` / `#2B1B1D`, янтарный свет (`#E89B3C` / `#F5B041`), акценты сакуры (`#F2A6B3` / `#E57A8D`), текст `#F5EBE1` и вторичный `#A68E80`; лаковые блики, янтарное свечение поля ввода, угловые акценты и мягкая виньетка. Отдельная линия иконок — тонкий line-art с каплями янтаря и бутонами в узлах, собственный composer с янтарной кнопкой отправки, тёмные списки с янтарной полосой выбора, аватары-плакетки и тёплый эмодзи-пикер. Индикатор связи — тёплый нефритовый `#52B788` для активного соединения и янтарный для поиска.
 
+### Расширенные возможности общения, поиска и безопасности (1.4.0)
+- **Чаты, редактирование, ответы и оффлайн-очередь:**
+  - В Fi.t2t добавлены редактирование (`edit_msg`), удаление текстовых сообщений и отмена загрузки файла в полёте (`file_cancel`), **Избранное**, пересылка сообщений из комнат и BayEvery в Fi.t2t, очистка чата и блокировка контакта, а также оффлайн-доставка через mailbox и возобновляемая передача файлов с сохранением прогресса.
+  - Появились ответы на сообщения во всех чатах (по ПКМ), форматирование текста (`***жирный***`, `///курсив///` и контекстное меню при выделении), автоподсказка `@упоминаний` с `#snpid`, разделители дат, `/команды` автоматизации, собственные папки чатов (`Настройки → Параметры Fi.t2t`) и экспорт переписки Fi.t2t в `.json`.
+  - Встроен предпросмотр вложений перед отправкой (`Ctrl+V` и Drag-and-Drop) с возможностью сжатия фото и видео, лайтбокс изображений, просмотрщик текстовых/кодовых файлов (`FilePreviewDialog`), исправленный `VideoPlayerDialog`, проверка `SHA-256`, а также режим множественной отправки (`multisend`) в `Fi.Drop`.
+- **Опросы, режим Призрака, звонки и аудит:**
+  - Опросы в чатах (с настройкой «опросы только для админов»), медленный режим и журнал действий админа (`Audit Log`) в комнатах.
+  - Режим `Ghost` (просмотр чатов без раскрытия присутствия), запись звонков Fi.t2t, шумоподавление микрофона (`Noise Gate`) и окно проверки ключей `Check out E2EE Safety Num.`.
+- **Поиск, горячие клавиши, резервные копии и приватность:**
+  - Глобальный поиск `Ctrl+K` по сообщениям и файлам всех чатов, буфер обмена Fi.Net (`Ctrl+Shift+V`), переключение вкладок `Ctrl+Alt+1..8`, вкладка настроек **Горячие клавиши** и живая карта сети (`Network Map`).
+  - Вкладка `Настройки` разделена по тематическим вкладкам; добавлены быстрая блокировка окна (`Ctrl+L`), автоблокировка по бездействию, `Panic PIN` и парольные резервные копии `.fibackup`.
+  - Усилена сетевая безопасность: убран откат на открытый TCP/UDP-трафик, сигнализация звонков WebRTC всегда шифруется E2EE (с автоожиданием обмена ключами при первом звонке).
+  - Улучшена совместимость с NAT и `Fi.Drop WebShare`: корректный `announced_port` в DHT, стабилизация BEP 42 при CGNAT, автооткрытие UDP 9400 в Windows Firewall, приоритет узлов 9400/relay, точный учёт `ROLE_DIRECT`, а также обход локального HTTP(S)-прокси в `WebShare` и UPnP.
+
 ### Приватность и подпись сборок
 - **Локальная приватность медиа:** каталоги `users`, `data`, `temp`, штатная папка `files`, каталог БД и вложения ограничиваются правами владельца: `icacls` на Windows (владелец, SYSTEM, Administrators) и `chmod 700/600` на macOS/Linux. Это ограничение доступа, а не шифрование содержимого. Внешняя папка загрузок, выбранная пользователем, намеренно не меняется; приложение продолжает читать и показывать вложения.
 - **Подпись релизов:** `build_wss.bat` подписывает Windows-сборку через Authenticode (`signtool`, SHA-256, timestamp) до создания manifest; `build_unix.sh` подписывает вложенные framework/dylib и `.app` сертификатом Developer ID, отправляет в `notarytool` и выполняет `stapler staple`; GitHub Actions прокидывает сертификаты и нотариальные данные из секретов. Переменные и секреты описаны в `SIGNING.md`. Без доверенных сертификатов предупреждения SmartScreen/Gatekeeper сохраняются — это ограничение ОС, а не самой сборки.
@@ -58,7 +72,7 @@
 
 ## English
 
-Release **1.4.0** is scheduled for **December 17, 2026**. Below is a summary of everything coming in the **1.4.x** series.
+Release **1.4.0** was published on **December 17, 2026**. Below is a summary of key features and fixes in the **1.4.x** series.
 
 **License (Fi.Net Source-Available 1.0):** [Russian (authoritative)](LICENSE.md) · [English](LICENSE.en.md) · [Español](LICENSE.es.md)
 
@@ -101,6 +115,20 @@ Release **1.4.0** is scheduled for **December 17, 2026**. Below is a summary of 
 - **Tray unread counter:** a number on the tray icon, its tooltip, and a menu item; only chats with notifications enabled for the matching source (`Fi.t2t`, `Fi.Servers`, `Fi.Fields`) are counted. Persisted unread counts are restored after a restart, and reading or deleting a chat removes it from the counter immediately.
 - **`Dark10's` theme:** a high-contrast dark theme in the mid-2010s Fusion/Breeze spirit — an all-graphite canvas (`#1B1A19` / `#232220` / `#32312F` / `#3E3D3A`), accent `#6BC260`, flat 3–4 px corners, `#3A3937` hairline outlines, slim progress bars and sliders. Dark side lists, square avatars with softened corners, a dark composer with a solid green send button, solid qTox-style tab silhouettes instead of thin outlines, icon-only solid composer actions (file, photo, video, GIF, emoji, microphone, call), a reworked settings gear, and a dark emoji picker.
 - **`Chinatown` theme:** a dark lacquered teahouse — a warm burgundy-black canvas (`#140D0E` / `#1A1011`), panels in `#231618` / `#2B1B1D`, amber light (`#E89B3C` / `#F5B041`), sakura accents (`#F2A6B3` / `#E57A8D`), rice-paper text `#F5EBE1` with muted `#A68E80`; lacquer highlights, an amber halo around the focused composer, corner accents, and a soft vignette. Its own icon family is thin line-art whose nodes are amber dew-drops and closed buds, with a matching composer and amber send bead, dark lists with an amber selection edge, plaque-shaped avatars, and a warm emoji picker. The link indicator is warm jade `#52B788` while connected and amber while searching.
+
+### Messaging, Search, Tools & Security (1.4.0 Final)
+- **Fi.t2t Editing, Replies, Forwarding & Resumable Offline Delivery:**
+  - Added `edit_msg`, text message deletion and in-flight file cancel (`file_cancel`), **Saved Messages**, forwarding from rooms & BayEvery into Fi.t2t, per-chat clear, contact blocking, offline mailbox delivery, and resumable large transfers preserved across restarts.
+  - Added message replies everywhere (via right-click), rich formatting (`***bold***`, `///italic///`, and selection context menu), `@mention` autocomplete with `#snpid`, date dividers, automation `/commands`, custom chat folders (`Settings → Fi.t2t`), and Fi.t2t JSON export.
+  - Added pre-send attachment preview bar (`Ctrl+V` and Drag-and-Drop) with optional photo/video compression, image lightbox, inline code/text viewer (`FilePreviewDialog`), fixed `VideoPlayerDialog`, optional `SHA-256` file verification, and `Fi.Drop` `multisend` mode.
+- **Polls, Ghost Mode, Call Recording & Room Moderation:**
+  - Interactive polls (with an admin-only poll rule), room slow mode, and an admin `Audit Log` dialog.
+  - `Ghost` read-only mode, Fi.t2t call recording, microphone `Noise Gate`, and an E2EE `Safety Numbers` inspection window.
+- **Global Search, Hotkeys, Backups & Lock Protection:**
+  - `Ctrl+K` global search across all chats and files, Fi.Net clipboard history (`Ctrl+Shift+V`), `Ctrl+Alt+1..8` tab switching, a dedicated **Hotkeys** settings tab, and a live `Network Map`.
+  - Organized **Settings** into tabs; added `Ctrl+L` lock, inactivity auto-lock, `Panic PIN`, and password-protected `.fibackup` export/restore.
+  - Hardened transport & calls: removed plaintext TCP/UDP fallback and required end-to-end encrypted WebRTC signaling for every call (auto-queuing first-contact call offers until key exchange completes).
+  - Improved WAN NAT/DHT reliability and `Fi.Drop WebShare`: proper DHT `announced_port`, CGNAT BEP 42 stabilization, UDP 9400 firewall rule, priority for port `9400` / relay hints, accurate `ROLE_DIRECT` tracking, and direct localhost/LAN HTTP opener bypassing OS HTTP proxies in `WebShare` and UPnP.
 
 ### Privacy & Build Signing
 - **Local media privacy:** the `users`, `data`, `temp`, stock `files` folder, database directory, and attachments are restricted to the owner: `icacls` on Windows (owner, SYSTEM, Administrators) and `chmod 700/600` on macOS/Linux. This limits access rather than encrypting content. A user-chosen external downloads folder is deliberately left untouched; the app keeps reading and showing attachments.

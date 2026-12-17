@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fi.Net 1.3 - native Nuitka build for Linux and macOS.
+# Fi.Net 1.4.0 - native Nuitka build for Linux and macOS.
 #
 #   ./build_unix.sh             Linux: dist-linux/FiNet.dist
 #                               macOS: dist-macos/FiNet.dist
