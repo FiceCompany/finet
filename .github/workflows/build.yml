@@ -128,9 +128,12 @@ jobs:
             .github/constraints.txt
 
       - name: Install ccache
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: |
           if ! command -v ccache >/dev/null 2>&1; then
-            brew install ccache
+            python -c "import subprocess; subprocess.run(['brew', 'install', 'ccache'], check=True, timeout=90)" || echo "::warning::ccache install skipped; continuing without it"
           fi
 
       - name: Install Python dependencies
